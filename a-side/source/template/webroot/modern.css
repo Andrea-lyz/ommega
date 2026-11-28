@@ -74,6 +74,7 @@ body.om-modern { margin:0; background:var(--om-bg); color:var(--om-ink); font-fa
 .om-message.error { color:var(--om-bad); }
 .om-raw { font:12px/1.7 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--om-bg); border-radius:12px; padding:14px; }
 .om-updated { margin:18px 0; color:var(--om-muted); font-size:12px; }
+#om-updated { white-space:pre-line; overflow-wrap:anywhere; }
 @keyframes om-enter { from { opacity:0; transform:translateY(7px); } to { opacity:1; transform:none; } }
 @keyframes om-refresh-spin { to { transform:rotate(360deg); } }
 @media(min-width:720px) { .om-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } .om-hero { padding:32px; } }
