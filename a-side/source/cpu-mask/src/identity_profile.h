@@ -3,10 +3,14 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include "profile_fields.h"
 
 namespace maskcpu {
+
+enum class ViewMode : uint32_t { None = 0, RelayFull = 1, LocalManufacturer = 2 };
+inline ViewMode kViewMode = ViewMode::RelayFull;
 
 struct IdentityField {
     const char* build;

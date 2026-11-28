@@ -27,6 +27,26 @@ values use B's exact partition values rather than inventing a global tuple.
 Properties absent from A's property area remain absent; the identity five and
 ro.soc.model remain mandatory. No property records are inserted.
 
+
+## Local manufacturer mode
+
+In local relay mode the scoped view can use
+`local-device-props.conf` and `local-device-profile.conf` instead of the relay
+CPU/device snapshot. The local profile is published by KeyMint from the keybox
+RKP certificate and carries only a validated manufacturer. This mode changes
+only `ro.product.manufacturer`, the optional host-defined
+`ro.product.manufacturer_for_attestation`, and the corresponding Java Build
+manufacturer fields. All other native and Java identity, SoC, build, SPL and
+partition properties retain the host view. No absent native property is inserted;
+an absent native attestation-manufacturer property with a concrete Java override
+is cleared so Android Keystore falls back to Build.MANUFACTURER.
+
+The companion protocol carries the selected mode (`relay` or `local`).
+`loadConfiguredView` rejects an active standalone module before reading either
+configuration family, and local startup requires the strict version-1 local
+profile. Tests cover the strict parser, two-property planning, Java rollback and
+optional older-field behavior while leaving the relay-full contract unchanged.
+
 ## Native and Java view
 
 The engine uses authenticated pre-specialize companion IPC, private mount

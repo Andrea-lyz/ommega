@@ -125,6 +125,7 @@ pub struct GenerateKeyRequest {
     pub attestation_key: Option<AttestationKey>,
     /// Immutable creation-time decision, independent of concurrent requests.
     pub authorize_on_a: bool,
+    pub manufacturer_override: Option<Vec<u8>>,
 }
 #[derive(Debug, AsCborValue)]
 pub struct GenerateKeyResponse {

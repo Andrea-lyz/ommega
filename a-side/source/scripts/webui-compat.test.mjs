@@ -1556,3 +1556,13 @@ test("Soter relay settings are separate from the Integrity config", async () => 
   assert.match(body, /^uid_map=10001=10002$/m);
   assert.doesNotMatch(body, /^remote:/m);
 });
+
+
+test("local device property controls and mode CSS are bundled", () => {
+  assert.match(source, /ommega-local-props-open/);
+  assert.match(source, /om-action om-local-only/);
+  assert.match(source, /ommegaLocalPropsOpenPolicy/);
+  assert.match(source, /om-detail-local-props/);
+  const css = readFileSync(join(here, "../../../ui/shared/material-you.css"), "utf8");
+  assert.match(css, /body:not\(\[data-om-relay-mode="local"\]\) \.om-local-only \{ display: none; \}/);
+});

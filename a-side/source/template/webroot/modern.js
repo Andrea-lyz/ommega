@@ -5,7 +5,7 @@ import {installGlassLens, installLiquidGlass} from './liquid-glass.js?v=liquid-g
 
 if (typeof document !== 'undefined') {
   const style = document.createElement('link');
-  style.rel = 'stylesheet'; style.href = './auth-signing.css?v=capability-mask-1'; document.head.appendChild(style);
+  style.rel = 'stylesheet'; style.href = './auth-signing.css?v=local-device-props-1'; document.head.appendChild(style);
 }
 
 export function relayVerdict(health, now = Date.now()) {
@@ -336,6 +336,10 @@ function setBadge(id, label, tone) {
  * B-device card for the material this device actually signs with.
  */
 function applyOverviewMode(mode) {
+  if (typeof document !== 'undefined' && document.body) {
+    if (mode === 'local' || mode === 'remote') document.body.dataset.omRelayMode = mode;
+    else delete document.body.dataset.omRelayMode;
+  }
   const local = mode === 'local';
   const deviceCard = document.getElementById('om-b-summary');
   const materialCard = document.getElementById('om-local-summary');

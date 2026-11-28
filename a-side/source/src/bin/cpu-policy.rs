@@ -4,6 +4,7 @@ pub mod attestation_counts;
 use anyhow::{anyhow, Context, Result};
 use kmr_common::{
     cpu_mask::{Config, Profile, CONFIG_PATH, MAX_PROFILE_BYTES, PROFILE_PATH},
+    local_device_props,
     runtime::fs::atomic_compare_replace_preserving_metadata,
 };
 use serde::Deserialize;
@@ -39,13 +40,44 @@ struct WriteRequest {
     replacement: String,
 }
 
-fn read_config() -> Result<Option<String>> {
-    match std::fs::read_to_string(CONFIG_PATH) {
-        Ok(contents) if contents.len() <= MAX_CONFIG => Ok(Some(contents)),
-        Ok(_) => Err(anyhow!("CPU scope too large")),
+fn read_optional(path: &str, max: usize, label: &str) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) if contents.len() <= max => Ok(Some(contents)),
+        Ok(_) => Err(anyhow!("{label} too large")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+fn read_config() -> Result<Option<String>> {
+    read_optional(CONFIG_PATH, MAX_CONFIG, "CPU scope")
+}
+
+fn standalone_active() -> bool {
+    let standalone = Path::new("/data/adb/modules/zygisk_maskcpu");
+    standalone.is_dir()
+        && !standalone.join("disable").exists()
+        && !standalone.join("remove").exists()
+}
+
+fn read_write_request() -> Result<WriteRequest> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take((3 * MAX_CONFIG) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() >= 3 * MAX_CONFIG {
+        return Err(anyhow!("CPU scope request too large"));
+    }
+    let request: WriteRequest = serde_json::from_slice(&bytes)?;
+    if request.replacement.len() > MAX_CONFIG
+        || request
+            .expected
+            .as_ref()
+            .is_some_and(|value| value.len() > MAX_CONFIG)
+    {
+        return Err(anyhow!("CPU scope too large"));
+    }
+    Ok(request)
 }
 
 fn execute() -> Result<()> {
@@ -62,10 +94,7 @@ fn execute() -> Result<()> {
                 .ok()
                 .filter(|contents| contents.len() <= MAX_PROFILE_BYTES)
                 .and_then(|contents| Profile::parse(&contents).ok());
-            let standalone = Path::new("/data/adb/modules/zygisk_maskcpu");
-            let standalone_active = standalone.is_dir()
-                && !standalone.join("disable").exists()
-                && !standalone.join("remove").exists();
+            let standalone_active = standalone_active();
             // The counters follow the mode the daemon published, so the same
             // tablet shows relay counts in remote mode and local counts in local
             // mode without the reader having to know the rule.
@@ -84,22 +113,7 @@ fn execute() -> Result<()> {
             );
         }
         [command] if command == "write" => {
-            let mut bytes = Vec::new();
-            std::io::stdin()
-                .take((3 * MAX_CONFIG) as u64)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() >= 3 * MAX_CONFIG {
-                return Err(anyhow!("CPU scope request too large"));
-            }
-            let request: WriteRequest = serde_json::from_slice(&bytes)?;
-            if request.replacement.len() > MAX_CONFIG
-                || request
-                    .expected
-                    .as_ref()
-                    .is_some_and(|value| value.len() > MAX_CONFIG)
-            {
-                return Err(anyhow!("CPU scope too large"));
-            }
+            let request = read_write_request()?;
             Config::parse(&request.replacement).map_err(|error| anyhow!(error))?;
             atomic_compare_replace_preserving_metadata(
                 Path::new(CONFIG_PATH),
@@ -112,10 +126,50 @@ fn execute() -> Result<()> {
             .context("save CPU scope")?;
             println!("saved");
         }
+        [command] if command == "local-status" => {
+            let original = read_optional(
+                local_device_props::CONFIG_PATH,
+                MAX_CONFIG,
+                "local device-property scope",
+            )?;
+            let config = original
+                .as_deref()
+                .map(Config::parse)
+                .transpose()
+                .map_err(|error| anyhow!(error))?
+                .unwrap_or_default();
+            let profile = read_optional(
+                local_device_props::PROFILE_PATH,
+                local_device_props::MAX_PROFILE_BYTES,
+                "local device profile",
+            )?
+            .and_then(|contents| local_device_props::LocalDeviceProfile::parse(&contents).ok());
+            let source = read_relay_source();
+            println!(
+                "{}",
+                json!({"original": original, "config": config, "profile": profile,
+                "engine": "exp6", "standalone_active": standalone_active(),
+                "relay_mode": attestation_source_name(source)})
+            );
+        }
+        [command] if command == "local-write" => {
+            let request = read_write_request()?;
+            Config::parse(&request.replacement).map_err(|error| anyhow!(error))?;
+            atomic_compare_replace_preserving_metadata(
+                Path::new(local_device_props::CONFIG_PATH),
+                request.expected.as_deref().map(str::as_bytes),
+                request.replacement.as_bytes(),
+                0o600,
+                kmr_common::consts::KEYSTORE_UID,
+                kmr_common::consts::KEYSTORE_GID,
+            )
+            .context("save local device-property scope")?;
+            println!("saved");
+        }
         _ => {
             return Err(anyhow!(
-                "usage: ommega-cpu-policy status | write < request.json"
-            ))
+            "usage: ommega-cpu-policy status | write | local-status | local-write < request.json"
+        ))
         }
     }
     Ok(())

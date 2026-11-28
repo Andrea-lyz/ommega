@@ -35,13 +35,27 @@ namespace maskcpu {
 namespace {
 
 constexpr char kTag[] = "MaskCPU";
-constexpr uint32_t kProtocol = 0x4d435038;  // MCP7: pre IPC, post shared-memory coordination
+constexpr uint32_t kProtocol = 0x4d435039;  // MCP9: scoped relay/local mode, pre IPC, post shared-memory coordination
 
 struct ScopeRequest { uint32_t protocol; int32_t pid; uint32_t uid; char package[256]; };
-struct ScopeReply { uint32_t protocol; int32_t error; uint32_t debugLog; RuntimeProfile profile; };
+struct ScopeReply { uint32_t protocol; int32_t error; uint32_t debugLog; uint32_t mode; RuntimeProfile profile; };
 bool gAppDebugLogEnabled = false;
+bool gLocalHostAttestManufacturerLong = false;
+
+void captureLongProperty(void* cookie, const char*, const char* value, uint32_t serial) {
+    auto* longProperty = static_cast<bool*>(cookie);
+    *longProperty = (serial & kLongPropertyFlag) != 0 || strlen(value) >= kPropertyValueBytes;
+}
 
 void captureHostIdentity() {
+    if (kViewMode == ViewMode::LocalManufacturer) {
+        __system_property_get("ro.product.manufacturer", kHostValues[3]);
+        gLocalHostAttestManufacturerLong = false;
+        if (const prop_info* property = __system_property_find("ro.product.manufacturer_for_attestation")) {
+            __system_property_read_callback(property, captureLongProperty, &gLocalHostAttestManufacturerLong);
+        }
+        return;
+    }
     for (size_t i = 0; i < kIdentityCount; ++i) {
         char key[80];
         snprintf(key, sizeof(key), "ro.product.%s", kIdentity[i].property);
@@ -78,6 +92,7 @@ struct Plan {
     uint32_t identityFound;
     unsigned skippedAliases;
     bool directFound[kDirectCount];
+    bool localAttestManufacturerFound;
 };
 
 struct PropertyContext { Plan* plan; const prop_info* property; };
@@ -304,6 +319,17 @@ void planProperty(void* cookie, const char* name, const char* value, uint32_t se
         snprintf(key, sizeof(key), "ro.product.%s", kIdentity[i].property);
         if (strcmp(name, key) == 0) plan->identityFound |= 1u << i;
     }
+    if (kViewMode == ViewMode::LocalManufacturer) {
+        const bool manufacturer = strcmp(name, "ro.product.manufacturer") == 0;
+        const bool attestManufacturer = strcmp(name, "ro.product.manufacturer_for_attestation") == 0;
+        if (!manufacturer && !attestManufacturer) return;
+        if (attestManufacturer) plan->localAttestManufacturerFound = true;
+        if (manufacturer && strcmp(value, kIdentity[3].hostValue) != 0) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "unexpected host identity: %s=%s", name, value);
+            plan->error = EPROTO;
+            return;
+        }
+    }
     if (plan->error || strncmp(name, "ro.", 3) != 0) return;
     // The readonly property area stores long properties separately, and the host
     // snapshot buffer only covers the short form (92 bytes). Xiaomi's build
@@ -314,21 +340,25 @@ void planProperty(void* cookie, const char* name, const char* value, uint32_t se
         __android_log_print(ANDROID_LOG_INFO, kTag, "long property retained: %s (len=%zu)", name, strlen(value));
         return;
     }
-    const auto* direct = directProperty(name);
-    const char* replacement = direct ? direct->value : identityPropertyOverride(name);
-    bool uncovered = false;
-    if (const char* error = experimentHostError(name, value, &uncovered)) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "experiment refused: %s %s=%s", error, name, value);
-        plan->error = EPROTO;
-        return;
-    }
-    if (uncovered) {
-        ++plan->skippedAliases;
-        __android_log_print(ANDROID_LOG_INFO, kTag, "uncovered partition alias retained: %s=%s", name, value);
-        return;
-    }
-    if (!direct && replacement && replacement[0] == '\0') {
-        return; // Dedicated attestation properties remain empty; no insertion.
+    const auto* direct = kViewMode == ViewMode::LocalManufacturer ? nullptr : directProperty(name);
+    const char* replacement = kViewMode == ViewMode::LocalManufacturer
+        ? kIdentity[3].value
+        : direct ? direct->value : identityPropertyOverride(name);
+    if (kViewMode != ViewMode::LocalManufacturer) {
+        bool uncovered = false;
+        if (const char* error = experimentHostError(name, value, &uncovered)) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "experiment refused: %s %s=%s", error, name, value);
+            plan->error = EPROTO;
+            return;
+        }
+        if (uncovered) {
+            ++plan->skippedAliases;
+            __android_log_print(ANDROID_LOG_INFO, kTag, "uncovered partition alias retained: %s=%s", name, value);
+            return;
+        }
+        if (!direct && replacement && replacement[0] == '\0') {
+            return; // Dedicated attestation properties remain empty; no insertion.
+        }
     }
     if (!replacement || strcmp(value, replacement) == 0) return;
     // exp6 already patches the complete short prop_info union and length serial.
@@ -472,12 +502,15 @@ void companionWork(int socket) {
         strnlen(scope.package, sizeof(scope.package)) == sizeof(scope.package)) scopeReply.error = EPERM;
     else {
         strcpy(kTargetPackage, scope.package);
-        scopeReply.error = loadConfiguredProfile(scope.package, &scopeReply.profile);
+        ViewMode viewMode = ViewMode::RelayFull;
+        scopeReply.error = loadConfiguredView(scope.package, &scopeReply.profile, &viewMode);
+        if (!scopeReply.error) scopeReply.mode = static_cast<uint32_t>(viewMode);
         if (!scopeReply.error && !targetUidInstalled(scope.uid)) scopeReply.error = EPERM;
         if (!scopeReply.error) scopeReply.debugLog = readDebugLoggingSwitch() ? 1u : 0u;
     }
     if (!sendPacket(socket, &scopeReply, sizeof(scopeReply), nullptr, 0) || scopeReply.error) return;
     kRuntimeProfile = scopeReply.profile;
+    kViewMode = static_cast<ViewMode>(scopeReply.mode);
     captureHostIdentity();
     Request request{};
     ucred credentials{};
@@ -536,17 +569,29 @@ void companionWork(int socket) {
         if (__system_property_foreach(enumerateForPlan, &plan) != 0) {
             reply.error = EIO; break;
         }
-        if (plan.error || !plan.modelFound || plan.identityFound != ((1u << kIdentityCount) - 1)) {
-            reply.error = plan.error ? plan.error : ENODEV; break;
+        if (kViewMode == ViewMode::LocalManufacturer) {
+            if (plan.error || (plan.identityFound & (1u << 3)) == 0) {
+                reply.error = plan.error ? plan.error : ENODEV; break;
+            }
+            if (!plan.localAttestManufacturerFound) {
+                __android_log_print(ANDROID_LOG_INFO, kTag,
+                                    "host lacks property, keeping it absent: ro.product.manufacturer_for_attestation");
+            }
+        } else {
+            if (plan.error || !plan.modelFound || plan.identityFound != ((1u << kIdentityCount) - 1)) {
+                reply.error = plan.error ? plan.error : ENODEV; break;
+            }
         }
         // Readonly property areas cannot gain new entries. A target value for a
         // property this host never defines is simply unavailable here; the
         // identity five and ro.soc.model stay mandatory above, everything else
         // may keep the host's absent state instead of failing the whole view.
-        for (size_t i = 0; i < kDirectCount; ++i) {
-            if (!plan.directFound[i] && kDirectProperties[i].value[0]) {
-                __android_log_print(ANDROID_LOG_INFO, kTag,
-                                    "host lacks property, keeping it absent: %s", kDirectProperties[i].property);
+        if (kViewMode == ViewMode::RelayFull) {
+            for (size_t i = 0; i < kDirectCount; ++i) {
+                if (!plan.directFound[i] && kDirectProperties[i].value[0]) {
+                    __android_log_print(ANDROID_LOG_INFO, kTag,
+                                        "host lacks property, keeping it absent: %s", kDirectProperties[i].property);
+                }
             }
         }
         for (size_t i = 0; i < plan.count; ++i) {
@@ -592,8 +637,9 @@ void companionWork(int socket) {
     // metadata only; let zygote open its own O_RDONLY descriptors after receiving it.
     const bool delivered = sendPacket(socket, &reply, sizeof(reply), nullptr, 0);
     __android_log_print(delivered ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
-                        "companion metadata reply: sent=%s areas=%u patches=%u reply_fds=0 status=%d",
-                        delivered ? "yes" : "no", reply.count, reply.patches, reply.error);
+                        "companion metadata reply: sent=%s areas=%u patches=%u reply_fds=0 status=%d mode=%s",
+                        delivered ? "yes" : "no", reply.count, reply.patches, reply.error,
+                        kViewMode == ViewMode::LocalManufacturer ? "local" : "relay");
     if (!delivered && !reply.error && entered) {
         while (mounted > 0) umount2(plan.areas[--mounted].file.path, MNT_DETACH);
     }
@@ -643,8 +689,9 @@ void companionWork(int socket) {
         __atomic_store_n(&shared.get()->error, reply.error, __ATOMIC_RELAXED);
         __atomic_store_n(&shared.get()->done, 1u, __ATOMIC_RELEASE);
         __android_log_print(reply.error ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, kTag,
-                            "companion post-specialize shared status: areas=%u status=%d uid=%d pidfd_bound=yes",
-                            reply.count, reply.error, request.uid);
+                            "companion post-specialize shared status: areas=%u status=%d uid=%d pidfd_bound=yes mode=%s",
+                            reply.count, reply.error, request.uid,
+                            kViewMode == ViewMode::LocalManufacturer ? "local" : "relay");
     }
     // Temporary paths belong to the worker's original /dev, even if the app
     // switched to a different filesystem view during specialization.
@@ -818,17 +865,26 @@ bool preparePropertyView(zygisk::Api* api, int targetUid, const char* package, v
     const bool scopeReceived = receivePacket(socket.get(), &scopeReply, sizeof(scopeReply), unused, &unusedCount);
     for (size_t i = 0; i < unusedCount; ++i) close(unused[i]);
     if (!scopeReceived || unusedCount || scopeReply.protocol != kProtocol || scopeReply.error ||
-        scopeReply.debugLog > 1) return false;
+        scopeReply.debugLog > 1 ||
+        (scopeReply.mode != static_cast<uint32_t>(ViewMode::RelayFull) &&
+         scopeReply.mode != static_cast<uint32_t>(ViewMode::LocalManufacturer))) return false;
     kRuntimeProfile = scopeReply.profile;
+    kViewMode = static_cast<ViewMode>(scopeReply.mode);
     gAppDebugLogEnabled = scopeReply.debugLog == 1;
     // One diagnostic line per specialized process: which app requested the view
     // and the identity it will observe. Without it a report can only show that
     // the feature is enabled, not whether it reached a particular package.
-    MASKCPU_APP_LOG(ANDROID_LOG_INFO, kTag,
-                    "property view scope: package=%s uid=%d pid=%d brand=%s device=%s product=%s "
-                    "manufacturer=%s model=%s",
-                    package, targetUid, getpid(), kIdentity[0].value, kIdentity[1].value,
-                    kIdentity[2].value, kIdentity[3].value, kIdentity[4].value);
+    if (kViewMode == ViewMode::LocalManufacturer) {
+        MASKCPU_APP_LOG(ANDROID_LOG_INFO, kTag,
+                        "property view scope: mode=local package=%s uid=%d pid=%d manufacturer=%s",
+                        package, targetUid, getpid(), kIdentity[3].value);
+    } else {
+        MASKCPU_APP_LOG(ANDROID_LOG_INFO, kTag,
+                        "property view scope: package=%s uid=%d pid=%d brand=%s device=%s product=%s "
+                        "manufacturer=%s model=%s",
+                        package, targetUid, getpid(), kIdentity[0].value, kIdentity[1].value,
+                        kIdentity[2].value, kIdentity[3].value, kIdentity[4].value);
+    }
     captureHostIdentity();
     Fd stateFd(memfd_create("maskcpu-view-status", MFD_CLOEXEC));
     if (stateFd.get() < 0 || ftruncate(stateFd.get(), sysconf(_SC_PAGESIZE)) != 0) {
@@ -935,6 +991,51 @@ static bool verifyPolicy(const char* expected, const char* actual, bool preserve
 }
 
 bool verifyPropertyView() {
+    if (kViewMode == ViewMode::LocalManufacturer) {
+        bool nativeOk = verifyNativeKey("ro.product.manufacturer", kIdentity[3].value);
+        char manufacturer[PROP_VALUE_MAX]{}, attest[PROP_VALUE_MAX]{};
+        __system_property_get("ro.product.manufacturer", manufacturer);
+        const bool attestPresent = __system_property_find("ro.product.manufacturer_for_attestation") != nullptr;
+        const bool hostAttestLong = gLocalHostAttestManufacturerLong;
+        if (attestPresent) {
+            __system_property_get("ro.product.manufacturer_for_attestation", attest);
+            if (hostAttestLong) {
+                bool remainsLong = false;
+                __system_property_read_callback(__system_property_find("ro.product.manufacturer_for_attestation"),
+                                                captureLongProperty, &remainsLong);
+                nativeOk &= remainsLong;
+            } else {
+                nativeOk &= verifyNativeKey("ro.product.manufacturer_for_attestation", kIdentity[3].value);
+            }
+        }
+        MASKCPU_APP_LOG(nativeOk ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
+                        "native local manufacturer=%s attest=%s verified=%s",
+                        manufacturer, attestPresent ? attest : "<absent>", nativeOk ? "yes" : "no");
+
+        constexpr size_t listingCapacity = 1024 * 1024;
+        char* listing = static_cast<char*>(malloc(listingCapacity));
+        bool childOk = listing && childGetprop(listing, listingCapacity);
+        char child[PROP_VALUE_MAX]{}, childAttest[512]{};
+        if (childOk) {
+            childOk &= listingValue(listing, "ro.product.manufacturer", child, sizeof(child), false) &&
+                strcmp(child, kIdentity[3].value) == 0;
+            if (!hostAttestLong) {
+                const bool attestListed = listingValue(listing, "ro.product.manufacturer_for_attestation",
+                                                       childAttest, sizeof(childAttest), !attestPresent);
+                childOk &= attestListed && (!attestPresent
+                    ? !childAttest[0]
+                    : strcmp(childAttest, kIdentity[3].value) == 0);
+            }
+        }
+        free(listing);
+        MASKCPU_APP_LOG(childOk ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
+                        "child local manufacturer=%s attest=%s verified=%s",
+                        child, childAttest[0] ? childAttest : "<empty>", childOk ? "yes" : "no");
+        const bool complete = nativeOk && childOk;
+        MASKCPU_APP_LOG(complete ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
+                        "local manufacturer native/child complete=%s", complete ? "yes" : "no");
+        return complete;
+    }
     char native[kIdentityCount][PROP_VALUE_MAX]{}, attest[kIdentityCount][PROP_VALUE_MAX]{};
     char vendor[kIdentityCount][PROP_VALUE_MAX]{};
     bool nativeOk = true;

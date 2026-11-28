@@ -103,5 +103,40 @@ int main() {
         assert(!maskcpu::patchProperties(bytes, sizeof(bytes), &patch, 1));
         assert(bytes[132] == first);
     }
+    assert(maskcpu::parseRelayModeIsLocal("local"));
+    assert(maskcpu::parseRelayModeIsLocal("  local\r\n"));
+    assert(!maskcpu::parseRelayModeIsLocal("remote"));
+    assert(!maskcpu::parseRelayModeIsLocal("localx"));
+    assert(!maskcpu::parseRelayModeIsLocal(nullptr));
+    auto localText = [](const char* manufacturer) {
+        return std::string("version=1\nsource=keybox-strongbox.xml\nmanufacturer=") + manufacturer + "\n";
+    };
+    char manufacturer[92]{}, source[24]{};
+    {
+        auto text = localText("Google");
+        assert(maskcpu::parseLocalProfile(text.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+        assert(!strcmp(manufacturer, "Google") && !strcmp(source, "keybox-strongbox.xml"));
+    }
+    {
+        auto text = localText(limit.c_str());
+        assert(maskcpu::parseLocalProfile(text.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+        text = localText(oversized.c_str());
+        assert(!maskcpu::parseLocalProfile(text.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+    }
+    for (std::string bad : {
+        std::string("version=1\nsource=keybox.xml\n"),
+        std::string("version=2\nsource=keybox.xml\nmanufacturer=Google\n"),
+        std::string("version=1\nsource=other.xml\nmanufacturer=Google\n"),
+        std::string("version=1\nsource=keybox.xml\nmanufacturer=\n"),
+        std::string("version=1\nsource=keybox.xml\nmanufacturer=Google\nunknown=x\n"),
+        std::string("version=1\nsource=keybox.xml\nsource=keybox.xml\nmanufacturer=Google\n"),
+    }) {
+        assert(!maskcpu::parseLocalProfile(bad.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+    }
+    {
+        std::string text = "version=1\nsource=keybox.xml\nmanufacturer=Google\n";
+        assert(maskcpu::parseLocalProfile(text.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+        assert(!strcmp(source, "keybox.xml"));
+    }
     puts("B identity v2 scope/profile and readonly-record contract checks passed");
 }

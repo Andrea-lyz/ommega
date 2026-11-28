@@ -768,6 +768,12 @@ impl KeystoreSecurityLevel {
             ))?,
             KeyMintBackend::System(_) => false,
         };
+        let manufacturer_override = match &self.keymint {
+            KeyMintBackend::Ommega(keymint) => {
+                keymint.resolve_local_manufacturer_override(params, caller_packages)
+            }
+            KeyMintBackend::System(_) => None,
+        };
         crate::remote::attestation_metrics::clear_attempt();
         let result = map_km_error({
             let _wp = self.watch_millis(
@@ -775,9 +781,12 @@ impl KeystoreSecurityLevel {
                 5000,
             );
             match &self.keymint {
-                KeyMintBackend::Ommega(keymint) => {
-                    keymint.generate_key_with_policy(params, attest_key, authorize_on_a)
-                }
+                KeyMintBackend::Ommega(keymint) => keymint.generate_key_with_policy(
+                    params,
+                    attest_key,
+                    authorize_on_a,
+                    manufacturer_override.as_deref(),
+                ),
                 KeyMintBackend::System(keymint) => keymint.generateKey(params, attest_key),
             }
         });
@@ -828,9 +837,12 @@ impl KeystoreSecurityLevel {
                 5000,
             );
             match &self.keymint {
-                KeyMintBackend::Ommega(keymint) => {
-                    keymint.generate_key_with_policy(&swapped_params, attest_key, authorize_on_a)
-                }
+                KeyMintBackend::Ommega(keymint) => keymint.generate_key_with_policy(
+                    &swapped_params,
+                    attest_key,
+                    authorize_on_a,
+                    manufacturer_override.as_deref(),
+                ),
                 KeyMintBackend::System(keymint) => keymint.generateKey(&swapped_params, attest_key),
             }
         })

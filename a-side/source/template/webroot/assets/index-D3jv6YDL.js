@@ -2876,6 +2876,187 @@ async function ommegaCpuToggleSystem() {
   }
 }
 
+let ommegaLocalPropsState = null, ommegaLocalPropsDraft = null, ommegaLocalPropsAppsDraft = null;
+let ommegaLocalPropsBusy = false, ommegaLocalPropsLoadingApps = false;
+let ommegaLocalPropsSession = 0, ommegaLocalPropsAppSession = 0;
+let ommegaLocalPropsInventory = [], ommegaLocalPropsLimit = 40, ommegaLocalPropsSystemsLoaded = false;
+
+function ommegaLocalPropsCommand(command, payload = null) {
+  if (!["local-status", "local-write"].includes(command)) throw new Error("Unsupported device property command");
+  const prefix = ['set -e',
+    'ommega_cpu_writer="/data/adb/modules/ommega/libs/arm64-v8a/ommega-cpu-policy"',
+    'if [ ! -x "$ommega_cpu_writer" ]; then ommega_cpu_writer="/data/adb/modules/ommega/libs/x86_64/ommega-cpu-policy"; fi',
+    '[ -x "$ommega_cpu_writer" ] || { echo "CPU policy writer unavailable; install the complete A module" >&2; exit 1; }'];
+  prefix.push(payload === null ? '"$ommega_cpu_writer" local-status' :
+    "printf '%s' '" + ommegaSoterRemoteBase64(JSON.stringify(payload)) + "' | base64 -d | \"$ommega_cpu_writer\" local-write");
+  return prefix.join("\n");
+}
+
+async function ommegaLocalPropsRead() {
+  const response = await ommegaReadOnly(ommegaLocalPropsCommand("local-status"));
+  if (Number(response.errno) !== 0) throw new Error(response.stderr || "Could not read device property scope");
+  const state = JSON.parse(response.stdout);
+  ommegaCpuValidate(state.config);
+  if (state.original !== null && typeof state.original !== "string") throw new Error("Invalid device property response");
+  if (state.engine !== "exp6" || typeof state.standalone_active !== "boolean") throw new Error("Incompatible CPU module");
+  if (state.profile !== null && (!state.profile || typeof state.profile.manufacturer !== "string" || typeof state.profile.source !== "string"))
+    throw new Error("Invalid device property profile");
+  return state;
+}
+
+function ommegaLocalPropsStatus(message, apps = false) {
+  const element = document.getElementById(apps ? "ommega-local-props-app-status" : "ommega-local-props-status");
+  if (element) element.textContent = message;
+}
+
+function ommegaLocalPropsSync() {
+  const get = id => document.getElementById(id);
+  const policy = get("ommega-local-props-policy-dialog");
+  if (!policy) return;
+  for (const control of policy.querySelectorAll("button,input"))
+    control.disabled = control.id !== "ommega-local-props-policy-back" && (ommegaLocalPropsBusy || !ommegaLocalPropsDraft && control.id !== "ommega-local-props-reload");
+  if (ommegaLocalPropsDraft) get("ommega-local-props-enabled").checked = ommegaLocalPropsDraft.enabled;
+  const profile = ommegaLocalPropsState?.profile;
+  const profileReady = !!(profile?.manufacturer && profile?.source);
+  get("ommega-local-props-save").disabled = ommegaLocalPropsBusy || !ommegaLocalPropsDraft ||
+    ommegaLocalPropsDraft.enabled && (!profileReady || ommegaLocalPropsState?.standalone_active);
+  get("ommega-local-props-scope-count").textContent = ommegaUiLocalize("已选应用 / Selected apps") + ": " + (ommegaLocalPropsDraft?.packages.length || 0);
+  get("ommega-local-props-manufacturer").textContent = profile?.manufacturer || "—";
+  get("ommega-local-props-source").textContent = profile?.source || "—";
+  get("ommega-local-props-profile-note").textContent = ommegaUiLocalize(ommegaLocalPropsState?.standalone_active
+    ? "独立 MaskCPU 仍已启用。请先停用独立模块，并在 A 重启后使用此入口。 / Standalone MaskCPU is active. Disable it and restart A before using this entry."
+    : profileReady ? "制造商来自本机 Keybox 的 RKP 证书。 / The manufacturer comes from this device's keybox RKP certificate."
+      : "Keybox 中没有可用的制造商信息。 / No manufacturer information is available in the keybox.");
+  const summary = get("ommega-local-props-summary");
+  if (ommegaLocalPropsState) summary.textContent = ommegaUiLocalize(ommegaLocalPropsState.config.enabled ? "已启用 / Enabled" : "已关闭 / Off") +
+    " · " + ommegaLocalPropsState.config.packages.length + " " + ommegaUiLocalize("个应用 / apps");
+  for (const control of get("ommega-local-props-app-dialog").querySelectorAll("button,input"))
+    control.disabled = control.id !== "ommega-local-props-app-back" && (ommegaLocalPropsLoadingApps || ommegaLocalPropsBusy);
+}
+
+async function ommegaLocalPropsRefresh() {
+  if (ommegaLocalPropsBusy) return;
+  const session = ++ommegaLocalPropsSession;
+  ommegaLocalPropsBusy = true; ommegaLocalPropsSync();
+  ommegaLocalPropsStatus(ommegaUiLocalize("正在读取… / Loading…"));
+  try {
+    const state = await ommegaLocalPropsRead();
+    if (session !== ommegaLocalPropsSession) return;
+    ommegaLocalPropsState = state;
+    ommegaLocalPropsDraft = {enabled:state.config.enabled, packages:[...state.config.packages]};
+    ommegaLocalPropsStatus("");
+  } catch (error) {
+    if (session === ommegaLocalPropsSession) {
+      ommegaLocalPropsState = null; ommegaLocalPropsDraft = null;
+      ommegaLocalPropsStatus(ommegaUiLocalize("读取失败 / Could not load settings") + ": " + error.message);
+      document.getElementById("ommega-local-props-summary").textContent = ommegaUiLocalize("状态不可用 / Status unavailable");
+    }
+  } finally { ommegaLocalPropsBusy = false; ommegaLocalPropsSync(); }
+}
+
+async function ommegaLocalPropsOpenPolicy() {
+  const dialog = document.getElementById("ommega-local-props-policy-dialog");
+  if (dialog.open) return;
+  dialog.showModal();
+  await ommegaLocalPropsRefresh();
+}
+
+async function ommegaLocalPropsSave() {
+  if (ommegaLocalPropsBusy || !ommegaLocalPropsDraft || !ommegaLocalPropsState) return;
+  const config = {enabled:ommegaLocalPropsDraft.enabled, packages:[...ommegaLocalPropsDraft.packages]};
+  if (config.enabled && (!ommegaLocalPropsState.profile?.manufacturer || ommegaLocalPropsState.standalone_active)) return;
+  ommegaLocalPropsBusy = true; ommegaLocalPropsSync();
+  ommegaLocalPropsStatus(ommegaUiLocalize("正在保存… / Saving…"));
+  try {
+    const response = await _(ommegaLocalPropsCommand("local-write", {expected:ommegaLocalPropsState.original, replacement:ommegaCpuText(config)}));
+    if (Number(response.errno) !== 0) throw new Error(response.stderr || "Could not save device property scope");
+    const state = await ommegaLocalPropsRead();
+    if (ommegaCpuText(state.config) !== ommegaCpuText(config)) throw new Error("Device property scope readback did not match");
+    ommegaLocalPropsState = state; ommegaLocalPropsDraft = {...state.config, packages:[...state.config.packages]};
+    document.getElementById("ommega-local-props-policy-dialog").close();
+  } catch (error) { ommegaLocalPropsStatus(ommegaUiLocalize("保存失败 / Could not save settings") + ": " + error.message); }
+  finally { ommegaLocalPropsBusy = false; ommegaLocalPropsSync(); }
+}
+
+function ommegaLocalPropsRenderApps() {
+  const get = id => document.getElementById(id);
+  if (!ommegaLocalPropsAppsDraft) return;
+  const query = get("ommega-local-props-search").value.trim().toLocaleLowerCase();
+  const system = get("ommega-local-props-system").checked;
+  const matches = ommegaLocalPropsInventory.filter(app => (system || !app.system) &&
+    (app.appName + " " + app.packageName).toLocaleLowerCase().includes(query));
+  const list = get("ommega-local-props-app-list"); list.replaceChildren();
+  for (const app of matches.slice(0, ommegaLocalPropsLimit)) {
+    const row = document.createElement("label"); row.className = "ommega-auth-app";
+    const picture = document.createElement("span"); picture.className = "ommega-auth-icon"; picture.setAttribute("aria-hidden", "true");
+    const fallback = document.createElement("span"); fallback.textContent = [...app.appName][0] || "A";
+    const image = document.createElement("img"); image.alt = ""; image.width = 40; image.height = 40; image.loading = "lazy"; image.decoding = "async";
+    picture.append(fallback, image); ommegaAuthLoadIcon(image, app.packageName);
+    const name = document.createElement("span"); name.className = "ommega-auth-app-name";
+    const title = document.createElement("strong"); title.textContent = app.appName;
+    const pkg = document.createElement("small"); pkg.textContent = app.packageName; name.append(title, pkg);
+    const check = document.createElement("input"); check.type = "checkbox"; check.checked = ommegaLocalPropsAppsDraft.has(app.packageName);
+    check.setAttribute("aria-label", app.appName + " — " + app.packageName);
+    check.addEventListener("change", () => {
+      if (check.checked) ommegaLocalPropsAppsDraft.add(app.packageName); else ommegaLocalPropsAppsDraft.delete(app.packageName);
+      ommegaLocalPropsStatus(ommegaUiLocalize("已选应用 / Selected apps") + ": " + ommegaLocalPropsAppsDraft.size, true);
+    });
+    row.append(picture, name, check); list.appendChild(row);
+  }
+  get("ommega-local-props-more").hidden = matches.length <= ommegaLocalPropsLimit;
+  ommegaLocalPropsStatus(ommegaUiLocalize("匹配应用 / Matching apps") + ": " + matches.length + " · " +
+    ommegaUiLocalize("已选 / Selected") + ": " + ommegaLocalPropsAppsDraft.size, true);
+}
+
+async function ommegaLocalPropsOpenApps() {
+  if (ommegaLocalPropsBusy || !ommegaLocalPropsDraft) return;
+  const session = ++ommegaLocalPropsAppSession;
+  ommegaLocalPropsAppsDraft = new Set(ommegaLocalPropsDraft.packages);
+  ommegaLocalPropsInventory = []; ommegaLocalPropsLimit = 40; ommegaLocalPropsSystemsLoaded = false;
+  ommegaLocalPropsLoadingApps = true;
+  const get = id => document.getElementById(id), dialog = get("ommega-local-props-app-dialog");
+  get("ommega-local-props-search").value = ""; get("ommega-local-props-system").checked = false;
+  get("ommega-local-props-app-list").replaceChildren(); get("ommega-local-props-more").hidden = true;
+  dialog.showModal(); ommegaLocalPropsSync();
+  ommegaLocalPropsStatus(ommegaUiLocalize("正在读取用户应用… / Loading user apps…"), true);
+  try {
+    const apps = await ommegaAuthReadApps("user");
+    if (session !== ommegaLocalPropsAppSession || !dialog.open) return;
+    const byPackage = new Map(apps.map(app => [app.packageName, app]));
+    for (const pkg of ommegaLocalPropsAppsDraft) if (!byPackage.has(pkg)) byPackage.set(pkg, {packageName:pkg, appName:pkg, system:false});
+    ommegaLocalPropsInventory = [...byPackage.values()].sort((a,b) => a.appName.localeCompare(b.appName));
+    ommegaLocalPropsRenderApps();
+  } catch (error) {
+    if (session === ommegaLocalPropsAppSession) ommegaLocalPropsStatus(ommegaUiLocalize("读取应用失败，请返回重试 / Could not load apps; go back and retry") + ": " + error.message, true);
+  } finally {
+    if (session === ommegaLocalPropsAppSession) { ommegaLocalPropsLoadingApps = false; ommegaLocalPropsSync(); }
+  }
+}
+
+async function ommegaLocalPropsToggleSystem() {
+  const get = id => document.getElementById(id);
+  ommegaLocalPropsLimit = 40;
+  if (!get("ommega-local-props-system").checked || ommegaLocalPropsSystemsLoaded) { ommegaLocalPropsRenderApps(); return; }
+  if (ommegaLocalPropsLoadingApps) return;
+  const session = ommegaLocalPropsAppSession;
+  ommegaLocalPropsLoadingApps = true; ommegaLocalPropsSync();
+  try {
+    const apps = await ommegaAuthReadApps("system");
+    if (session !== ommegaLocalPropsAppSession) return;
+    const byPackage = new Map(ommegaLocalPropsInventory.map(app => [app.packageName, app]));
+    for (const app of apps) byPackage.set(app.packageName, app);
+    ommegaLocalPropsInventory = [...byPackage.values()].sort((a,b) => a.appName.localeCompare(b.appName));
+    ommegaLocalPropsSystemsLoaded = true; ommegaLocalPropsRenderApps();
+  } catch (error) {
+    if (session === ommegaLocalPropsAppSession) {
+      get("ommega-local-props-system").checked = false;
+      ommegaLocalPropsStatus(ommegaUiLocalize("读取系统应用失败 / Could not load system apps") + ": " + error.message, true);
+    }
+  } finally {
+    if (session === ommegaLocalPropsAppSession) { ommegaLocalPropsLoadingApps = false; ommegaLocalPropsSync(); }
+  }
+}
+
 function ommegaInstallCpuMask() {
   const slot = document.getElementById("om-cpu-mask-slot");
   if (!slot || document.getElementById("ommega-cpu-mask")) return false;
@@ -2883,7 +3064,8 @@ function ommegaInstallCpuMask() {
   const back = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m14 5-7 7 7 7"/></svg>';
   const forward = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>';
   panel.innerHTML = ommegaUiLocalizeHtml(
-    '<button type="button" id="ommega-cpu-open" class="om-action"><span>CPU 与设备属性 / CPU and device properties<small id="ommega-cpu-summary">正在读取… / Loading…</small></span>' + forward + '</button>' +
+    '<button type="button" id="ommega-cpu-open" class="om-action om-relay-only"><span>CPU 与设备属性 / CPU and device properties<small id="ommega-cpu-summary">正在读取… / Loading…</small></span>' + forward + '</button>' +
+    '<button type="button" id="ommega-local-props-open" class="om-action om-local-only"><span>设备属性 / Device properties<small id="ommega-local-props-summary">正在读取… / Loading…</small></span>' + forward + '</button>' +
     '<dialog id="ommega-cpu-policy-dialog" class="ommega-auth-modal" aria-labelledby="ommega-cpu-heading" data-om-return-focus="ommega-cpu-open">' +
     '<header class="ommega-auth-toolbar"><button type="button" id="ommega-cpu-policy-back" class="om-button secondary">' + back + '<span>返回 / Back</span></button><h2 id="ommega-cpu-heading">CPU 与设备属性 / CPU and device properties</h2></header>' +
     '<div class="ommega-auth-policy-content"><label class="ommega-cpu-enable"><input type="checkbox" role="switch" id="ommega-cpu-enabled"><span><strong>启用应用属性视图 / Enable app property view</strong><small>仅对下方选定的应用生效。 / Applies only to the apps selected below.</small></span></label>' +
@@ -2901,6 +3083,22 @@ function ommegaInstallCpuMask() {
     '<small>确认范围后，返回上一级保存设置。 / Confirm the scope, then save settings in the previous dialog.</small><div id="ommega-cpu-app-status" role="status" aria-live="polite"></div></div>' +
     '<div id="ommega-cpu-app-list"></div><button type="button" id="ommega-cpu-more" class="om-button secondary" hidden>显示更多 / Show more</button></dialog>');
   slot.appendChild(panel);
+  panel.insertAdjacentHTML('beforeend', ommegaUiLocalizeHtml(
+    '<dialog id="ommega-local-props-policy-dialog" class="ommega-auth-modal" aria-labelledby="ommega-local-props-heading" data-om-return-focus="ommega-local-props-open">' +
+    '<header class="ommega-auth-toolbar"><button type="button" id="ommega-local-props-policy-back" class="om-button secondary">' + back + '<span>返回 / Back</span></button><h2 id="ommega-local-props-heading">设备属性 / Device properties</h2></header>' +
+    '<div class="ommega-auth-policy-content"><label class="ommega-cpu-enable"><input type="checkbox" role="switch" id="ommega-local-props-enabled"><span><strong>启用设备属性视图 / Enable device property view</strong><small>仅对下方选定的应用生效。 / Applies only to the apps selected below.</small></span></label>' +
+    '<button type="button" id="ommega-local-props-apps" class="om-action"><span>选择作用域 / Choose scope<small id="ommega-local-props-scope-count"></small></span>' + forward + '</button>' +
+    '<h3>Keybox</h3><dl class="ommega-cpu-properties"><dt>制造商 / Manufacturer</dt><dd id="ommega-local-props-manufacturer">—</dd><dt>来源 / Source</dt><dd id="ommega-local-props-source">—</dd></dl>' +
+    '<p class="ommega-auth-note" id="ommega-local-props-profile-note"></p><p class="ommega-auth-note">本机模式仅替换制造商及专用于证明的制造商属性。保存后重新打开目标应用生效。 / Local mode replaces only the manufacturer and its attestation-specific property. Reopen target apps after saving.</p>' +
+    '<div id="ommega-local-props-status" role="status" aria-live="polite"></div><div class="ommega-auth-actions"><button type="button" id="ommega-local-props-reload" class="om-button secondary">重新读取 / Reload</button><button type="button" id="ommega-local-props-save" class="om-button">保存设置 / Save settings</button></div></div></dialog>'));
+  panel.insertAdjacentHTML('beforeend', ommegaUiLocalizeHtml(
+    '<dialog id="ommega-local-props-app-dialog" class="ommega-auth-modal" aria-labelledby="ommega-local-props-app-heading" data-om-return-focus="ommega-local-props-apps">' +
+    '<header class="ommega-auth-toolbar"><button type="button" id="ommega-local-props-app-back" class="om-button secondary">' + back + '<span>返回 / Back</span></button><h2 id="ommega-local-props-app-heading">选择作用域 / Choose scope</h2><button type="button" id="ommega-local-props-app-confirm" class="om-button">确认 / Confirm</button></header>' +
+    '<div class="ommega-auth-app-filters"><label for="ommega-local-props-search">搜索应用名称或包名 / Search app name or package</label><input id="ommega-local-props-search" type="search" autocomplete="off">' +
+    '<label class="ommega-auth-system-option"><input id="ommega-local-props-system" type="checkbox" role="switch"><span>显示系统应用 / Show system apps</span></label>' +
+    '<small>确认范围后，返回上一级保存设置。 / Confirm the scope, then save settings in the previous dialog.</small><div id="ommega-local-props-app-status" role="status" aria-live="polite"></div></div>' +
+    '<div id="ommega-local-props-app-list"></div><button type="button" id="ommega-local-props-more" class="om-button secondary" hidden>显示更多 / Show more</button></dialog>'));
+
   const get = id => document.getElementById(id);
   get("ommega-cpu-open").addEventListener("click", ommegaCpuOpenPolicy);
   get("ommega-cpu-reload").addEventListener("click", ommegaCpuRefresh);
@@ -2924,6 +3122,29 @@ function ommegaInstallCpuMask() {
   get("ommega-cpu-search").addEventListener("input", () => { ommegaCpuLimit = 40; ommegaCpuRenderApps(); });
   get("ommega-cpu-system").addEventListener("change", ommegaCpuToggleSystem);
   get("ommega-cpu-more").addEventListener("click", () => { ommegaCpuLimit += 40; ommegaCpuRenderApps(); });
+  get("ommega-local-props-open").addEventListener("click", ommegaLocalPropsOpenPolicy);
+  get("ommega-local-props-reload").addEventListener("click", ommegaLocalPropsRefresh);
+  get("ommega-local-props-save").addEventListener("click", ommegaLocalPropsSave);
+  get("ommega-local-props-apps").addEventListener("click", ommegaLocalPropsOpenApps);
+  get("ommega-local-props-policy-back").addEventListener("click", () => get("ommega-local-props-policy-dialog").close());
+  get("ommega-local-props-app-back").addEventListener("click", () => get("ommega-local-props-app-dialog").close());
+  get("ommega-local-props-app-dialog").addEventListener("close", () => {
+    ++ommegaLocalPropsAppSession; ommegaLocalPropsLoadingApps = false; ommegaLocalPropsAppsDraft = null; ommegaLocalPropsSync();
+  });
+  get("ommega-local-props-enabled").addEventListener("change", () => {
+    if (ommegaLocalPropsDraft) ommegaLocalPropsDraft.enabled = get("ommega-local-props-enabled").checked;
+    ommegaLocalPropsStatus(ommegaUiLocalize("设置尚未保存 / Settings not saved yet")); ommegaLocalPropsSync();
+  });
+  get("ommega-local-props-app-confirm").addEventListener("click", () => {
+    if (!ommegaLocalPropsAppsDraft || ommegaLocalPropsLoadingApps) return;
+    ommegaLocalPropsDraft.packages = [...ommegaLocalPropsAppsDraft].sort();
+    get("ommega-local-props-app-dialog").close();
+    ommegaLocalPropsStatus(ommegaUiLocalize("范围已确认，请保存设置 / Scope confirmed; save settings")); ommegaLocalPropsSync();
+  });
+  get("ommega-local-props-search").addEventListener("input", () => { ommegaLocalPropsLimit = 40; ommegaLocalPropsRenderApps(); });
+  get("ommega-local-props-system").addEventListener("change", ommegaLocalPropsToggleSystem);
+  get("ommega-local-props-more").addEventListener("click", () => { ommegaLocalPropsLimit += 40; ommegaLocalPropsRenderApps(); });
+  ommegaLocalPropsRefresh();
   ommegaCpuRefresh(); return true;
 }
 
@@ -3193,6 +3414,10 @@ async function ommegaRefreshRelayMode() {
 
 function ommegaRelayOnly(card) {
   return String(card).replace('class="panel policy-card"', 'class="panel policy-card om-relay-only"');
+}
+
+function ommegaLocalOnly(card) {
+  return String(card).replace('class="panel policy-card"', 'class="panel policy-card om-local-only"');
 }
 
 async function ommegaReadAppFile(path) {
@@ -3507,7 +3732,10 @@ async function ommegaDetailLoad(session, refreshScope = false) {
   const revision = state.revision || 0, generation = ommegaTargetSnapshotGeneration;
   const load = state.load = (state.load || 0) + 1;
   const reads = [ommegaReadAppFile(OMMEGA_TARGET_SECURITY), ommegaAuthRead(), ommegaCpuRead(), ommegaReadAppFile(OMMEGA_LOCAL_KEYGEN)];
-  if (refreshScope) reads.push(ommegaReadAppFile(OMMEGA_APP_TARGET), ommegaReadOnly('base64 < "' + OMMEGA_SCOPE_CONFIG + '"'));
+  reads.push(
+    refreshScope ? ommegaReadAppFile(OMMEGA_APP_TARGET) : Promise.resolve(null),
+    refreshScope ? ommegaReadOnly('base64 < "' + OMMEGA_SCOPE_CONFIG + '"') : Promise.resolve(null),
+    ommegaLocalPropsRead());
   const results = await Promise.allSettled(reads);
   // A same-session save can start and finish before these reads return. Its
   // revision, not just its pending flag, protects the confirmed new values.
@@ -3519,7 +3747,7 @@ async function ommegaDetailLoad(session, refreshScope = false) {
     ommegaDetailMessage(id, String(error?.message || error), true);
     if (controls) ommegaDetailControls(controls, true);
   };
-  const [security, auth, cpu, localTiming, target, injector] = results;
+  const [security, auth, cpu, localTiming, target, injector, localProps] = results;
   try {
     if (security.status !== "fulfilled") throw security.reason;
     const policy = ommegaEditSecurityPolicy(security.value, state.pkg, null);
@@ -3565,6 +3793,37 @@ async function ommegaDetailLoad(session, refreshScope = false) {
       ? ommegaDetailText("需要启用 Zygisk，保存后重新打开应用。", "Requires Zygisk; reopen the app after saving.")
       : ommegaDetailText("属性功能当前关闭。", "The property feature is currently off."));
   } catch (error) { failed("om-detail-cpu-status", error); document.getElementById("om-detail-cpu").disabled = true; }
+  try {
+    if (localProps.status !== "fulfilled") throw localProps.reason;
+    const box = document.getElementById("om-detail-local-props");
+    if (box) {
+      const read = localProps.value;
+      const checked = read.config.enabled && read.config.packages.includes(state.pkg);
+      const manufacturer = read.profile?.manufacturer || "";
+      const unavailable = !manufacturer || read.standalone_active;
+      box.checked = checked;
+      box.disabled = unavailable && !checked;
+      const needsGlobalSettings = !read.config.enabled && read.config.packages.some(pkg => pkg !== state.pkg);
+      document.getElementById("om-detail-local-props-settings").hidden = !needsGlobalSettings;
+      const localPropsNote = manufacturer && !read.standalone_active
+        ? " · " + ommegaDetailText(read.config.enabled
+          ? "需要启用 Zygisk，保存后重新打开应用。"
+          : "设备属性功能当前关闭。", read.config.enabled
+          ? "Requires Zygisk; reopen the app after saving."
+          : "The device property feature is currently off.")
+        : "";
+      ommegaDetailMessage("om-detail-local-props-status", manufacturer
+        ? ommegaDetailText("制造商", "Manufacturer") + ": " + manufacturer + " (" + read.profile.source + ")" + (read.standalone_active ? " · " + ommegaDetailText("独立 MaskCPU 仍已启用", "standalone MaskCPU is active") : "") + localPropsNote
+        : ommegaDetailText("Keybox 中没有可用的制造商信息。", "No manufacturer information is available in the keybox."));
+    }
+  } catch (error) {
+    // This parallel local-only card is absent in relay-mode and older WebUI
+    // shells. Report its own state honestly without failing unrelated policy
+    // reads that share the detail refresh.
+    ommegaDetailMessage("om-detail-local-props-status", String(error?.message || error), true);
+    const box = document.getElementById("om-detail-local-props");
+    if (box) box.disabled = true;
+  }
   if (refreshScope) {
     const input = document.getElementById("om-detail-scope");
     try {
@@ -3790,6 +4049,44 @@ async function ommegaDetailSaveCpu(box) {
   }
 }
 
+async function ommegaDetailSaveLocalProps(box) {
+  const state = ommegaDetail;
+  if (!state) return;
+  state.revision = (state.revision || 0) + 1;
+  state.pending = (state.pending || 0) + 1;
+  const session = state.session, requested = box.checked;
+  let readable = true;
+  box.disabled = true;
+  try {
+    const read = await ommegaLocalPropsRead();
+    const packages = new Set(read.config.packages);
+    if (requested) {
+      const ready = !!read.profile?.manufacturer;
+      if (!ready || read.standalone_active) throw new Error(ommegaDetailText("Keybox 制造商不可用或独立模块仍在运行", "Keybox manufacturer unavailable or standalone module active"));
+      if (!read.config.enabled && [...packages].some(pkg => pkg !== state.pkg)) throw new Error(ommegaDetailText("已有其他保存的应用，请先在设备属性总设置中启用", "Other apps are saved; enable device properties in global settings first"));
+      packages.add(state.pkg);
+    } else packages.delete(state.pkg);
+    const config = {enabled:requested || read.config.enabled, packages:[...packages]};
+    const response = await _(ommegaLocalPropsCommand("local-write", {expected:read.original, replacement:ommegaCpuText(config)}));
+    if (Number(response.errno) !== 0) throw new Error(response.stderr || "Save failed");
+    const saved = await ommegaLocalPropsRead();
+    if (ommegaCpuText(saved.config) !== ommegaCpuText(config)) throw new Error("Device property scope readback did not match");
+    if (ommegaDetailCurrent(session)) {
+      box.checked = saved.config.enabled && saved.config.packages.includes(state.pkg);
+      ommegaDetailMessage("om-detail-local-props-status", ommegaDetailText("已保存，请重新打开应用。", "Saved. Reopen the app."));
+    }
+  } catch (error) {
+    if (ommegaDetailCurrent(session)) {
+      ommegaDetailMessage("om-detail-local-props-status", ommegaDetailText("保存失败", "Save failed") + ": " + error.message, true);
+      try { const read = await ommegaLocalPropsRead(); if (ommegaDetailCurrent(session)) box.checked = read.config.enabled && read.config.packages.includes(state.pkg); }
+      catch (_) { readable = false; }
+    }
+  } finally {
+    state.pending--;
+    if (ommegaDetailCurrent(session)) box.disabled = !readable;
+  }
+}
+
 // The system-app dialog only controls which system apps are visible in the app
 // list. Scope stays an explicit per-app switch, so this writer never touches
 // target.txt.
@@ -3910,7 +4207,10 @@ function ommegaOpenAppDetail(card) {
       '<p class="om-detail-status" id="om-detail-local-timing-status" role="status"></p>')) +
     ommegaRelayOnly(ommegaDetailCard('cpu', 'CPU ' + ommegaDetailText("与设备属性", "and device properties"), '',
       ommegaDetailRow(ommegaDetailText("启用", "Enable"), ommegaDetailText("为此应用启用 CPU 与设备属性策略。", "Enable the property view for this app."), '<input id="om-detail-cpu" type="checkbox" role="switch" disabled>') +
-      '<p class="om-detail-status" id="om-detail-cpu-status" role="status"></p><div class="form-actions"><button type="button" id="om-detail-cpu-settings" class="secondary-button" hidden>' + ommegaDetailText("CPU 总设置", "CPU feature settings") + '</button></div>')) + '</div>';
+      '<p class="om-detail-status" id="om-detail-cpu-status" role="status"></p><div class="form-actions"><button type="button" id="om-detail-cpu-settings" class="secondary-button" hidden>' + ommegaDetailText("CPU 总设置", "CPU feature settings") + '</button></div>')) +
+    ommegaLocalOnly(ommegaDetailCard('cpu', ommegaDetailText("设备属性", "Device properties"), '',
+      ommegaDetailRow(ommegaDetailText("启用", "Enable"), ommegaDetailText("为此应用启用本机设备属性策略。", "Enable the local device property view for this app."), '<input id="om-detail-local-props" type="checkbox" role="switch" disabled>') +
+      '<p class="om-detail-status" id="om-detail-local-props-status" role="status"></p><div class="form-actions"><button type="button" id="om-detail-local-props-settings" class="secondary-button" hidden>' + ommegaDetailText("设备属性总设置", "Device property settings") + '</button></div>')) + '</div>';
   const icon = card.querySelector(".app-icon")?.cloneNode(true);
   if (icon?.getAttribute("src")) { icon.removeAttribute("id"); icon.alt = ""; document.getElementById("om-detail-icon").appendChild(icon); }
   else document.getElementById("om-detail-icon").textContent = name.slice(0, 1).toUpperCase();
@@ -3924,6 +4224,8 @@ function ommegaOpenAppDetail(card) {
   const localTiming = document.getElementById("om-detail-local-timing");
   if (localTiming) localTiming.onchange = event => ommegaDetailSaveLocalTiming(event.target);
   document.getElementById("om-detail-cpu").onchange = event => ommegaDetailSaveCpu(event.target);
+  const localPropsBox = document.getElementById("om-detail-local-props");
+  if (localPropsBox) localPropsBox.onchange = event => ommegaDetailSaveLocalProps(event.target);
   ommegaLoadSoterOptions(pkg, session);
   document.getElementById("om-detail-cpu-settings").onclick = () => {
     for (const id of ["ommega-cpu-policy-dialog", "ommega-cpu-app-dialog"]) {
@@ -3931,6 +4233,14 @@ function ommegaOpenAppDetail(card) {
     }
     document.getElementById("ommega-cpu-policy-dialog")?.addEventListener("close", () => { if (ommegaDetailCurrent(session)) ommegaDetailLoad(session); }, {once:true});
     ommegaCpuOpenPolicy();
+  };
+  const localPropsSettings = document.getElementById("om-detail-local-props-settings");
+  if (localPropsSettings) localPropsSettings.onclick = () => {
+    for (const id of ["ommega-local-props-policy-dialog", "ommega-local-props-app-dialog"]) {
+      const dialog = document.getElementById(id); if (dialog && dialog.parentNode !== document.body) document.body.appendChild(dialog);
+    }
+    document.getElementById("ommega-local-props-policy-dialog")?.addEventListener("close", () => { if (ommegaDetailCurrent(session)) ommegaDetailLoad(session); }, {once:true});
+    ommegaLocalPropsOpenPolicy();
   };
   ommegaDetailLoad(session);
 }
@@ -4248,7 +4558,7 @@ const OMMEGA_DIAG_PAGES = [
       'grep -a -c "certificate_policy=local" "$T" 2>/dev/null',
       'grep -a -c "failing Device" "$T" 2>/dev/null',
       'echo "==recent"',
-      'grep -a -E "certificate_policy|failing Device|ErrorCode|remote_attest_identity" "$T" 2>/dev/null | tail -n 30',
+      'grep -a -E "certificate_policy|failing Device|ErrorCode|remote_attest_identity|local_device_props" "$T" 2>/dev/null | tail -n 30',
       'echo "==tail"', 'tail -n 40 "$L" 2>/dev/null'].join("\n") },
   { id: "diag-injector", zh: "注入器 Injector", en: "Injector",
     zhNote: "按应用的路由决策与改写失败", enNote: "Per-app routing decisions and rewrite failures",
@@ -4271,12 +4581,15 @@ const OMMEGA_DIAG_PAGES = [
       'echo "==last"',
       'grep -a "relay_roundtrip" "$D/logs/keymint.log" 2>/dev/null | tail -n 6'].join("\n") },
   { id: "diag-cpu", zh: "设备属性视图", en: "Device property view",
-    zhNote: "CPU 与设备属性伪装是否真正注入；应用侧详情需在诊断中启用「启用调试日志」并重启目标应用",
-    enNote: "Whether the CPU/property mask reached the app; enable Debug logging in Diagnostics and restart the target app for app-side details",
+    zhNote: "中继的 CPU 与设备属性或本机的设备属性是否真正注入；应用侧详情需在诊断中启用「启用调试日志」并重启目标应用",
+    enNote: "Whether the relay CPU/device properties or local device properties reached the app; enable Debug logging in Diagnostics and restart the target app for app-side details",
     command: ["set +e",
       'D=/data/misc/keystore/ommega/data',
+      'echo "==mode"', 'cat "$D/relay-mode" 2>/dev/null; echo',
       'echo "==config"', 'cat "$D/cpu-mask.conf" 2>/dev/null; echo',
       'echo "==profile"', 'test -f "$D/cpu-mask-profile.conf" && echo present || echo missing',
+      'echo "==local-config"', 'cat "$D/local-device-props.conf" 2>/dev/null; echo',
+      'echo "==local-profile"', 'cat "$D/local-device-profile.conf" 2>/dev/null; echo',
       'echo "==log"', 'logcat -d -s MaskCPU 2>/dev/null | tail -n 30'].join("\n") },
   { id: "diag-soter", zh: "SOTER 软件 TA", en: "SOTER software TA",
     zhNote: "接管状态、设备标识与最近错误；详细叙述由调试总阀控制并写入 soterta.debug",
@@ -4445,21 +4758,40 @@ function ommegaDiagPageItems(page, output) {
       "检查 token 是否与 B 端一致、B 端是否在线，以及服务器端口是否可达",
       "Check that the token matches B, that B is online and the server port is reachable"));
   } else if (page.id === "diag-cpu") {
-    const config = pick("config").join(" ");
-    const profilePresent = (pick("profile")[0] || "") === "present";
+    const mode = (pick("mode")[0] || "").trim().toLowerCase();
     const logLines = pick("log");
-    const enabled = /enabled=true/.test(config);
     const applied = logLines.some(line => /companion post-specialize shared status:.* status=0 /.test(line));
-    items.push(ommegaDiagItem(enabled, "属性视图：" + (enabled ? "已启用" : "未启用"),
-      "Property view: " + (enabled ? "enabled" : "disabled"),
-      "在「CPU 与设备属性」中启用并选择目标应用", "Enable it under CPU and device properties and pick the target apps"));
-    items.push(ommegaDiagItem(profilePresent, "设备快照：" + (profilePresent ? "已存在" : "缺失"),
-      "Device snapshot: " + (profilePresent ? "present" : "missing"),
-      "先在中继端拉取一次设备快照，再启用属性视图", "Pull a device snapshot from the relay before enabling the view"));
-    items.push(ommegaDiagItem(applied, applied ? "注入结果：成功" : "注入结果：未见成功记录",
-      "Injection: " + (applied ? "applied" : "no success yet"),
-      "确认 Zygisk 已启用、应用已被强停重开，并检查 MaskCPU 日志中的 companion 状态行",
-      "Confirm Zygisk is enabled, restart the app, then check the companion status line in the MaskCPU log"));
+    if (mode === "local") {
+      const localConfig = pick("local-config").join(" ");
+      const localProfile = pick("local-profile");
+      const enabled = /enabled=true/.test(localConfig);
+      const manufacturer = (localProfile.find(line => line.startsWith("manufacturer=")) || "").slice(13);
+      const source = (localProfile.find(line => line.startsWith("source=")) || "").slice(7);
+      items.push(ommegaDiagItem(enabled, "本机设备属性：" + (enabled ? "已启用" : "未启用"),
+        "Local device properties: " + (enabled ? "enabled" : "disabled"),
+        "在「设备属性」中启用并选择目标应用", "Enable them under Device properties and pick the target apps"));
+      items.push(ommegaDiagItem(!!manufacturer, manufacturer ? "Keybox 制造商：" + manufacturer + "（" + source + "）" : "Keybox 制造商：缺失",
+        manufacturer ? "Keybox manufacturer: " + manufacturer + " (" + source + ")" : "Keybox manufacturer: missing",
+        "导入包含 RKP 制造商信息的 keybox 后重试", "Import a keybox whose RKP certificate carries manufacturer information"));
+      items.push(ommegaDiagItem(applied, applied ? "MaskCPU 注入结果：成功" : "MaskCPU 注入结果：未见成功记录",
+        "MaskCPU injection: " + (applied ? "applied" : "no success yet"),
+        "确认 Zygisk 已启用、应用已被强停重开，并检查 MaskCPU 日志中的 companion 状态行",
+        "Confirm Zygisk is enabled, restart the app, then check the companion status line in the MaskCPU log"));
+    } else {
+      const config = pick("config").join(" ");
+      const profilePresent = (pick("profile")[0] || "") === "present";
+      const enabled = /enabled=true/.test(config);
+      items.push(ommegaDiagItem(enabled, "属性视图：" + (enabled ? "已启用" : "未启用"),
+        "Property view: " + (enabled ? "enabled" : "disabled"),
+        "在「CPU 与设备属性」中启用并选择目标应用", "Enable it under CPU and device properties and pick the target apps"));
+      items.push(ommegaDiagItem(profilePresent, "设备快照：" + (profilePresent ? "已存在" : "缺失"),
+        "Device snapshot: " + (profilePresent ? "present" : "missing"),
+        "先在中继端拉取一次设备快照，再启用属性视图", "Pull a device snapshot from the relay before enabling the view"));
+      items.push(ommegaDiagItem(applied, applied ? "注入结果：成功" : "注入结果：未见成功记录",
+        "Injection: " + (applied ? "applied" : "no success yet"),
+        "确认 Zygisk 已启用、应用已被强停重开，并检查 MaskCPU 日志中的 companion 状态行",
+        "Confirm Zygisk is enabled, restart the app, then check the companion status line in the MaskCPU log"));
+    }
   } else if (page.id === "diag-soter") {
     const enabled = (pick("enabled")[0] || "off") === "on";
     const status = pick("status").join(" ");
@@ -4739,6 +5071,8 @@ async function ommegaDiagNativeProbe() {
     'echo "==remote"', 'grep -E "^(url|device_id|remote|tls_insecure):" "$D/config" 2>/dev/null',
     'echo "==health"', 'cat "$D/remote-health.json" 2>/dev/null; echo',
     'echo "==mask"', 'cat /data/misc/keystore/ommega/data/cpu-mask.conf 2>/dev/null; echo',
+    'echo "==local-mask"', 'cat /data/misc/keystore/ommega/data/local-device-props.conf 2>/dev/null; echo',
+    'echo "==local-profile"', 'cat /data/misc/keystore/ommega/data/local-device-profile.conf 2>/dev/null; echo',
     'echo "==zygisk"', 'ls "$M/zygisk" 2>/dev/null | head -n 3',
     'echo "==soter"', '[ -f /data/adb/ommega/soterta/enabled ] && echo on || echo off',
     'echo "==errors"',
@@ -4783,12 +5117,26 @@ async function ommegaDiagNativeProbe() {
 
   items.push(...ommegaDiagSplItems(await ommegaDiagRead(OMMEGA_DIAG_SPL_FILE)));
 
-  const mask = pick("mask").join(" ");
-  const maskOn = /enabled=true/.test(mask);
-  push(true, maskOn ? "设备属性视图已启用" : "设备属性视图未启用",
-    maskOn ? "Device property view enabled" : "Device property view disabled",
-    maskOn ? "若应用仍读到本机身份，检查 Zygisk 是否注入" : "Enable it for apps that validate device identity",
-    maskOn ? "If an app still sees the host identity, check Zygisk injection" : "Enable it for apps that validate device identity");
+  if (relayOn) {
+    const mask = pick("mask").join(" ");
+    const maskOn = /enabled=true/.test(mask);
+    push(true, maskOn ? "设备属性视图已启用" : "设备属性视图未启用",
+      maskOn ? "Device property view enabled" : "Device property view disabled",
+      maskOn ? "若应用仍读到本机身份，检查 Zygisk 是否注入" : "Enable it for apps that validate device identity",
+      maskOn ? "If an app still sees the host identity, check Zygisk injection" : "Enable it for apps that validate device identity");
+  } else {
+    const localMask = pick("local-mask").join(" ");
+    const localMaskOn = /enabled=true/.test(localMask);
+    push(true, localMaskOn ? "本机设备属性视图已启用" : "本机设备属性视图未启用",
+      localMaskOn ? "Local device property view enabled" : "Local device property view disabled",
+      localMaskOn ? "若应用仍读到本机制造商，检查 Zygisk 是否注入" : "为需要校验制造商的应用启用它",
+      localMaskOn ? "If an app still sees the host manufacturer, check Zygisk injection" : "Enable it for apps that validate the manufacturer");
+    const localProfile = pick("local-profile");
+    const manufacturer = (localProfile.find(line => line.startsWith("manufacturer=")) || "").slice(13);
+    push(!!manufacturer, manufacturer ? "Keybox 制造商：" + manufacturer : "Keybox 制造商不可用",
+      manufacturer ? "Keybox manufacturer: " + manufacturer : "Keybox manufacturer unavailable",
+      "导入包含 RKP 制造商信息的 keybox 后重试", "Import a keybox whose RKP certificate carries manufacturer information");
+  }
 
   // Read the directory directly: a section header can be swallowed when a
   // previous command prints without a trailing newline.
@@ -4840,6 +5188,7 @@ async function ommegaDiagRunNativeProbe() {
 // Authentication signing uses the normal default or the user's app override.
 const OMMEGA_DIAG_PROBE_APK = "/data/adb/modules/ommega/probe/a-probe.apk";
 const OMMEGA_DIAG_MASK_CONF = "/data/misc/keystore/ommega/data/cpu-mask.conf";
+const OMMEGA_DIAG_LOCAL_PROPS_CONF = "/data/misc/keystore/ommega/data/local-device-props.conf";
 const OMMEGA_DIAG_ROTATION = "/data/adb/ommega/ommegadata/data/log-rotation.conf";
 const OMMEGA_DIAG_SOTER_DEBUG = "/data/adb/ommega/soterta/debug";
 
@@ -4849,14 +5198,18 @@ async function ommegaDiagProbeInstalled() {
 }
 
 async function ommegaDiagConfigureProbePolicy() {
-  const mask = await ommegaDiagRead(OMMEGA_DIAG_MASK_CONF);
+  const relayModeResult = await ommegaReadOnly('cat /data/misc/keystore/ommega/data/relay-mode 2>/dev/null');
+  const relayMode = String((relayModeResult && relayModeResult.stdout) || "").trim().toLowerCase();
+  const path = relayMode === "local" ? OMMEGA_DIAG_LOCAL_PROPS_CONF : OMMEGA_DIAG_MASK_CONF;
+  const mask = await ommegaDiagRead(path);
   let nextMask = (mask || "version=1\nenabled=false\n");
   if (!/^version=/m.test(nextMask)) nextMask = "version=1\n" + nextMask;
   nextMask = /^enabled=/m.test(nextMask)
     ? nextMask.replace(/^enabled=.*/m, "enabled=true")
     : nextMask + "enabled=true\n";
   if (!/^package=aprobes\.agap$/m.test(nextMask)) nextMask += "package=" + OMMEGA_DIAG_PROBE_PKG + "\n";
-  await ommegaDiagWrite(OMMEGA_DIAG_MASK_CONF, nextMask);
+  await ommegaDiagWrite(path, nextMask);
+  return relayMode === "local" ? "local" : "remote";
 }
 
 async function ommegaDiagInstallProbe() {
@@ -4879,11 +5232,11 @@ async function ommegaDiagInstallProbe() {
       result = await _("pm install '" + OMMEGA_DIAG_PROBE_APK + "' 2>&1");
       output = String((result && (result.stdout || result.stderr)) || "");
     }
-    await ommegaDiagConfigureProbePolicy();
+    const probePolicyMode = await ommegaDiagConfigureProbePolicy();
     await ommegaDiagUpdateProbeButtons();
     if (await ommegaDiagProbeInstalled()) {
-      show(ommegaDiagT("AProbe 已安装，并已加入「CPU 与设备属性」。",
-        "AProbe installed and added to CPU/device properties."));
+      show(ommegaDiagT(probePolicyMode === "local" ? "AProbe 已安装，并已加入「设备属性」。" : "AProbe 已安装，并已加入「CPU 与设备属性」。",
+        probePolicyMode === "local" ? "AProbe installed and added to Device properties." : "AProbe installed and added to CPU/device properties."));
     } else {
       show(ommegaDiagT("安装失败：", "Install failed: ") + output.replace(/\s+/g, " ").slice(0, 160));
     }

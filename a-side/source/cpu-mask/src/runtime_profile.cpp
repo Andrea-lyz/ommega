@@ -124,6 +124,42 @@ bool parseRuntimeProfile(char* contents, RuntimeProfile* profile) {
     return true;
 }
 
+bool parseRelayModeIsLocal(const char* contents) {
+    if (!contents) return false;
+    while (*contents == ' ' || *contents == '\t' || *contents == '\r' || *contents == '\n') ++contents;
+    const char* end = contents + strlen(contents);
+    while (end > contents && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    return static_cast<size_t>(end - contents) == 5 && memcmp(contents, "local", 5) == 0;
+}
+
+bool parseLocalProfile(char* contents, char* manufacturer, size_t manufacturerCapacity,
+                       char* source, size_t sourceCapacity) {
+    if (!contents || !manufacturer || manufacturerCapacity < 92 || !source || sourceCapacity < 24) return false;
+    bool version = false, sourceSeen = false, manufacturerSeen = false;
+    char parsedManufacturer[92]{}, parsedSource[24]{};
+    char* save = nullptr;
+    for (char* line = strtok_r(contents, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
+        char* value = strchr(line, '=');
+        if (!value) return false;
+        *value++ = 0;
+        if (!strcmp(line, "version") && !version && !strcmp(value, "1")) {
+            version = true;
+        } else if (!strcmp(line, "source") && !sourceSeen &&
+                   (!strcmp(value, "keybox-strongbox.xml") || !strcmp(value, "keybox.xml"))) {
+            sourceSeen = true;
+            strcpy(parsedSource, value);
+        } else if (!strcmp(line, "manufacturer") && !manufacturerSeen && value[0] &&
+                   strlen(value) < 92 && !strchr(value, '\r')) {
+            manufacturerSeen = true;
+            strcpy(parsedManufacturer, value);
+        } else return false;
+    }
+    if (!version || !sourceSeen || !manufacturerSeen) return false;
+    strcpy(manufacturer, parsedManufacturer);
+    strcpy(source, parsedSource);
+    return true;
+}
+
 bool debugLoggingEnabled(const char* tomlContents) {
     if (!tomlContents) return false;
     const char* line = tomlContents;
@@ -163,12 +199,28 @@ bool readDebugLoggingSwitch() {
         debugLoggingEnabled(contents);
 }
 
-int loadConfiguredProfile(const char* package, RuntimeProfile* profile) {
+int loadConfiguredView(const char* package, RuntimeProfile* profile, ViewMode* mode) {
     // An enabled standalone copy would apply a second private view to the same app.
     struct stat standalone{};
     if (stat("/data/adb/modules/zygisk_maskcpu", &standalone) == 0 &&
         access("/data/adb/modules/zygisk_maskcpu/disable", F_OK) != 0 &&
         access("/data/adb/modules/zygisk_maskcpu/remove", F_OK) != 0) return EBUSY;
+    char relayMode[256];
+    const int relayError = readFile("/data/misc/keystore/ommega/data/relay-mode", relayMode, sizeof(relayMode));
+    if (!relayError && parseRelayModeIsLocal(relayMode)) {
+        char config[512 * 1024 + 1];
+        int error = readFile("/data/misc/keystore/ommega/data/local-device-props.conf", config, sizeof(config));
+        if (error) return error;
+        if (!parseConfiguredScope(config, package)) return ENOENT;
+        char contents[4 * 1024 + 1], manufacturer[92]{}, source[24]{};
+        error = readFile("/data/misc/keystore/ommega/data/local-device-profile.conf", contents, sizeof(contents));
+        if (error) return error;
+        if (!parseLocalProfile(contents, manufacturer, sizeof(manufacturer), source, sizeof(source))) return EINVAL;
+        memset(profile, 0, sizeof(*profile));
+        strcpy(profile->values[3], manufacturer);
+        *mode = ViewMode::LocalManufacturer;
+        return 0;
+    }
     char config[512 * 1024 + 1];
     int error = readFile("/data/misc/keystore/ommega/data/cpu-mask.conf", config, sizeof(config));
     if (error) return error;
@@ -176,6 +228,13 @@ int loadConfiguredProfile(const char* package, RuntimeProfile* profile) {
     char contents[kMaxProfileBytes + 1];
     error = readFile("/data/misc/keystore/ommega/data/cpu-mask-profile.conf", contents, sizeof(contents));
     if (error) return error;
-    return parseRuntimeProfile(contents, profile) ? 0 : EINVAL;
+    if (!parseRuntimeProfile(contents, profile)) return EINVAL;
+    *mode = ViewMode::RelayFull;
+    return 0;
+}
+
+int loadConfiguredProfile(const char* package, RuntimeProfile* profile) {
+    ViewMode mode = ViewMode::RelayFull;
+    return loadConfiguredView(package, profile, &mode);
 }
 }  // namespace maskcpu

@@ -326,3 +326,62 @@ test("a parsed page opened on the overview initialises the glue and routes after
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.ok(routed.includes("om-overview"), "the overview route ran after evaluation");
 });
+
+
+test("diag-cpu local mode evaluates local config profile and injection", () => {
+  const output = [
+    "==mode", "local",
+    "==config", "version=1", "enabled=false",
+    "==profile", "missing",
+    "==local-config", "version=1", "enabled=true", "package=com.example.app",
+    "==local-profile", "version=1", "source=keybox-strongbox.xml", "manufacturer=Google",
+    "==log", "companion post-specialize shared status: areas=1 status=0 uid=10123 pidfd_bound=yes mode=local"
+  ].join("\n");
+  const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
+  assert.equal(items.length, 3);
+  assert.equal(items.every(item => item.ok === true), true);
+  assert.match(items[0].zh, /已启用/);
+  assert.match(items[1].zh, /Google/);
+  assert.match(items[2].zh, /成功/);
+});
+
+test("diag-cpu local mode warns when keybox manufacturer is missing", () => {
+  const output = [
+    "==mode", "local",
+    "==local-config", "version=1", "enabled=true",
+    "==local-profile", "",
+    "==log", ""
+  ].join("\n");
+  const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
+  assert.equal(items[1].ok, false);
+  assert.match(items[1].zh, /缺失/);
+});
+
+test("native diagnostics report local device properties when relay is off", async () => {
+  const ctx = load();
+  ctx.ommegaReadOnly = async command => {
+    if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+    if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+    return {errno:0,stdout:[
+      "==module","version=test",
+      "==services","android.security.keymint: found","android.security.keystore: found",
+      "==keybox","1","2",
+      "==remote","remote: false",
+      "==health","{}",
+      "==mask","enabled=true",
+      "==local-mask","version=1","enabled=true","package=com.example.app",
+      "==local-profile","version=1","source=keybox.xml","manufacturer=Google",
+      "==zygisk","arm64-v8a.so",
+      "==soter","off",
+      "==errors","0"
+    ].join("\n")};
+  };
+  const items = await ctx.ommegaDiagNativeProbe();
+  const local = items.find(item => item.en.startsWith("Local device property view"));
+  assert.equal(local.ok, true);
+  assert.match(local.en, /enabled/);
+  const manufacturer = items.find(item => item.en.startsWith("Keybox manufacturer"));
+  assert.equal(manufacturer.ok, true);
+  assert.match(manufacturer.en, /Google/);
+  assert.equal(items.some(item => item.en === "Device property view enabled"), false);
+});

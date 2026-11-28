@@ -29,6 +29,7 @@ pub mod global;
 pub mod keybox;
 pub mod keymaster;
 pub mod keymint;
+pub mod local_device_props;
 pub mod logging;
 pub mod macros;
 pub mod plat;

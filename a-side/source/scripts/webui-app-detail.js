@@ -101,6 +101,10 @@ function ommegaRelayOnly(card) {
   return String(card).replace('class="panel policy-card"', 'class="panel policy-card om-relay-only"');
 }
 
+function ommegaLocalOnly(card) {
+  return String(card).replace('class="panel policy-card"', 'class="panel policy-card om-local-only"');
+}
+
 async function ommegaReadAppFile(path) {
   if (![OMMEGA_APP_TARGET, OMMEGA_TARGET_SECURITY, OMMEGA_SYSTEM_APPS, OMMEGA_LOCAL_KEYGEN].includes(path)) throw new Error("Unsupported app policy");
   const result = await ommegaReadOnly('if [ ! -e "' + path + '" ]; then printf "M:"; elif [ -f "' + path + '" ]; then printf "F:"; base64 < "' + path + '"; else exit 1; fi');
@@ -413,7 +417,10 @@ async function ommegaDetailLoad(session, refreshScope = false) {
   const revision = state.revision || 0, generation = ommegaTargetSnapshotGeneration;
   const load = state.load = (state.load || 0) + 1;
   const reads = [ommegaReadAppFile(OMMEGA_TARGET_SECURITY), ommegaAuthRead(), ommegaCpuRead(), ommegaReadAppFile(OMMEGA_LOCAL_KEYGEN)];
-  if (refreshScope) reads.push(ommegaReadAppFile(OMMEGA_APP_TARGET), ommegaReadOnly('base64 < "' + OMMEGA_SCOPE_CONFIG + '"'));
+  reads.push(
+    refreshScope ? ommegaReadAppFile(OMMEGA_APP_TARGET) : Promise.resolve(null),
+    refreshScope ? ommegaReadOnly('base64 < "' + OMMEGA_SCOPE_CONFIG + '"') : Promise.resolve(null),
+    ommegaLocalPropsRead());
   const results = await Promise.allSettled(reads);
   // A same-session save can start and finish before these reads return. Its
   // revision, not just its pending flag, protects the confirmed new values.
@@ -425,7 +432,7 @@ async function ommegaDetailLoad(session, refreshScope = false) {
     ommegaDetailMessage(id, String(error?.message || error), true);
     if (controls) ommegaDetailControls(controls, true);
   };
-  const [security, auth, cpu, localTiming, target, injector] = results;
+  const [security, auth, cpu, localTiming, target, injector, localProps] = results;
   try {
     if (security.status !== "fulfilled") throw security.reason;
     const policy = ommegaEditSecurityPolicy(security.value, state.pkg, null);
@@ -471,6 +478,37 @@ async function ommegaDetailLoad(session, refreshScope = false) {
       ? ommegaDetailText("需要启用 Zygisk，保存后重新打开应用。", "Requires Zygisk; reopen the app after saving.")
       : ommegaDetailText("属性功能当前关闭。", "The property feature is currently off."));
   } catch (error) { failed("om-detail-cpu-status", error); document.getElementById("om-detail-cpu").disabled = true; }
+  try {
+    if (localProps.status !== "fulfilled") throw localProps.reason;
+    const box = document.getElementById("om-detail-local-props");
+    if (box) {
+      const read = localProps.value;
+      const checked = read.config.enabled && read.config.packages.includes(state.pkg);
+      const manufacturer = read.profile?.manufacturer || "";
+      const unavailable = !manufacturer || read.standalone_active;
+      box.checked = checked;
+      box.disabled = unavailable && !checked;
+      const needsGlobalSettings = !read.config.enabled && read.config.packages.some(pkg => pkg !== state.pkg);
+      document.getElementById("om-detail-local-props-settings").hidden = !needsGlobalSettings;
+      const localPropsNote = manufacturer && !read.standalone_active
+        ? " · " + ommegaDetailText(read.config.enabled
+          ? "需要启用 Zygisk，保存后重新打开应用。"
+          : "设备属性功能当前关闭。", read.config.enabled
+          ? "Requires Zygisk; reopen the app after saving."
+          : "The device property feature is currently off.")
+        : "";
+      ommegaDetailMessage("om-detail-local-props-status", manufacturer
+        ? ommegaDetailText("制造商", "Manufacturer") + ": " + manufacturer + " (" + read.profile.source + ")" + (read.standalone_active ? " · " + ommegaDetailText("独立 MaskCPU 仍已启用", "standalone MaskCPU is active") : "") + localPropsNote
+        : ommegaDetailText("Keybox 中没有可用的制造商信息。", "No manufacturer information is available in the keybox."));
+    }
+  } catch (error) {
+    // This parallel local-only card is absent in relay-mode and older WebUI
+    // shells. Report its own state honestly without failing unrelated policy
+    // reads that share the detail refresh.
+    ommegaDetailMessage("om-detail-local-props-status", String(error?.message || error), true);
+    const box = document.getElementById("om-detail-local-props");
+    if (box) box.disabled = true;
+  }
   if (refreshScope) {
     const input = document.getElementById("om-detail-scope");
     try {
@@ -696,6 +734,44 @@ async function ommegaDetailSaveCpu(box) {
   }
 }
 
+async function ommegaDetailSaveLocalProps(box) {
+  const state = ommegaDetail;
+  if (!state) return;
+  state.revision = (state.revision || 0) + 1;
+  state.pending = (state.pending || 0) + 1;
+  const session = state.session, requested = box.checked;
+  let readable = true;
+  box.disabled = true;
+  try {
+    const read = await ommegaLocalPropsRead();
+    const packages = new Set(read.config.packages);
+    if (requested) {
+      const ready = !!read.profile?.manufacturer;
+      if (!ready || read.standalone_active) throw new Error(ommegaDetailText("Keybox 制造商不可用或独立模块仍在运行", "Keybox manufacturer unavailable or standalone module active"));
+      if (!read.config.enabled && [...packages].some(pkg => pkg !== state.pkg)) throw new Error(ommegaDetailText("已有其他保存的应用，请先在设备属性总设置中启用", "Other apps are saved; enable device properties in global settings first"));
+      packages.add(state.pkg);
+    } else packages.delete(state.pkg);
+    const config = {enabled:requested || read.config.enabled, packages:[...packages]};
+    const response = await _(ommegaLocalPropsCommand("local-write", {expected:read.original, replacement:ommegaCpuText(config)}));
+    if (Number(response.errno) !== 0) throw new Error(response.stderr || "Save failed");
+    const saved = await ommegaLocalPropsRead();
+    if (ommegaCpuText(saved.config) !== ommegaCpuText(config)) throw new Error("Device property scope readback did not match");
+    if (ommegaDetailCurrent(session)) {
+      box.checked = saved.config.enabled && saved.config.packages.includes(state.pkg);
+      ommegaDetailMessage("om-detail-local-props-status", ommegaDetailText("已保存，请重新打开应用。", "Saved. Reopen the app."));
+    }
+  } catch (error) {
+    if (ommegaDetailCurrent(session)) {
+      ommegaDetailMessage("om-detail-local-props-status", ommegaDetailText("保存失败", "Save failed") + ": " + error.message, true);
+      try { const read = await ommegaLocalPropsRead(); if (ommegaDetailCurrent(session)) box.checked = read.config.enabled && read.config.packages.includes(state.pkg); }
+      catch (_) { readable = false; }
+    }
+  } finally {
+    state.pending--;
+    if (ommegaDetailCurrent(session)) box.disabled = !readable;
+  }
+}
+
 // The system-app dialog only controls which system apps are visible in the app
 // list. Scope stays an explicit per-app switch, so this writer never touches
 // target.txt.
@@ -816,7 +892,10 @@ function ommegaOpenAppDetail(card) {
       '<p class="om-detail-status" id="om-detail-local-timing-status" role="status"></p>')) +
     ommegaRelayOnly(ommegaDetailCard('cpu', 'CPU ' + ommegaDetailText("与设备属性", "and device properties"), '',
       ommegaDetailRow(ommegaDetailText("启用", "Enable"), ommegaDetailText("为此应用启用 CPU 与设备属性策略。", "Enable the property view for this app."), '<input id="om-detail-cpu" type="checkbox" role="switch" disabled>') +
-      '<p class="om-detail-status" id="om-detail-cpu-status" role="status"></p><div class="form-actions"><button type="button" id="om-detail-cpu-settings" class="secondary-button" hidden>' + ommegaDetailText("CPU 总设置", "CPU feature settings") + '</button></div>')) + '</div>';
+      '<p class="om-detail-status" id="om-detail-cpu-status" role="status"></p><div class="form-actions"><button type="button" id="om-detail-cpu-settings" class="secondary-button" hidden>' + ommegaDetailText("CPU 总设置", "CPU feature settings") + '</button></div>')) +
+    ommegaLocalOnly(ommegaDetailCard('cpu', ommegaDetailText("设备属性", "Device properties"), '',
+      ommegaDetailRow(ommegaDetailText("启用", "Enable"), ommegaDetailText("为此应用启用本机设备属性策略。", "Enable the local device property view for this app."), '<input id="om-detail-local-props" type="checkbox" role="switch" disabled>') +
+      '<p class="om-detail-status" id="om-detail-local-props-status" role="status"></p><div class="form-actions"><button type="button" id="om-detail-local-props-settings" class="secondary-button" hidden>' + ommegaDetailText("设备属性总设置", "Device property settings") + '</button></div>')) + '</div>';
   const icon = card.querySelector(".app-icon")?.cloneNode(true);
   if (icon?.getAttribute("src")) { icon.removeAttribute("id"); icon.alt = ""; document.getElementById("om-detail-icon").appendChild(icon); }
   else document.getElementById("om-detail-icon").textContent = name.slice(0, 1).toUpperCase();
@@ -830,6 +909,8 @@ function ommegaOpenAppDetail(card) {
   const localTiming = document.getElementById("om-detail-local-timing");
   if (localTiming) localTiming.onchange = event => ommegaDetailSaveLocalTiming(event.target);
   document.getElementById("om-detail-cpu").onchange = event => ommegaDetailSaveCpu(event.target);
+  const localPropsBox = document.getElementById("om-detail-local-props");
+  if (localPropsBox) localPropsBox.onchange = event => ommegaDetailSaveLocalProps(event.target);
   ommegaLoadSoterOptions(pkg, session);
   document.getElementById("om-detail-cpu-settings").onclick = () => {
     for (const id of ["ommega-cpu-policy-dialog", "ommega-cpu-app-dialog"]) {
@@ -837,6 +918,14 @@ function ommegaOpenAppDetail(card) {
     }
     document.getElementById("ommega-cpu-policy-dialog")?.addEventListener("close", () => { if (ommegaDetailCurrent(session)) ommegaDetailLoad(session); }, {once:true});
     ommegaCpuOpenPolicy();
+  };
+  const localPropsSettings = document.getElementById("om-detail-local-props-settings");
+  if (localPropsSettings) localPropsSettings.onclick = () => {
+    for (const id of ["ommega-local-props-policy-dialog", "ommega-local-props-app-dialog"]) {
+      const dialog = document.getElementById(id); if (dialog && dialog.parentNode !== document.body) document.body.appendChild(dialog);
+    }
+    document.getElementById("ommega-local-props-policy-dialog")?.addEventListener("close", () => { if (ommegaDetailCurrent(session)) ommegaDetailLoad(session); }, {once:true});
+    ommegaLocalPropsOpenPolicy();
   };
   ommegaDetailLoad(session);
 }

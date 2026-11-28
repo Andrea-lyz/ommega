@@ -166,7 +166,8 @@ body.om-modern.om-dialog-open .floating-btn { opacity:0; pointer-events:none; tr
 .om-detail-actions { display:flex; justify-content:flex-end; padding:8px 17px 16px; }
 .om-modern.om-app-detail-ready .om-hidden-policy-launchers > h2,
 .om-modern.om-app-detail-ready .om-hidden-policy-launchers #ommega-auth-open,
-.om-modern.om-app-detail-ready .om-hidden-policy-launchers #ommega-cpu-open { display:none; }
+.om-modern.om-app-detail-ready .om-hidden-policy-launchers #ommega-cpu-open,
+.om-modern.om-app-detail-ready .om-hidden-policy-launchers #ommega-local-props-open { display:none; }
 .om-modern.om-app-detail-ready .om-hidden-policy-launchers { background:transparent; }
 
 /* Legacy Material dialogs now share the design sheet surface. Their own

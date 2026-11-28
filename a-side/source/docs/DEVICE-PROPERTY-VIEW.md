@@ -54,6 +54,35 @@ to processes started after it is enabled; restart the target application.
   devices without that partition) stay absent. The readonly area cannot gain
   entries, so they are reported and skipped rather than failing the view.
 
+
+## Local manufacturer mode
+
+When the daemon is in local mode, **Settings → App policies → Device properties**
+configures a separate local view in
+`/data/misc/keystore/ommega/data/local-device-props.conf`, using the same
+version/enabled/package scope format. The KeyMint daemon extracts the
+manufacturer from the RKP provisioning-information extension in the nearest
+keybox certificate to the root, preferring the StrongBox keybox and falling back
+to the TEE keybox only when that keybox is authoritative. It publishes the result
+as `/data/misc/keystore/ommega/data/local-device-profile.conf`.
+
+This local view is deliberately narrow. It projects only
+`ro.product.manufacturer` and, when the host already defines it,
+`ro.product.manufacturer_for_attestation`; Java `Build.MANUFACTURER` follows the
+same value. If the attestation-specific property is absent on the host it stays
+absent; if Java carries a concrete manufacturer override while the native
+property is absent, the Java override is cleared so Android Keystore falls back
+to `Build.MANUFACTURER`. Brand, model, device, product, SoC, SPL, fingerprints,
+partition aliases and unrelated properties are not modified. KeyMint uses the
+same manufacturer for scoped local attestations only when the caller explicitly
+requests the manufacturer ID; it never mutates the TA's provisioned ID snapshot.
+
+A missing or invalid keybox manufacturer makes enabling the view unavailable.
+An active standalone MaskCPU module is rejected in both modes. The local view
+applies to newly started scoped app processes; reopen the target app after
+saving. `companion post-specialize shared status: ... status=0 ... mode=local`
+is the injection success record used by diagnostics.
+
 ## Self-check
 
 After the mount the companion compares the native and child tuples with the

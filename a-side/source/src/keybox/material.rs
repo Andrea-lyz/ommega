@@ -2,9 +2,10 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use der::Encode;
+use der::{Decode, Encode};
 use kmr_common::{
     crypto::{ec, rsa, KeyMaterial, Sha256},
+    local_device_props::{validate_manufacturer, SOURCE_STRONGBOX, SOURCE_TEE},
     Error,
 };
 use kmr_crypto_ommega::{ec::OmmegaEc, mldsa::OmmegaMlDsa, rsa::OmmegaRsa, sha256::OmmegaSha256};
@@ -27,6 +28,45 @@ lazy_static::lazy_static! {
         Regex::new(r#"(?s)<NumberOfCertificates>\s*(\d+)\s*</NumberOfCertificates>"#).unwrap();
     static ref CERT_RE: Regex =
         Regex::new(r#"(?s)<Certificate(?:\s+[^>]*)?>\s*(.*?)\s*</Certificate>"#).unwrap();
+}
+
+const RKP_PROVISIONING_INFO_OID: &str = "1.3.6.1.4.1.11129.2.1.30";
+
+fn manufacturer_from_cbor(raw: &[u8]) -> Option<String> {
+    let value = ciborium::from_reader::<ciborium::value::Value, _>(raw).ok()?;
+    let map = value.as_map()?;
+    let manufacturer = map.iter().find_map(|(key, value)| {
+        (key.as_integer().map(|integer| integer == 3.into()) == Some(true))
+            .then(|| value.as_text())
+            .flatten()
+    })?;
+    validate_manufacturer(manufacturer).ok()?;
+    Some(manufacturer.to_owned())
+}
+
+pub(super) fn extract_rkp_manufacturer_from_chain(
+    chain: &[keymint::Certificate],
+) -> Option<String> {
+    for cert in chain.iter().rev() {
+        let certificate =
+            <Certificate as x509_der::Decode>::from_der(&cert.encoded_certificate).ok()?;
+        let Some(extensions) = certificate.tbs_certificate().extensions() else {
+            continue;
+        };
+        let extension = extensions
+            .iter()
+            .find(|extension| extension.extn_id.to_string() == RKP_PROVISIONING_INFO_OID);
+        let Some(extension) = extension else {
+            continue;
+        };
+        let raw = extension.extn_value.as_bytes();
+        if let Some(manufacturer) = manufacturer_from_cbor(raw) {
+            return Some(manufacturer);
+        }
+        let wrapped = x509_der::asn1::OctetString::from_der(raw).ok()?;
+        return manufacturer_from_cbor(wrapped.as_bytes());
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -194,6 +234,31 @@ impl KeyBox {
 
     pub fn identity_digest(&self) -> [u8; 32] {
         self.identity_digest
+    }
+
+    pub(super) fn local_manufacturer(&self, allow_tee: bool) -> Option<(String, &'static str)> {
+        for info in [
+            self.strongbox_ec_info.as_ref(),
+            self.strongbox_rsa_info.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(manufacturer) = extract_rkp_manufacturer_from_chain(&info.chain) {
+                return Some((manufacturer, SOURCE_STRONGBOX));
+            }
+        }
+        if allow_tee {
+            for info in [self.ec_info.as_ref(), self.rsa_info.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(manufacturer) = extract_rkp_manufacturer_from_chain(&info.chain) {
+                    return Some((manufacturer, SOURCE_TEE));
+                }
+            }
+        }
+        None
     }
 
     #[cfg(test)]
@@ -832,5 +897,148 @@ mod tests {
             .err()
             .expect("StrongBox device-unique attestation must be rejected");
         assert!(format!("{strongbox_error:?}").contains("CannotAttestIds"));
+    }
+
+    fn rkp_cbor(manufacturer: &str) -> Vec<u8> {
+        let bytes = manufacturer.as_bytes();
+        let mut out = vec![0xa1, 0x03];
+        match bytes.len() {
+            0..=23 => out.push(0x60 + bytes.len() as u8),
+            24..=255 => out.extend([0x78, bytes.len() as u8]),
+            _ => unreachable!("test manufacturer too long"),
+        }
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn cert_with_rkp_cbor(cbor: Vec<u8>) -> keymint::Certificate {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 4, 1, 11129, 2, 1, 30],
+                cbor,
+            ));
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        keymint::Certificate {
+            encoded_certificate: cert.der().to_vec(),
+        }
+    }
+
+    fn cert_with_rkp(manufacturer: &str) -> keymint::Certificate {
+        cert_with_rkp_cbor(rkp_cbor(manufacturer))
+    }
+
+    fn plain_cert() -> keymint::Certificate {
+        let params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        keymint::Certificate {
+            encoded_certificate: cert.der().to_vec(),
+        }
+    }
+
+    #[test]
+    fn extracts_manufacturer_from_short_keybox_chain() {
+        let chain = vec![cert_with_rkp("Google"), plain_cert(), plain_cert()];
+        assert_eq!(
+            extract_rkp_manufacturer_from_chain(&chain),
+            Some("Google".to_string())
+        );
+    }
+
+    #[test]
+    fn nearest_root_rkp_certificate_wins() {
+        let chain = vec![
+            cert_with_rkp("Google"),
+            plain_cert(),
+            cert_with_rkp("RootMfr"),
+        ];
+        assert_eq!(
+            extract_rkp_manufacturer_from_chain(&chain),
+            Some("RootMfr".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_manufacturer_from_full_attestation_chain() {
+        let chain = vec![
+            plain_cert(),
+            cert_with_rkp("Google"),
+            plain_cert(),
+            plain_cert(),
+        ];
+        assert_eq!(
+            extract_rkp_manufacturer_from_chain(&chain),
+            Some("Google".to_string())
+        );
+    }
+
+    #[test]
+    fn multi_key_rkp_map_uses_only_manufacturer_key() {
+        let mut multi = vec![0xa3, 0x01, 0x05, 0x03];
+        multi.extend_from_slice(&rkp_cbor("Google")[2..]);
+        multi.extend_from_slice(b"\x04jSTRONG_BOX");
+        assert_eq!(
+            extract_rkp_manufacturer_from_chain(&[cert_with_rkp_cbor(multi)]),
+            Some("Google".to_string())
+        );
+
+        let without_manufacturer = vec![0xa2, 0x01, 0x05, 0x04, 0x63, b'T', b'E', b'E'];
+        assert_eq!(
+            extract_rkp_manufacturer_from_chain(&[cert_with_rkp_cbor(without_manufacturer)]),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_rkp_manufacturer_is_absent() {
+        assert_eq!(extract_rkp_manufacturer_from_chain(&[plain_cert()]), None);
+        assert_eq!(
+            extract_rkp_manufacturer_from_chain(&[cert_with_rkp(""), plain_cert()]),
+            None
+        );
+        assert_eq!(
+            extract_rkp_manufacturer_from_chain(&[cert_with_rkp(&"A".repeat(92))]),
+            None
+        );
+        assert_eq!(
+            extract_rkp_manufacturer_from_chain(&[cert_with_rkp(&"A".repeat(91))]),
+            Some("A".repeat(91))
+        );
+    }
+
+    #[test]
+    fn local_manufacturer_priority_and_tee_fallback() {
+        let strongbox_chain = vec![cert_with_rkp("StrongBoxMfr")];
+        let tee_chain = vec![cert_with_rkp("TeeMfr")];
+        let base = KeyBox::from_xml_str(BUNDLED_KEYBOX_XML)
+            .unwrap()
+            .ec_info
+            .unwrap();
+        let make_info = |chain: Vec<keymint::Certificate>| CertSignAlgoInfo {
+            chain,
+            ..base.clone()
+        };
+        let mut keybox = KeyBox {
+            rsa_info: None,
+            ec_info: Some(make_info(tee_chain)),
+            strongbox_rsa_info: None,
+            strongbox_ec_info: Some(make_info(strongbox_chain)),
+            identity_digest: [0; 32],
+        };
+        assert_eq!(
+            keybox.local_manufacturer(true),
+            Some(("StrongBoxMfr".to_string(), SOURCE_STRONGBOX))
+        );
+        keybox.strongbox_ec_info = None;
+        assert_eq!(
+            keybox.local_manufacturer(true),
+            Some(("TeeMfr".to_string(), SOURCE_TEE))
+        );
+        assert_eq!(keybox.local_manufacturer(false), None);
+        keybox.ec_info = Some(make_info(vec![plain_cert()]));
+        assert_eq!(keybox.local_manufacturer(true), None);
     }
 }
