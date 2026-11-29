@@ -31,17 +31,31 @@ before the root manager mounts module overlays and before Zygote starts,
      SharedSecret, Keymaster, and vendor KeyMint extension HAL entries.
      Standalone StrongBox fragments become valid empty device manifests
      (`<manifest version="1.0" type="device"/>`); merged manifests keep every
-     `default` TEE and unrelated HAL entry intact. Compatibility matrices and
-     framework manifests are never touched.
+     `default` TEE and unrelated HAL entry intact. A manifest whose pruning
+     would leave an instance-less `override="true"` HAL is left unchanged,
+     because libvintf treats such an entry as disabling every same-name HAL.
+     Compatibility matrices and framework manifests are never touched.
+   - Overlays are written as a recoverable batch: the module's overlay manifest
+     lists every file before it is written, so an interrupted run is cleaned up
+     by the next one. A file whose overlay or SELinux label cannot be written is
+     dropped and reported. Magisk cannot mount a standalone `/odm` partition, so
+     such files are reported as unsupported instead of being written.
    - Turning a switch off (or leaving an invalid policy) deletes all generated
-     `/vendor` and `/odm` overlays and prunes empty directories on the next boot.
+     `/vendor` and `/odm` overlays and prunes empty directories on the next cold
+     boot.
+   - A lifecycle replay inside the same kernel boot (for example a KernelSU
+     soft-reboot) refreshes only the system declaration XML. The partition
+     overlays are already mounted at that point, so they change on the next cold
+     boot only, and the StrongBox HAL record of the current boot is kept.
 
 This requires the root manager's systemless file mounting support. Current
 KernelSU versions use a mounting metamodule for module partitions. Late-loading
 after Android has initialized `SystemConfig` does not apply changes until the
-next normal boot. The dialog checks the visible XML, HAL runtime status and VINTF
-overlays, and distinguishes the saved policy from the mounted policy; an absent
-mount is reported explicitly.
+next normal boot. The dialog and diagnostics read the live status: the visible
+XML, the current ServiceManager registry, whether StrongBox VINTF declarations are
+still visible in the current mount view, unsupported or failed overlays, and a
+`meta-overlayfs` mount tree that was missing during preparation. They distinguish
+the saved policy from the mounted policy; an absent mount is reported explicitly.
 
 No LSPosed or Zygisk component is used by this feature. Vendor hard-coded feature
 answers may bypass `SystemConfig` and need firmware-specific validation. Read-only
@@ -65,19 +79,31 @@ negotiation intact:
    mounted XML and then to the saved config, so the mask still applies inside
    processes that cannot read the module-mounted XML.
 3. **ServiceManager runtime registry**: during `service.sh`, an asynchronous
-   background pass waits for `sys.boot_completed=1` and a brief settle window so
-   `early_hal`, `ISharedSecret` negotiation, and `earlyBootEnded` finish normally.
-   It then runs a fail-closed isolation check against init `.rc` files, live
-   processes, and `service list`, and stops the vendor StrongBox init service
-   only when a single isolated StrongBox service is matched—distinct from TEE
-   KeyMint (`IKeyMintDevice/default`) and free of co-hosted `IWeaver`,
-   `IAuthSecret`, `IGatekeeper`, `ISecureElement`, `IConfirmationUI`, `critical`,
-   or `reboot_on_failure` declarations. Stopping that process triggers
-   `ServiceManager::binderDied()`, removing StrongBox entries from
-   `servicemanager`'s runtime registry globally (including for apps whose module
-   mounts are unmounted) without restarting `keystore2`. If the safety check does
-   not pass, the HAL is left running and the reason is reported in the dialog and
-   diagnostics.
+   background pass waits for `sys.boot_completed=1` and a brief settle window. It
+   requires evidence that the running `keystore2` finished shared-secret
+   negotiation (and, on Android 16+, the RootOfTrust transfer that follows it and
+   may call StrongBox) in that process's own log; the evidence is captured early
+   so log rotation cannot hide it. Without that evidence the HAL keeps running.
+   The pass then stops the vendor StrongBox init service only when ownership is
+   proven from runtime data:
+   - the registry comes from `servicemanager`'s `getServiceDebugInfo()` (names
+     and host PIDs, without contacting any registered service);
+   - every registered `*/strongbox` instance resolves to one host PID, that PID
+     runs the matched init service's binary (and matches init's own PID record
+     when published), and no other registered service lives in that process;
+   - the matched init service is unique, defined consistently, not `critical`
+     or `reboot_on_failure` in any definition (parsed by section keyword as init
+     does, independent of indentation), not HIDL, and does not declare or share a
+     binary with TEE KeyMint or `IWeaver`, `IAuthSecret`, `IGatekeeper`,
+     `ISecureElement` or `IConfirmationUI`;
+   - `servicemanager` still declares `IKeyMintDevice/strongbox`, so the HAL can
+     re-register after a restore.
+   Stopping that process triggers `ServiceManager::binderDied()`, removing
+   StrongBox entries from `servicemanager`'s runtime registry without restarting
+   `keystore2`. The stop counts as complete only when init reports `stopped`, the
+   registry has no `*/strongbox` entry and the host process is gone; otherwise it
+   is reported as `stop_incomplete`. Anything that cannot be proven leaves the HAL
+   running, and the reason is reported in the dialog and diagnostics.
 4. **VINTF device manifests**: the mounted overlays hide StrongBox declarations
    from callers that see the module mount tree. Ommega never performs raw manual
    `mount --bind` calls into `/vendor` or `/odm`; apps whose root manager
@@ -88,9 +114,21 @@ negotiation intact:
 
 If `daemon-injector` restarts `keystore2` during a hot update (or recovers from
 an unexpected `keystore2` restart) while Ommega has stopped the vendor StrongBox
-HAL, it temporarily starts that HAL before `keystore2` initializes, waits for
-re-injection and `ISharedSecret` completion, and stops the HAL again. Uninstalling
-Ommega restores the vendor StrongBox HAL before restarting `keystore2`.
+HAL, it first restores that HAL and requires its `IKeyMintDevice/strongbox`
+registration to come back; if the restore cannot be verified, the HAL record is
+kept as `restore_failed` and `keystore2` is not restarted. The restored state is
+recorded in the HAL state file rather than in the daemon's memory, and the
+post-boot pass does not stop the HAL while that window is open. After the fresh
+`keystore2` is re-injected and its own log shows completed negotiation, the HAL
+is stopped again; until then it keeps running. Uninstalling Ommega restores the
+vendor StrongBox HAL before restarting `keystore2`, and skips that restart when
+the restore fails.
+
+Stopping the HAL sends it a normal init stop while no Ommega component is calling
+it; Ommega cannot observe whether another platform client (such as `rkpd`) is in
+the middle of a StrongBox call at that instant, and clients that wait for every
+declared `IRemotelyProvisionedComponent` instance may wait for the stopped one.
+Validate this behavior on a disposable device before relying on it.
 
 The mask does not change certificates or migrate existing keys. While the mask
 is active, keys already created for `SecurityLevel::STRONGBOX` are unusable:

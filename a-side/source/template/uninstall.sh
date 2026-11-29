@@ -30,38 +30,24 @@ pkill -9 -f 'soterta.sh' 2>/dev/null
 sleep 1
 
 # Restore any isolated vendor StrongBox HAL that Ommega stopped during this
-# boot BEFORE restarting keystore2, so the respawned keystore2 can complete
-# ISharedSecret negotiation cleanly without waiting on a stopped HAL.
+# boot BEFORE restarting keystore2. If the HAL cannot be verified back, keep
+# its record and leave keystore2 running instead of restarting it without one.
 HAL_STATE_FILE="$STATE_DIR/strongbox-hal.state"
+_restart_keystore=1
 if [ -f "$HAL_STATE_FILE" ]; then
-  _restored=0
-  for _cap_bin in "$MODDIR/libs/arm64-v8a/ommega-capability-policy" \
-                  "$MODDIR/libs/x86_64/ommega-capability-policy"; do
+  _rc=1
+  for _cap_bin in "$MODDIR/libs/arm64-v8a/ommega-capability-policy"                   "$MODDIR/libs/x86_64/ommega-capability-policy"; do
     [ -x "$_cap_bin" ] || continue
-    if "$_cap_bin" hal-restore >/dev/null 2>&1; then
-      _restored=1
-    fi
+    "$_cap_bin" hal-restore >/dev/null 2>&1
+    _rc=$?
     break
   done
-  if [ "$_restored" -eq 0 ]; then
-    _cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-    _state_boot=$(sed -n 's/^boot_id=//p' "$HAL_STATE_FILE" 2>/dev/null | head -n 1)
-    _stopped=$(sed -n 's/^stopped_by_ommega=//p' "$HAL_STATE_FILE" 2>/dev/null | head -n 1)
-    _sb_svc=$(sed -n 's/^service=//p' "$HAL_STATE_FILE" 2>/dev/null | head -n 1)
-    case "$_sb_svc" in
-      ''|*[!A-Za-z0-9._-]*) _sb_svc= ;;
-    esac
-    if [ "$_stopped" = "true" ] && [ -n "$_sb_svc" ] && { [ -z "$_cur_boot" ] || [ "$_state_boot" = "$_cur_boot" ]; }; then
-      start "$_sb_svc" 2>/dev/null || true
-      _i=0
-      while [ "$_i" -lt 24 ]; do
-        [ "$(getprop "init.svc.$_sb_svc" 2>/dev/null)" = "running" ] && break
-        sleep 0.25
-        _i=$((_i + 1))
-      done
-    fi
-  fi
-  unset _restored _cap_bin _cur_boot _state_boot _stopped _sb_svc _i
+  case "$_rc" in
+    0|2) ;;
+    *) _restart_keystore=0
+       log -t ommega "StrongBox HAL restore failed during uninstall (rc=$_rc); keystore2 not restarted" ;;
+  esac
+  unset _rc _cap_bin
 fi
 
 # Restart keystore2 so it drops any Ommega payload the injector loaded into it.
@@ -69,7 +55,7 @@ fi
 # process no longer carries the injected library and falls back to the stock
 # hardware keymint HAL.
 K2=$(pidof keystore2 2>/dev/null | awk '{print $1}')
-if [ -n "$K2" ] && kill -0 "$K2" 2>/dev/null; then
+if [ "$_restart_keystore" -eq 1 ] && [ -n "$K2" ] && kill -0 "$K2" 2>/dev/null; then
   kill -TERM "$K2" 2>/dev/null
   sleep 2
   kill -0 "$K2" 2>/dev/null && kill -KILL "$K2" 2>/dev/null
@@ -98,7 +84,8 @@ rm -f "$STATE_DIR/keymint-daemon.pid"
 rm -f "$STATE_DIR/injector-daemon.pid"
 rm -rf "$STATE_DIR/soterta"           # software Soter TA ledger, flag, status
 rm -f "$STATE_DIR/soterta-watchdog.pid"
-rm -f "$STATE_DIR/strongbox-hal.state"
+# Keep the HAL record when its restore failed so the failure stays visible.
+[ "$_restart_keystore" -eq 1 ] && rm -f "$STATE_DIR/strongbox-hal.state"
 rm -f "$STATE_DIR/.strongbox-hal.lock"
 rm -f "$STATE_DIR/capability-prepare.json"
 

@@ -334,10 +334,11 @@ paths, navigation and SPL behavior are defined by this README,
   restarting A aligns all four layers—hiding `android.hardware.strongbox_keystore`,
   rejecting StrongBox Keystore2 requests for all callers, overlaying `/vendor` and
   `/odm` device VINTF manifests and OEM permissions XMLs to prune only StrongBox
-  entries, and stopping an isolated vendor StrongBox HAL after `sys.boot_completed`
-  (gated by fail-closed isolation checks) so StrongBox disappears from
-  `servicemanager` while coordinating safe temporary/full restore across `keystore2`
-  restarts and uninstall. See
+  entries, and stopping the vendor StrongBox HAL after `sys.boot_completed` only
+  when `keystore2` negotiation is confirmed and exclusive ownership of every
+  StrongBox registration is proven, so StrongBox disappears from `servicemanager`;
+  `keystore2` restarts and uninstall restore the HAL first and are withheld when the
+  restore cannot be verified. See
   [`SYSTEM-CAPABILITY-MASK.md`](a-side/source/docs/SYSTEM-CAPABILITY-MASK.md).
 - **Cold boot and biometrics**: Binder hooks install before remote RPC is ready;
   `ommega-rpc-warmup` initializes RPC in the background; `OnDeviceUnlocked`, auth

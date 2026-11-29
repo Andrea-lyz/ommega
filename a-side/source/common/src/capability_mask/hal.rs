@@ -1,10 +1,11 @@
 //! Fail-closed StrongBox HAL discovery, safety classification, and runtime state.
 //!
 //! Stopping a vendor StrongBox init service removes its entries from
-//! `servicemanager`'s runtime table (`ServiceManager::binderDied()`). To ensure
-//! this can never disrupt TEE KeyMint, lockscreen credentials (Weaver /
-//! Gatekeeper / AuthSecret), or eSE/NFC services, every candidate must pass a
-//! strict isolation check before any stop action is permitted.
+//! `servicemanager`'s runtime table (`ServiceManager::binderDied()`). A stop is
+//! permitted only when ownership is proven from runtime evidence: every
+//! registered StrongBox instance must resolve to one host PID, that PID must be
+//! the matched init service's process, and no other registered service may live
+//! in it. Anything that cannot be proven keeps the HAL running.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,16 +21,28 @@ pub const OVERLAY_MANIFEST_NAME: &str = ".capability-overlay-files";
 
 pub const STRONGBOX_KEYMINT_SERVICE: &str =
     "android.hardware.security.keymint.IKeyMintDevice/strongbox";
-pub const STRONGBOX_KEYMASTER_SERVICE: &str =
-    "android.hardware.keymaster.IKeymasterDevice/strongbox";
-pub const STRONGBOX_RKP_SERVICE: &str =
-    "android.hardware.security.keymint.IRemotelyProvisionedComponent/strongbox";
-pub const STRONGBOX_SHAREDSECRET_SERVICE: &str =
-    "android.hardware.security.sharedsecret.ISharedSecret/strongbox";
 pub const TEE_KEYMINT_SERVICE: &str = "android.hardware.security.keymint.IKeyMintDevice/default";
-pub const TEE_KEYMASTER_SERVICE: &str = "android.hardware.keymaster.IKeymasterDevice/default";
+
+/// Runtime statuses recorded in [`HAL_STATE_PATH`].
+pub const STATUS_STOPPING: &str = "stopping";
+pub const STATUS_STOPPED: &str = "stopped";
+pub const STATUS_STOP_INCOMPLETE: &str = "stop_incomplete";
+pub const STATUS_RESTORED_TEMPORARILY: &str = "restored_temporarily";
+pub const STATUS_RESTORE_FAILED: &str = "restore_failed";
 
 const MAX_HAL_STATE: usize = 4096;
+
+/// Init `.rc` directories scanned for service definitions, in init's load order.
+const INIT_RC_DIRS: &[&str] = &[
+    "system/etc/init/hw",
+    "system/etc/init",
+    "system_ext/etc/init",
+    "vendor/etc/init/hw",
+    "vendor/etc/init",
+    "odm/etc/init/hw",
+    "odm/etc/init",
+    "product/etc/init",
+];
 
 /// Interface / daemon tokens that must NEVER be co-hosted in a StrongBox
 /// service we stop.
@@ -58,11 +71,16 @@ pub struct InitServiceDef {
     pub classes: Vec<String>,
     pub user: Option<String>,
     pub groups: Vec<String>,
+    /// AIDL entries as `<package>.<Interface>/<instance>`, HIDL entries as
+    /// `<package>@<version>::<Interface>/<instance>`.
     pub interfaces: Vec<String>,
     pub oneshot: bool,
     pub disabled: bool,
     pub critical: bool,
     pub reboot_on_failure: bool,
+    pub override_def: bool,
+    /// Set when several definitions share this name with different binaries.
+    pub conflicting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,14 +90,23 @@ pub struct LiveProcess {
     pub cmdline: String,
 }
 
+/// `servicemanager` registry: registered name -> host PID (`None` when the
+/// debug PID is unknown).
+pub type ServiceRegistry = BTreeMap<String, Option<u32>>;
+
 #[derive(Clone, Debug, Default)]
 pub struct HalEnvironment {
     pub services: Vec<InitServiceDef>,
     /// `init.svc.<name>` -> state (`"running"`, `"stopped"`, etc.).
     pub service_states: BTreeMap<String, String>,
+    /// `init.svc_debug_pid.<name>` -> PID, when init publishes it.
+    pub init_pids: BTreeMap<String, u32>,
     pub processes: Vec<LiveProcess>,
-    /// Exact service names reported by `servicemanager` (`service list`).
-    pub registered_services: BTreeSet<String>,
+    /// `None` when `servicemanager` could not be queried.
+    pub registry: Option<ServiceRegistry>,
+    /// `servicemanager`'s own `isDeclared(IKeyMintDevice/strongbox)`; `None`
+    /// when unknown.
+    pub strongbox_declared: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +116,8 @@ pub enum HalDecision {
         binary: String,
         running: bool,
         lazy: bool,
+        /// Proven host PID of every registered StrongBox instance.
+        host_pid: Option<u32>,
     },
     NotPresent {
         reason: String,
@@ -187,32 +216,65 @@ impl HalRuntimeState {
     }
 }
 
+/// Join backslash-continued lines and split them into tokens, dropping
+/// comments, the way Android init's tokenizer does for unquoted input.
+fn init_logical_lines(content: &str) -> Vec<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut pending = String::new();
+    for raw in content.lines() {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(head) = raw.strip_suffix('\\') {
+            pending.push_str(head);
+            pending.push(' ');
+            continue;
+        }
+        pending.push_str(raw);
+        let tokens: Vec<String> = pending
+            .split_whitespace()
+            .take_while(|token| !token.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        pending.clear();
+        if !tokens.is_empty() {
+            lines.push(tokens);
+        }
+    }
+    if !pending.trim().is_empty() {
+        let tokens: Vec<String> = pending
+            .split_whitespace()
+            .take_while(|token| !token.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        if !tokens.is_empty() {
+            lines.push(tokens);
+        }
+    }
+    lines
+}
+
 /// Parse Android init `.rc` service definitions from a single file.
+///
+/// Sections are delimited by the section keywords `service`, `on` and
+/// `import`, independent of indentation; every other line belongs to the
+/// current section.
 pub fn parse_init_rc(source_path: &Path, content: &str) -> Vec<InitServiceDef> {
     let mut services = Vec::new();
     let mut current: Option<InitServiceDef> = None;
 
-    for raw_line in content.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
-        if !is_indented {
+    for tokens in init_logical_lines(content) {
+        let keyword = tokens[0].as_str();
+        if matches!(keyword, "service" | "on" | "import") {
             if let Some(svc) = current.take() {
                 services.push(svc);
             }
-            let mut tokens = trimmed.split_whitespace();
-            if tokens.next() == Some("service") {
-                if let (Some(name), Some(binary)) = (tokens.next(), tokens.next()) {
-                    current = Some(InitServiceDef {
-                        source_path: source_path.to_path_buf(),
-                        name: name.to_string(),
-                        binary: binary.to_string(),
-                        args: tokens.map(str::to_string).collect(),
-                        ..Default::default()
-                    });
-                }
+            if keyword == "service" && tokens.len() >= 3 {
+                current = Some(InitServiceDef {
+                    source_path: source_path.to_path_buf(),
+                    name: tokens[1].clone(),
+                    binary: tokens[2].clone(),
+                    args: tokens[3..].to_vec(),
+                    ..Default::default()
+                });
             }
             continue;
         }
@@ -220,31 +282,22 @@ pub fn parse_init_rc(source_path: &Path, content: &str) -> Vec<InitServiceDef> {
         let Some(svc) = current.as_mut() else {
             continue;
         };
-        let mut tokens = trimmed.split_whitespace();
-        let Some(keyword) = tokens.next() else {
-            continue;
-        };
+        let rest = &tokens[1..];
         match keyword {
-            "class" => svc.classes.extend(tokens.map(str::to_string)),
-            "user" => {
-                if let Some(u) = tokens.next() {
-                    svc.user = Some(u.to_string());
-                }
-            }
-            "group" => svc.groups.extend(tokens.map(str::to_string)),
-            "interface" => {
-                let rest: Vec<&str> = tokens.collect();
-                if rest.len() >= 2 {
-                    // Format: `interface <fqname> <instance>` (HIDL or AIDL)
-                    svc.interfaces.push(format!("{}/{}", rest[0], rest[1]));
-                } else if rest.len() == 1 {
-                    svc.interfaces.push(rest[0].to_string());
-                }
-            }
+            "class" => svc.classes.extend(rest.iter().cloned()),
+            "user" => svc.user = rest.first().cloned(),
+            "group" => svc.groups.extend(rest.iter().cloned()),
+            "interface" => match rest {
+                [kind, name, ..] if kind == "aidl" => svc.interfaces.push(name.clone()),
+                [fqname, instance, ..] => svc.interfaces.push(format!("{fqname}/{instance}")),
+                [single] => svc.interfaces.push(single.clone()),
+                [] => {}
+            },
             "oneshot" => svc.oneshot = true,
             "disabled" => svc.disabled = true,
             "critical" => svc.critical = true,
             "reboot_on_failure" => svc.reboot_on_failure = true,
+            "override" => svc.override_def = true,
             _ => {}
         }
     }
@@ -255,11 +308,36 @@ pub fn parse_init_rc(source_path: &Path, content: &str) -> Vec<InitServiceDef> {
     services
 }
 
-/// Scan `/vendor/etc/init`, `/odm/etc/init`, and `/system/etc/init` under
-/// `root` for all `.rc` service definitions.
+/// Collapse definitions that share a service name. Protection flags are
+/// OR-ed so no definition can hide `critical` / `reboot_on_failure`, and a
+/// name defined with different binaries is marked conflicting.
+pub fn merge_service_definitions(defs: Vec<InitServiceDef>) -> Vec<InitServiceDef> {
+    let mut merged: Vec<InitServiceDef> = Vec::new();
+    for def in defs {
+        let Some(existing) = merged.iter_mut().find(|m| m.name == def.name) else {
+            merged.push(def);
+            continue;
+        };
+        if existing.binary != def.binary {
+            existing.conflicting = true;
+        }
+        existing.critical |= def.critical;
+        existing.reboot_on_failure |= def.reboot_on_failure;
+        existing.oneshot |= def.oneshot;
+        existing.disabled |= def.disabled;
+        for iface in def.interfaces {
+            if !existing.interfaces.contains(&iface) {
+                existing.interfaces.push(iface);
+            }
+        }
+    }
+    merged
+}
+
+/// Scan init `.rc` directories under `root` for service definitions.
 pub fn scan_init_rc_services(root: &Path) -> Vec<InitServiceDef> {
     let mut services = Vec::new();
-    for dir_rel in ["vendor/etc/init", "odm/etc/init", "system/etc/init"] {
+    for dir_rel in INIT_RC_DIRS {
         let dir = root.join(dir_rel);
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -281,47 +359,21 @@ pub fn scan_init_rc_services(root: &Path) -> Vec<InitServiceDef> {
             }
         }
     }
-    services
+    merge_service_definitions(services)
 }
 
-/// Parse `service list` stdout into exact registered service names.
-///
-/// Handles lines like:
-/// `83\tandroid.hardware.security.keymint.IKeyMintDevice/strongbox: []`
-pub fn parse_service_list_output(output: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("Found ") {
-            continue;
-        }
-        // Strip leading `<index>\t` or `<index> ` if present.
-        let rest = if let Some((_, after_tab)) = trimmed.split_once('\t') {
-            after_tab.trim()
-        } else if let Some((first, after_space)) = trimmed.split_once(' ') {
-            if first.bytes().all(|b| b.is_ascii_digit()) {
-                after_space.trim()
-            } else {
-                trimmed
-            }
-        } else {
-            trimmed
-        };
-        let name = rest.split_once(':').map(|(n, _)| n).unwrap_or(rest).trim();
-        if !name.is_empty() {
-            names.insert(name.to_string());
-        }
-    }
-    names
+/// A registered name belongs to a StrongBox instance (KeyMint, SharedSecret,
+/// RKP, or a vendor extension published under the `strongbox` instance).
+pub fn is_strongbox_instance_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with("/strongbox")
 }
 
-pub fn has_strongbox_registered(registered: &BTreeSet<String>) -> bool {
-    registered.contains(STRONGBOX_KEYMINT_SERVICE)
-        || registered.contains(STRONGBOX_KEYMASTER_SERVICE)
+pub fn has_strongbox_registered(registry: &ServiceRegistry) -> bool {
+    registry.keys().any(|name| is_strongbox_instance_name(name))
 }
 
-pub fn has_tee_registered(registered: &BTreeSet<String>) -> bool {
-    registered.contains(TEE_KEYMINT_SERVICE) || registered.contains(TEE_KEYMASTER_SERVICE)
+pub fn has_tee_registered(registry: &ServiceRegistry) -> bool {
+    registry.contains_key(TEE_KEYMINT_SERVICE)
 }
 
 fn service_declares_strongbox_interface(svc: &InitServiceDef) -> bool {
@@ -424,62 +476,52 @@ fn service_is_running(svc: &InitServiceDef, env: &HalEnvironment) -> bool {
     env.processes.iter().any(|p| p.binary == svc.binary)
 }
 
-fn pids_for_binary(binary: &str, env: &HalEnvironment) -> BTreeSet<u32> {
-    env.processes
-        .iter()
-        .filter(|p| p.binary == binary)
-        .map(|p| p.pid)
-        .collect()
+fn unsafe_decision(service: Option<&str>, reason: impl Into<String>) -> HalDecision {
+    HalDecision::SkippedUnsafe {
+        service: service.map(str::to_string),
+        reason: reason.into(),
+    }
 }
 
-/// Evaluate whether the device has an unambiguously isolated StrongBox HAL
-/// init service that is safe to stop after `sys.boot_completed=1`.
+/// Evaluate whether the device has a StrongBox HAL init service whose
+/// exclusive ownership of every registered StrongBox instance is proven.
 pub fn classify_strongbox_hal(env: &HalEnvironment) -> HalDecision {
-    if env.registered_services.is_empty() {
-        return HalDecision::SkippedUnsafe {
-            service: None,
-            reason: "ServiceManager service list unavailable; refusing to stop HAL".to_string(),
-        };
+    let Some(registry) = env.registry.as_ref().filter(|r| !r.is_empty()) else {
+        return unsafe_decision(
+            None,
+            "ServiceManager registry unavailable; refusing to stop HAL",
+        );
+    };
+
+    if !has_tee_registered(registry) {
+        return unsafe_decision(None, "TEE KeyMint default service is not registered");
     }
 
-    if !has_tee_registered(&env.registered_services) {
-        return HalDecision::SkippedUnsafe {
-            service: None,
-            reason: "TEE KeyMint/Keymaster default service is not registered".to_string(),
-        };
-    }
-
-    let sb_registered = has_strongbox_registered(&env.registered_services);
-    let tee_services: Vec<&InitServiceDef> = env
-        .services
+    let strongbox_entries: Vec<(&String, Option<u32>)> = registry
         .iter()
-        .filter(|svc| is_tee_keymint_service(svc))
+        .filter(|(name, _)| is_strongbox_instance_name(name))
+        .map(|(name, pid)| (name, *pid))
         .collect();
-    let all_candidates: Vec<&InitServiceDef> = env
+
+    // Ignore permanently `disabled` non-lazy board stubs that are not running
+    // (e.g. a ROM shipping both NXP and SPU .rc files).
+    let active_candidates: Vec<&InitServiceDef> = env
         .services
         .iter()
         .filter(|svc| is_strongbox_candidate(svc))
-        .collect();
-
-    // Filter out inactive `disabled` non-lazy board stubs when selecting active
-    // candidates (e.g. a ROM shipping both NXP and SPU .rc files where one is
-    // permanently disabled).
-    let active_candidates: Vec<&InitServiceDef> = all_candidates
-        .iter()
-        .copied()
         .filter(|svc| !(svc.disabled && !is_lazy_hal(svc) && !service_is_running(svc, env)))
         .collect();
 
     if active_candidates.is_empty() {
-        return if sb_registered {
-            HalDecision::SkippedUnsafe {
-                service: None,
-                reason: "StrongBox is registered in ServiceManager, but no isolated init service matched".to_string(),
-            }
-        } else {
+        return if strongbox_entries.is_empty() {
             HalDecision::NotPresent {
                 reason: "No StrongBox HAL service found on this device".to_string(),
             }
+        } else {
+            unsafe_decision(
+                None,
+                "StrongBox is registered in ServiceManager, but no init service matched",
+            )
         };
     }
 
@@ -489,98 +531,177 @@ pub fn classify_strongbox_hal(env: &HalEnvironment) -> HalDecision {
             .map(|s| s.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        return HalDecision::SkippedUnsafe {
-            service: None,
-            reason: format!(
-                "Multiple StrongBox HAL services matched ({names}); refusing ambiguous stop"
-            ),
-        };
+        return unsafe_decision(
+            None,
+            format!("Multiple StrongBox HAL services matched ({names}); refusing ambiguous stop"),
+        );
     }
 
     let candidate = active_candidates[0];
-    if !is_valid_init_service_name(&candidate.name) {
-        return HalDecision::SkippedUnsafe {
-            service: None,
-            reason: "Matched StrongBox service has an unsupported init name".to_string(),
-        };
+    let name = candidate.name.as_str();
+    if !is_valid_init_service_name(name) {
+        return unsafe_decision(
+            None,
+            "Matched StrongBox service has an unsupported init name",
+        );
     }
-
+    if candidate.conflicting {
+        return unsafe_decision(
+            Some(name),
+            "Init service is defined more than once with different binaries",
+        );
+    }
     if candidate.critical || candidate.reboot_on_failure {
-        return HalDecision::SkippedUnsafe {
-            service: Some(candidate.name.clone()),
-            reason: "Init service is marked critical or reboot_on_failure".to_string(),
-        };
+        return unsafe_decision(
+            Some(name),
+            "Init service is marked critical or reboot_on_failure",
+        );
     }
-
+    if candidate.interfaces.iter().any(|iface| iface.contains('@')) {
+        return unsafe_decision(Some(name), "HIDL StrongBox HAL is not supported");
+    }
     if let Some(reason) = forbidden_reason_for_service(candidate) {
-        return HalDecision::SkippedUnsafe {
-            service: Some(candidate.name.clone()),
-            reason,
-        };
+        return unsafe_decision(Some(name), reason);
     }
-
-    // Refuse if any TEE KeyMint service shares the same binary or live PID.
-    let candidate_pids = pids_for_binary(&candidate.binary, env);
-    for tee in &tee_services {
-        if tee.binary == candidate.binary || tee.name == candidate.name {
-            return HalDecision::SkippedUnsafe {
-                service: Some(candidate.name.clone()),
-                reason: format!("Shares binary or service with TEE KeyMint ({})", tee.name),
-            };
-        }
-        let tee_pids = pids_for_binary(&tee.binary, env);
-        if !candidate_pids.is_disjoint(&tee_pids) {
-            return HalDecision::SkippedUnsafe {
-                service: Some(candidate.name.clone()),
-                reason: format!("Shares live process with TEE KeyMint ({})", tee.name),
-            };
+    for tee in env
+        .services
+        .iter()
+        .filter(|svc| is_tee_keymint_service(svc))
+    {
+        if tee.binary == candidate.binary {
+            return unsafe_decision(
+                Some(name),
+                format!("Shares binary with TEE KeyMint ({})", tee.name),
+            );
         }
     }
-
-    // Refuse if ANY other init service uses the exact same binary and declares
-    // a forbidden interface (e.g. shared Citadel/SE daemon binary).
     for other in &env.services {
         if other.name == candidate.name || other.binary != candidate.binary {
             continue;
         }
         if let Some(reason) = forbidden_reason_for_service(other) {
-            return HalDecision::SkippedUnsafe {
-                service: Some(candidate.name.clone()),
-                reason: format!(
+            return unsafe_decision(
+                Some(name),
+                format!(
                     "Binary {} is shared with service {} ({reason})",
                     candidate.binary, other.name
                 ),
-            };
+            );
         }
     }
 
-    // Also inspect live processes with matching PID for forbidden cmdline markers.
-    for proc_info in &env.processes {
-        if !candidate_pids.contains(&proc_info.pid) {
-            continue;
+    let lazy = is_lazy_hal(candidate);
+    if strongbox_entries.is_empty() {
+        if service_is_running(candidate, env) {
+            return unsafe_decision(
+                Some(name),
+                "StrongBox service is running but not registered; ownership cannot be proven",
+            );
         }
-        let cmd_lower = proc_info.cmdline.to_ascii_lowercase();
-        for token in FORBIDDEN_COHOSTED_TOKENS {
-            if cmd_lower.contains(token) {
-                return HalDecision::SkippedUnsafe {
-                    service: Some(candidate.name.clone()),
-                    reason: format!("Live process cmdline matches protected subsystem ({token})"),
-                };
-            }
-        }
+        return HalDecision::Eligible {
+            service: candidate.name.clone(),
+            binary: candidate.binary.clone(),
+            running: false,
+            lazy,
+            host_pid: None,
+        };
+    }
+
+    if !registry.contains_key(STRONGBOX_KEYMINT_SERVICE) {
+        return unsafe_decision(
+            Some(name),
+            "StrongBox is registered without AIDL IKeyMintDevice/strongbox",
+        );
+    }
+
+    let mut host_pids = BTreeSet::new();
+    for (entry, pid) in &strongbox_entries {
+        let Some(pid) = pid else {
+            return unsafe_decision(Some(name), format!("Host PID of {entry} is unknown"));
+        };
+        host_pids.insert(*pid);
+    }
+    if host_pids.len() != 1 {
+        return unsafe_decision(
+            Some(name),
+            "StrongBox instances are hosted by more than one process",
+        );
+    }
+    let host_pid = *host_pids.iter().next().expect("one host PID");
+
+    let Some(host) = env.processes.iter().find(|p| p.pid == host_pid) else {
+        return unsafe_decision(
+            Some(name),
+            format!("StrongBox host process {host_pid} is not visible"),
+        );
+    };
+    if host.binary != candidate.binary {
+        return unsafe_decision(
+            Some(name),
+            format!(
+                "StrongBox host process {host_pid} runs {} instead of {}",
+                host.binary, candidate.binary
+            ),
+        );
+    }
+    if env
+        .init_pids
+        .get(&candidate.name)
+        .is_some_and(|init_pid| *init_pid != host_pid)
+    {
+        return unsafe_decision(
+            Some(name),
+            format!("Init reports a different PID for {name} than the StrongBox host"),
+        );
+    }
+    if let Some((other, _)) = registry
+        .iter()
+        .find(|(entry, pid)| **pid == Some(host_pid) && !is_strongbox_instance_name(entry))
+    {
+        return unsafe_decision(
+            Some(name),
+            format!("StrongBox host process {host_pid} also hosts {other}"),
+        );
+    }
+    let cmd_lower = host.cmdline.to_ascii_lowercase();
+    if let Some(token) = FORBIDDEN_COHOSTED_TOKENS
+        .iter()
+        .find(|token| cmd_lower.contains(**token))
+    {
+        return unsafe_decision(
+            Some(name),
+            format!("Live process cmdline matches protected subsystem ({token})"),
+        );
+    }
+    if env.strongbox_declared != Some(true) {
+        return unsafe_decision(
+            Some(name),
+            "ServiceManager does not confirm StrongBox is declared; a restore could not re-register it",
+        );
     }
 
     HalDecision::Eligible {
         service: candidate.name.clone(),
         binary: candidate.binary.clone(),
-        running: service_is_running(candidate, env),
-        lazy: is_lazy_hal(candidate),
+        running: true,
+        lazy,
+        host_pid: Some(host_pid),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NXP_BIN: &str = "/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp";
+    const QTI_BIN: &str = "/vendor/bin/hw/android.hardware.security.keymint-service-qti";
+
+    fn registry(entries: &[(&str, Option<u32>)]) -> ServiceRegistry {
+        entries
+            .iter()
+            .map(|(name, pid)| (name.to_string(), *pid))
+            .collect()
+    }
 
     fn pjz110_env() -> HalEnvironment {
         let mut services = Vec::new();
@@ -616,17 +737,8 @@ service vendor.keymint-strongbox /odm/bin/hw/android.hardware.security.keymint-s
 "#,
         ));
 
-        let svclist = r#"
-Found 450 services:
-82	android.hardware.security.keymint.IKeyMintDevice/default: []
-83	android.hardware.security.keymint.IKeyMintDevice/strongbox: []
-86	android.hardware.security.keymint.IRemotelyProvisionedComponent/strongbox: []
-88	android.hardware.security.sharedsecret.ISharedSecret/default: []
-89	android.hardware.security.sharedsecret.ISharedSecret/strongbox: []
-456	vendor.oplus.hardware.keymint.IKeymintExt/strongbox: [vendor.oplus.hardware.keymint.IKeymintExt]
-"#;
         HalEnvironment {
-            services,
+            services: merge_service_definitions(services),
             service_states: BTreeMap::from([
                 ("vendor.keymint-qti".to_string(), "running".to_string()),
                 (
@@ -634,41 +746,125 @@ Found 450 services:
                     "running".to_string(),
                 ),
             ]),
+            init_pids: BTreeMap::from([("vendor.keymint-strongbox".to_string(), 1300)]),
             processes: vec![
                 LiveProcess {
                     pid: 1273,
-                    binary: "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
-                        .to_string(),
-                    cmdline: "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
-                        .to_string(),
+                    binary: QTI_BIN.to_string(),
+                    cmdline: QTI_BIN.to_string(),
                 },
                 LiveProcess {
                     pid: 1300,
-                    binary: "/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp"
-                        .to_string(),
-                    cmdline: "/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp"
-                        .to_string(),
+                    binary: NXP_BIN.to_string(),
+                    cmdline: NXP_BIN.to_string(),
                 },
             ],
-            registered_services: parse_service_list_output(svclist),
+            registry: Some(registry(&[
+                (TEE_KEYMINT_SERVICE, Some(1273)),
+                (
+                    "android.hardware.security.sharedsecret.ISharedSecret/default",
+                    Some(1273),
+                ),
+                (STRONGBOX_KEYMINT_SERVICE, Some(1300)),
+                (
+                    "android.hardware.security.keymint.IRemotelyProvisionedComponent/strongbox",
+                    Some(1300),
+                ),
+                (
+                    "android.hardware.security.sharedsecret.ISharedSecret/strongbox",
+                    Some(1300),
+                ),
+                (
+                    "vendor.oplus.hardware.keymint.IKeymintExt/strongbox",
+                    Some(1300),
+                ),
+            ])),
+            strongbox_declared: Some(true),
+        }
+    }
+
+    fn assert_unsafe(env: &HalEnvironment, needle: &str) {
+        match classify_strongbox_hal(env) {
+            HalDecision::SkippedUnsafe { reason, .. } => assert!(
+                reason
+                    .to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase()),
+                "reason {reason:?} does not mention {needle:?}"
+            ),
+            other => panic!("expected SkippedUnsafe, got {other:?}"),
         }
     }
 
     #[test]
     fn pjz110_isolated_nxp_strongbox_is_eligible() {
         let env = pjz110_env();
-        assert!(has_strongbox_registered(&env.registered_services));
-        assert!(has_tee_registered(&env.registered_services));
         assert_eq!(
             classify_strongbox_hal(&env),
             HalDecision::Eligible {
                 service: "vendor.keymint-strongbox".to_string(),
-                binary: "/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp"
-                    .to_string(),
+                binary: NXP_BIN.to_string(),
                 running: true,
                 lazy: false,
+                host_pid: Some(1300),
             }
         );
+    }
+
+    #[test]
+    fn refuses_when_host_process_also_hosts_dynamic_registrations() {
+        // No rc `interface` line mentions Weaver, but the host PID registers it.
+        let mut env = pjz110_env();
+        env.registry.as_mut().unwrap().insert(
+            "android.hardware.weaver.IWeaver/default".to_string(),
+            Some(1300),
+        );
+        assert_unsafe(&env, "also hosts android.hardware.weaver");
+
+        let mut tee_same_pid = pjz110_env();
+        tee_same_pid
+            .registry
+            .as_mut()
+            .unwrap()
+            .insert(TEE_KEYMINT_SERVICE.to_string(), Some(1300));
+        assert_unsafe(&tee_same_pid, "also hosts");
+    }
+
+    #[test]
+    fn refuses_unproven_ownership() {
+        let mut unknown_pid = pjz110_env();
+        unknown_pid
+            .registry
+            .as_mut()
+            .unwrap()
+            .insert(STRONGBOX_KEYMINT_SERVICE.to_string(), None);
+        assert_unsafe(&unknown_pid, "unknown");
+
+        let mut split = pjz110_env();
+        split.registry.as_mut().unwrap().insert(
+            "android.hardware.security.sharedsecret.ISharedSecret/strongbox".to_string(),
+            Some(1400),
+        );
+        assert_unsafe(&split, "more than one process");
+
+        let mut other_binary = pjz110_env();
+        other_binary.processes[1].binary = "/vendor/bin/hw/other".to_string();
+        assert_unsafe(&other_binary, "instead of");
+
+        let mut init_mismatch = pjz110_env();
+        init_mismatch
+            .init_pids
+            .insert("vendor.keymint-strongbox".to_string(), 999);
+        assert_unsafe(&init_mismatch, "different pid");
+
+        let mut no_registry = pjz110_env();
+        no_registry.registry = None;
+        assert_unsafe(&no_registry, "registry unavailable");
+
+        let mut undeclared = pjz110_env();
+        undeclared.strongbox_declared = Some(false);
+        assert_unsafe(&undeclared, "declared");
+        undeclared.strongbox_declared = None;
+        assert_unsafe(&undeclared, "declared");
     }
 
     #[test]
@@ -679,17 +875,11 @@ Found 450 services:
             r#"
 service vendor.keymint-strongbox /vendor/bin/hw/android.hardware.security.keymint-service.citadel
     class early_hal
-    interface android.hardware.security.keymint.IKeyMintDevice strongbox
-    interface android.hardware.weaver.IWeaver default
+    interface aidl android.hardware.security.keymint.IKeyMintDevice/strongbox
+    interface aidl android.hardware.weaver.IWeaver/default
 "#,
         );
-        match classify_strongbox_hal(&env) {
-            HalDecision::SkippedUnsafe { service, reason } => {
-                assert_eq!(service.as_deref(), Some("vendor.keymint-strongbox"));
-                assert!(reason.to_ascii_lowercase().contains("weaver"));
-            }
-            other => panic!("expected SkippedUnsafe, got {other:?}"),
-        }
+        assert_unsafe(&env, "weaver");
 
         let mut combined_env = pjz110_env();
         combined_env.services = parse_init_rc(
@@ -697,14 +887,96 @@ service vendor.keymint-strongbox /vendor/bin/hw/android.hardware.security.keymin
             r#"
 service vendor.keymint-combined /vendor/bin/hw/android.hardware.security.keymint-service
     class early_hal
-    interface android.hardware.security.keymint.IKeyMintDevice default
-    interface android.hardware.security.keymint.IKeyMintDevice strongbox
+    interface aidl android.hardware.security.keymint.IKeyMintDevice/default
+    interface aidl android.hardware.security.keymint.IKeyMintDevice/strongbox
 "#,
         );
         assert!(matches!(
             classify_strongbox_hal(&combined_env),
             HalDecision::SkippedUnsafe { .. }
         ));
+    }
+
+    #[test]
+    fn unindented_and_continued_options_stay_in_their_service() {
+        let defs = parse_init_rc(
+            Path::new("/odm/etc/init/sb.rc"),
+            "service vendor.keymint-strongbox /odm/bin/hw/sb\nclass early_hal\nreboot_on_failure reboot\n\
+             critical \\\n  window=5\non boot\n    start foo\nservice other /bin/other\n",
+        );
+        assert_eq!(defs.len(), 2);
+        assert!(defs[0].reboot_on_failure);
+        assert!(defs[0].critical);
+        assert_eq!(defs[0].classes, vec!["early_hal".to_string()]);
+        assert!(!defs[1].critical);
+
+        let mut env = pjz110_env();
+        let sb = env
+            .services
+            .iter_mut()
+            .find(|s| s.name == "vendor.keymint-strongbox")
+            .unwrap();
+        sb.reboot_on_failure = defs[0].reboot_on_failure;
+        assert_unsafe(&env, "reboot_on_failure");
+    }
+
+    #[test]
+    fn duplicate_definitions_merge_flags_and_flag_conflicts() {
+        let mut defs = parse_init_rc(
+            Path::new("/vendor/etc/init/a.rc"),
+            "service vendor.keymint-strongbox /odm/bin/hw/sb\n    class early_hal\n",
+        );
+        defs.extend(parse_init_rc(
+            Path::new("/odm/etc/init/b.rc"),
+            "service vendor.keymint-strongbox /odm/bin/hw/sb\n    override\n    critical\n",
+        ));
+        let merged = merge_service_definitions(defs.clone());
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].critical);
+        assert!(!merged[0].conflicting);
+
+        defs.extend(parse_init_rc(
+            Path::new("/odm/etc/init/c.rc"),
+            "service vendor.keymint-strongbox /odm/bin/hw/other\n",
+        ));
+        assert!(merge_service_definitions(defs)[0].conflicting);
+    }
+
+    #[test]
+    fn interface_lines_parse_aidl_and_hidl_forms() {
+        let defs = parse_init_rc(
+            Path::new("/vendor/etc/init/x.rc"),
+            "service a /bin/a\n    interface aidl android.hardware.security.keymint.IKeyMintDevice/strongbox\n\
+             service b /bin/b\n    interface android.hardware.keymaster@4.1::IKeymasterDevice strongbox\n",
+        );
+        assert_eq!(
+            defs[0].interfaces,
+            vec![STRONGBOX_KEYMINT_SERVICE.to_string()]
+        );
+        assert_eq!(
+            defs[1].interfaces,
+            vec!["android.hardware.keymaster@4.1::IKeymasterDevice/strongbox".to_string()]
+        );
+    }
+
+    #[test]
+    fn hidl_or_non_aidl_strongbox_fails_closed() {
+        let mut hidl = pjz110_env();
+        hidl.services
+            .iter_mut()
+            .find(|s| s.name == "vendor.keymint-strongbox")
+            .unwrap()
+            .interfaces
+            .push("android.hardware.keymaster@4.1::IKeymasterDevice/strongbox".to_string());
+        assert_unsafe(&hidl, "hidl");
+
+        let mut no_aidl = pjz110_env();
+        no_aidl
+            .registry
+            .as_mut()
+            .unwrap()
+            .remove(STRONGBOX_KEYMINT_SERVICE);
+        assert_unsafe(&no_aidl, "without aidl");
     }
 
     #[test]
@@ -716,17 +988,15 @@ service vendor.keymint-combined /vendor/bin/hw/android.hardware.security.keymint
             .find(|s| s.name == "vendor.keymint-strongbox")
             .unwrap()
             .critical = true;
-        assert!(matches!(
-            classify_strongbox_hal(&critical),
-            HalDecision::SkippedUnsafe { .. }
-        ));
+        assert_unsafe(&critical, "critical");
 
         let mut no_tee = pjz110_env();
-        no_tee.registered_services.remove(TEE_KEYMINT_SERVICE);
-        assert!(matches!(
-            classify_strongbox_hal(&no_tee),
-            HalDecision::SkippedUnsafe { .. }
-        ));
+        no_tee
+            .registry
+            .as_mut()
+            .unwrap()
+            .remove(TEE_KEYMINT_SERVICE);
+        assert_unsafe(&no_tee, "tee keymint");
 
         let mut ambiguous = pjz110_env();
         ambiguous.services.extend(parse_init_rc(
@@ -745,7 +1015,6 @@ service vendor.keymint-spu /vendor/bin/hw/android.hardware.security.keymint-serv
     #[test]
     fn ignores_disabled_stub_variant_and_flags_lazy_hal() {
         let mut env = pjz110_env();
-        // Add an inactive disabled SPU stub alongside the active NXP service.
         env.services.extend(parse_init_rc(
             Path::new("/vendor/etc/init/spu.rc"),
             r#"
@@ -763,7 +1032,6 @@ service vendor.keymint-spu /vendor/bin/hw/android.hardware.security.keymint-serv
             } if service == "vendor.keymint-strongbox"
         ));
 
-        // Lazy HAL pattern (oneshot + disabled + interface) is detected and flagged.
         let mut lazy_env = pjz110_env();
         let sb = lazy_env
             .services
@@ -772,8 +1040,7 @@ service vendor.keymint-spu /vendor/bin/hw/android.hardware.security.keymint-serv
             .unwrap();
         sb.oneshot = true;
         sb.disabled = true;
-        sb.interfaces
-            .push("android.hardware.security.keymint.IKeyMintDevice/strongbox".to_string());
+        sb.interfaces.push(STRONGBOX_KEYMINT_SERVICE.to_string());
         assert!(matches!(
             classify_strongbox_hal(&lazy_env),
             HalDecision::Eligible { lazy: true, .. }
@@ -785,18 +1052,47 @@ service vendor.keymint-spu /vendor/bin/hw/android.hardware.security.keymint-serv
         let mut env = pjz110_env();
         env.services
             .retain(|s| s.name != "vendor.keymint-strongbox");
-        env.registered_services.remove(STRONGBOX_KEYMINT_SERVICE);
+        env.registry
+            .as_mut()
+            .unwrap()
+            .retain(|name, _| !is_strongbox_instance_name(name));
         assert!(matches!(
             classify_strongbox_hal(&env),
             HalDecision::NotPresent { .. }
         ));
 
         // If ServiceManager still lists StrongBox with no matching .rc, fail closed.
-        env.registered_services
-            .insert(STRONGBOX_KEYMINT_SERVICE.to_string());
+        env.registry
+            .as_mut()
+            .unwrap()
+            .insert(STRONGBOX_KEYMINT_SERVICE.to_string(), Some(1300));
         assert!(matches!(
             classify_strongbox_hal(&env),
             HalDecision::SkippedUnsafe { .. }
+        ));
+    }
+
+    #[test]
+    fn running_but_unregistered_service_is_not_eligible() {
+        let mut env = pjz110_env();
+        env.registry
+            .as_mut()
+            .unwrap()
+            .retain(|name, _| !is_strongbox_instance_name(name));
+        assert_unsafe(&env, "not registered");
+
+        env.service_states.insert(
+            "vendor.keymint-strongbox".to_string(),
+            "stopped".to_string(),
+        );
+        env.processes.retain(|p| p.pid != 1300);
+        assert!(matches!(
+            classify_strongbox_hal(&env),
+            HalDecision::Eligible {
+                running: false,
+                host_pid: None,
+                ..
+            }
         ));
     }
 
@@ -806,7 +1102,7 @@ service vendor.keymint-spu /vendor/bin/hw/android.hardware.security.keymint-serv
             boot_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
             service: "vendor.keymint-strongbox".to_string(),
             stopped_by_ommega: true,
-            status: "stopped".to_string(),
+            status: STATUS_STOPPED.to_string(),
             lazy: false,
             reason: "".to_string(),
         };

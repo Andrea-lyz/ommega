@@ -518,8 +518,7 @@ test("native diagnostics surface StrongBox deep-mask HAL and VINTF state", async
       "==mask","enabled=false",
       "==zygisk","arm64-v8a.so",
       "==soter","off",
-      "==cap-hal","version=1","service=vendor.keymint-strongbox","stopped_by_ommega=true","status=stopped","lazy=false","reason=",
-      "==cap-prepare",'{"strongbox":true,"vintf_overlays":["/odm/etc/vintf/manifest/sb.xml"]}',
+      "==cap-status",'{"mounted":{"strongbox":true,"device_id_attestation":false},"vintf":{"declared_on_disk":false,"overlaid_vintf":["/odm/etc/vintf/manifest/sb.xml"]},"hal":{"state":"stopped","service":"vendor.keymint-strongbox","strongbox_registered":false,"reason":""}}',
       "==errors","0"
     ].join("\n")};
   };
@@ -545,8 +544,7 @@ test("native diagnostics mark safety-skipped StrongBox HAL as neutral with expla
       "==mask","enabled=false",
       "==zygisk","arm64-v8a.so",
       "==soter","off",
-      "==cap-hal","version=1","service=vendor.keymint-strongbox","stopped_by_ommega=false","status=skipped_unsafe","lazy=false","reason=co-hosts protected interface (IWeaver)",
-      "==cap-prepare",'{"strongbox":true,"vintf_overlays":[]}',
+      "==cap-status",'{"mounted":{"strongbox":true,"device_id_attestation":false},"vintf":{"declared_on_disk":false,"overlaid_vintf":[]},"hal":{"state":"skipped_unsafe","service":"vendor.keymint-strongbox","strongbox_registered":true,"reason":"co-hosts protected interface (IWeaver)"}}',
       "==errors","0"
     ].join("\n")};
   };
@@ -555,4 +553,36 @@ test("native diagnostics mark safety-skipped StrongBox HAL as neutral with expla
   assert.ok(row);
   assert.equal(row.ok, null);
   assert.match(row.en, /IWeaver/);
+});
+
+test("native diagnostics never report a respawned or unverifiable StrongBox stop as success", async () => {
+  for (const [hal, vintf, expected] of [
+    [{"state":"respawned","service":"vendor.keymint-strongbox","strongbox_registered":true,"reason":""}, {"declared_on_disk":false,"overlaid_vintf":[]}, /StrongBox HAL state: respawned/],
+    [{"state":"unknown","service":"vendor.keymint-strongbox","strongbox_registered":null,"reason":""}, {"declared_on_disk":false,"overlaid_vintf":[]}, /StrongBox HAL state: unknown/],
+    [{"state":"stopped","service":"vendor.keymint-strongbox","strongbox_registered":false,"reason":""}, {"declared_on_disk":true,"overlaid_vintf":["/odm/etc/vintf/manifest/sb.xml"]}, /VINTF declaration still visible/],
+  ]) {
+    const ctx = load();
+    ctx.ommegaReadOnly = async command => {
+      if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+      if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+      return {errno:0,stdout:[
+        "==module","version=test",
+        "==services","android.security.keymint: found","android.security.keystore: found",
+        "==keybox","1","2",
+        "==mode","remote",
+        "==remote","remote: true",
+        "==health","{}",
+        "==mask","enabled=false",
+        "==zygisk","arm64-v8a.so",
+        "==soter","off",
+        "==cap-status",JSON.stringify({mounted:{strongbox:true,device_id_attestation:false},vintf,hal}),
+        "==errors","0"
+      ].join("\n")};
+    };
+    const items = await ctx.ommegaDiagNativeProbe();
+    assert.equal(items.some(item => item.en.startsWith("StrongBox deep mask:")), false);
+    const row = items.find(item => expected.test(item.en));
+    assert.ok(row, "expected a row matching " + expected);
+    assert.equal(row.ok, false);
+  }
 });

@@ -5,9 +5,11 @@ use anyhow::{anyhow, Context, Result};
 use kmr_common::capability_mask::{
     hal::{
         classify_strongbox_hal, has_strongbox_registered, has_tee_registered,
-        is_valid_init_service_name, parse_service_list_output, scan_init_rc_services, HalDecision,
-        HalEnvironment, HalRuntimeState, LiveProcess, HAL_STATE_PATH, OVERLAY_MANIFEST_NAME,
-        PREPARE_SUMMARY_PATH,
+        is_strongbox_instance_name, is_valid_init_service_name, scan_init_rc_services, HalDecision,
+        HalEnvironment, HalRuntimeState, LiveProcess, ServiceRegistry, HAL_STATE_PATH,
+        OVERLAY_MANIFEST_NAME, PREPARE_SUMMARY_PATH, STATUS_RESTORED_TEMPORARILY,
+        STATUS_RESTORE_FAILED, STATUS_STOPPED, STATUS_STOPPING, STATUS_STOP_INCOMPLETE,
+        STRONGBOX_KEYMINT_SERVICE,
     },
     mounted_config_from_path,
     xml::{discover_overlay_candidates, scan_visible_strongbox_vintf, OverlayKind},
@@ -24,7 +26,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -34,8 +36,31 @@ const BOOT_SETTLE_DELAY: Duration = Duration::from_secs(4);
 const HAL_STOP_TIMEOUT: Duration = Duration::from_secs(6);
 const HAL_START_TIMEOUT: Duration = Duration::from_secs(8);
 const HAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const LOGCAT_TIMEOUT: Duration = Duration::from_secs(5);
 const METAMODULE_MNT_BASE: &str = "/data/adb/metamodule/mnt";
 const HAL_LOCK_PATH: &str = "/data/adb/ommega/.strongbox-hal.lock";
+const KEYSTORE2_BINARY: &str = "/system/bin/keystore2";
+const KEYSTORE_SERVICE: &str = "android.system.keystore2.IKeystoreService/default";
+/// AOSP keystore2 `perform_shared_secret_negotiation()` completion markers.
+const NEGOTIATION_DONE_MARKER: &str = "Shared secret negotiation concluded successfully.";
+/// Terminal messages of keystore2 `transfer_root_of_trust()` (Android 16+),
+/// which runs after negotiation and may call StrongBox.
+const ROT_TRANSFER_DONE_MARKERS: &[&str] = &[
+    "RootOfTrust transfer process complete",
+    "so no RoT transfer",
+    "No TEE KeyMint implementation found",
+    "TEE KeyMint failed to return RootOfTrust info",
+    "Failed to send RootOfTrust to StrongBox",
+];
+const ROT_TRANSFER_MIN_SDK: u32 = 36;
+
+/// Process exit codes shared with the module shell scripts.
+const EXIT_OK: i32 = 0;
+const EXIT_FAILED: i32 = 1;
+/// `hal-restore`: no Ommega-stopped HAL is recorded for this boot.
+const EXIT_NOT_NEEDED: i32 = 2;
+/// `hal-apply --resume`: preconditions not met yet; keep the HAL running and retry later.
+const EXIT_DEFERRED: i32 = 3;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +70,7 @@ struct WriteRequest {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 struct PrepareSummary {
     boot_id: String,
     strongbox: bool,
@@ -52,7 +78,21 @@ struct PrepareSummary {
     vintf_overlays: Vec<String>,
     permission_overlays: Vec<String>,
     layout: String,
-    metamodule_mirrored: bool,
+    /// `not_used`, `mirrored`, `missing` (meta-overlayfs mount tree absent
+    /// during post-fs-data) or `failed`.
+    metamodule_mirror: String,
+    /// Device files that need an overlay this root manager cannot mount.
+    unsupported_overlays: Vec<String>,
+    /// Device files whose overlay could not be written or labelled.
+    overlay_errors: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct TreeOutcome {
+    vintf_overlays: Vec<String>,
+    permission_overlays: Vec<String>,
+    unsupported_overlays: Vec<String>,
+    overlay_errors: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,26 +177,30 @@ fn system_partition_is_symlink(root: &Path, partition: &str) -> bool {
 }
 
 /// Map a live partition-relative path (`vendor/...` or `odm/...`) to its target
-/// relative path inside a root module directory.
+/// relative path inside a root module directory. Returns `None` when the root
+/// manager layout cannot mount that partition (Magisk only extracts `vendor`,
+/// `product` and `system_ext`, so a standalone `/odm` is not reachable).
 fn module_overlay_relative_path(
     root: &Path,
     device_relative: &Path,
     layout: OverlayLayout,
-) -> PathBuf {
+) -> Option<PathBuf> {
     let mut comps = device_relative.components();
-    let Some(first) = comps.next() else {
-        return device_relative.to_path_buf();
-    };
+    let first = comps.next()?;
     let rest: PathBuf = comps.collect();
     let partition = first.as_os_str().to_string_lossy();
 
-    let canonical = if partition == "odm" && is_symlink_to_vendor_odm(root) {
+    let odm_under_vendor = partition == "odm" && is_symlink_to_vendor_odm(root);
+    let canonical = if odm_under_vendor {
         PathBuf::from("vendor").join("odm").join(&rest)
     } else {
         device_relative.to_path_buf()
     };
+    if layout == OverlayLayout::MagiskUnderSystem && partition == "odm" && !odm_under_vendor {
+        return None;
+    }
 
-    match layout {
+    Some(match layout {
         OverlayLayout::KsuTopLevel => {
             // KernelSU / APatch mount separate partitions from top-level
             // `$MODDIR/vendor` and `$MODDIR/odm`. Only keep under `system/` if
@@ -177,7 +221,7 @@ fn module_overlay_relative_path(
             }
         }
         OverlayLayout::MagiskUnderSystem => PathBuf::from("system").join(canonical),
-    }
+    })
 }
 
 #[cfg(unix)]
@@ -202,13 +246,13 @@ fn read_selinux_xattr(path: &Path) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-fn write_selinux_xattr(path: &Path, context: &[u8]) {
+fn write_selinux_xattr(path: &Path, context: &[u8]) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return;
+        return false;
     };
     let attr = c"security.selinux";
-    let _ = unsafe {
+    let rc = unsafe {
         libc::lsetxattr(
             c_path.as_ptr(),
             attr.as_ptr(),
@@ -217,6 +261,7 @@ fn write_selinux_xattr(path: &Path, context: &[u8]) {
             0,
         )
     };
+    rc == 0
 }
 
 #[cfg(not(unix))]
@@ -225,11 +270,13 @@ fn read_selinux_xattr(_path: &Path) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(unix))]
-fn write_selinux_xattr(_path: &Path, _context: &[u8]) {}
+fn write_selinux_xattr(_path: &Path, _context: &[u8]) -> bool {
+    false
+}
 
-fn apply_selinux_context_for_file(target: &Path, original: &Path, fallback: &[u8]) {
+fn apply_selinux_context_for_file(target: &Path, original: &Path, fallback: &[u8]) -> bool {
     let context = read_selinux_xattr(original).unwrap_or_else(|| fallback.to_vec());
-    write_selinux_xattr(target, &context);
+    write_selinux_xattr(target, &context)
 }
 
 fn ancestor_device_relative_path(module_dir_rel: &Path) -> Option<PathBuf> {
@@ -250,7 +297,8 @@ fn apply_selinux_context_for_ancestors(
     module_rel: &Path,
     device_root: &Path,
     fallback: &[u8],
-) {
+) -> bool {
+    let mut labelled = true;
     let mut cur_mod = module_rel.parent();
     while let Some(m_rel) = cur_mod {
         let Some(d_rel) = ancestor_device_relative_path(m_rel) else {
@@ -259,10 +307,11 @@ fn apply_selinux_context_for_ancestors(
         let m_path = module_root.join(m_rel);
         let d_path = device_root.join(&d_rel);
         if m_path.is_dir() {
-            apply_selinux_context_for_file(&m_path, &d_path, fallback);
+            labelled &= apply_selinux_context_for_file(&m_path, &d_path, fallback);
         }
         cur_mod = m_rel.parent();
     }
+    labelled
 }
 
 fn is_safe_manifest_entry(rel: &Path) -> bool {
@@ -307,30 +356,68 @@ fn prune_empty_overlay_parents(module_root: &Path, rel: &Path) {
     }
 }
 
-fn cleanup_previous_overlays(module_root: &Path) {
-    let manifest_path = module_root.join(OVERLAY_MANIFEST_NAME);
-    if let Ok(text) = fs::read_to_string(&manifest_path) {
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let rel = Path::new(line);
-            if !is_safe_manifest_entry(rel) {
-                continue;
-            }
-            let target = module_root.join(rel);
-            let _ = fs::remove_file(&target);
-            prune_empty_overlay_parents(module_root, rel);
-        }
-    }
-    let _ = fs::remove_file(&manifest_path);
+fn read_overlay_manifest(module_root: &Path) -> BTreeSet<String> {
+    fs::read_to_string(module_root.join(OVERLAY_MANIFEST_NAME))
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && is_safe_manifest_entry(Path::new(line)))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-fn write_module_tree(
+fn write_overlay_manifest(
     module_root: &Path,
-    device_root: &Path,
-    config: Config,
-    layout: OverlayLayout,
+    entries: &BTreeSet<String>,
     owner_uid: u32,
     owner_gid: u32,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<()> {
+    let manifest_path = module_root.join(OVERLAY_MANIFEST_NAME);
+    if entries.is_empty() {
+        return match fs::remove_file(&manifest_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("remove capability overlay manifest"),
+        };
+    }
+    let body = entries
+        .iter()
+        .map(|entry| format!("{entry}\n"))
+        .collect::<String>();
+    atomic_replace_preserving_metadata(&manifest_path, body.as_bytes(), 0o600, owner_uid, owner_gid)
+        .context("record capability overlay manifest")
+}
+
+/// Remove recorded overlay files; returns the entries that are still present.
+fn remove_overlay_entries<'a>(
+    module_root: &Path,
+    entries: impl IntoIterator<Item = &'a String>,
+) -> BTreeSet<String> {
+    let mut remaining = BTreeSet::new();
+    for entry in entries {
+        let rel = Path::new(entry);
+        match fs::remove_file(module_root.join(rel)) {
+            Ok(()) => prune_empty_overlay_parents(module_root, rel),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                prune_empty_overlay_parents(module_root, rel)
+            }
+            Err(error) => {
+                eprintln!("warning: failed to remove capability overlay {entry}: {error}");
+                remaining.insert(entry.clone());
+            }
+        }
+    }
+    remaining
+}
+
+fn write_system_xml(
+    module_root: &Path,
+    config: Config,
+    owner_uid: u32,
+    owner_gid: u32,
+) -> Result<()> {
     let system_xml = module_root.join(XML_PATH);
     atomic_replace_preserving_metadata(
         &system_xml,
@@ -341,101 +428,192 @@ fn write_module_tree(
     )
     .context("prepare system capability XML")?;
     write_selinux_xattr(&system_xml, b"u:object_r:system_file:s0\0");
+    Ok(())
+}
 
-    cleanup_previous_overlays(module_root);
+/// Write the module's partition overlays as a recoverable batch: the overlay
+/// manifest lists every file that may exist before that file is touched, so an
+/// interrupted run is fully cleaned up by the next one.
+fn write_module_tree(
+    module_root: &Path,
+    device_root: &Path,
+    config: Config,
+    layout: OverlayLayout,
+    owner: (u32, u32),
+    require_labels: bool,
+) -> Result<TreeOutcome> {
+    let (owner_uid, owner_gid) = owner;
+    write_system_xml(module_root, config, owner_uid, owner_gid)?;
 
-    let candidates = discover_overlay_candidates(device_root, config);
-    let mut written_rel_paths = Vec::new();
-    let mut vintf_overlays = Vec::new();
-    let mut permission_overlays = Vec::new();
-
-    for candidate in candidates {
-        let mod_rel = module_overlay_relative_path(device_root, &candidate.relative_path, layout);
-        if !is_safe_manifest_entry(&mod_rel) {
+    let previous = read_overlay_manifest(module_root);
+    let mut outcome = TreeOutcome::default();
+    let mut planned = Vec::new();
+    for candidate in discover_overlay_candidates(device_root, config) {
+        let device_display = format!(
+            "/{}",
+            candidate.relative_path.to_string_lossy().replace('\\', "/")
+        );
+        let Some(mod_rel) =
+            module_overlay_relative_path(device_root, &candidate.relative_path, layout)
+                .filter(|rel| is_safe_manifest_entry(rel))
+        else {
+            outcome.unsupported_overlays.push(device_display);
             continue;
-        }
+        };
+        let entry = mod_rel.to_string_lossy().replace('\\', "/");
+        planned.push((entry, mod_rel, device_display, candidate));
+    }
+
+    let mut journal = previous;
+    journal.extend(planned.iter().map(|(entry, ..)| entry.clone()));
+    write_overlay_manifest(module_root, &journal, owner_uid, owner_gid)?;
+
+    let fallback_ctx = b"u:object_r:vendor_configs_file:s0\0";
+    let mut written = BTreeSet::new();
+    for (entry, mod_rel, device_display, candidate) in planned {
         let target_path = module_root.join(&mod_rel);
         let original_path = device_root.join(&candidate.relative_path);
-        atomic_replace_preserving_metadata(
+        if let Err(error) = atomic_replace_preserving_metadata(
             &target_path,
             candidate.rewritten_xml.as_bytes(),
             0o644,
             owner_uid,
             owner_gid,
-        )
-        .with_context(|| format!("prepare capability overlay {}", target_path.display()))?;
-        let fallback_ctx = b"u:object_r:vendor_configs_file:s0\0";
-        apply_selinux_context_for_file(&target_path, &original_path, fallback_ctx);
-        apply_selinux_context_for_ancestors(module_root, &mod_rel, device_root, fallback_ctx);
-
-        written_rel_paths.push(mod_rel.to_string_lossy().replace('\\', "/"));
-        let device_display = format!(
-            "/{}",
-            candidate.relative_path.to_string_lossy().replace('\\', "/")
-        );
+        ) {
+            eprintln!(
+                "warning: failed to write capability overlay {}: {error:#}",
+                target_path.display()
+            );
+            outcome.overlay_errors.push(device_display);
+            continue;
+        }
+        let file_labelled =
+            apply_selinux_context_for_file(&target_path, &original_path, fallback_ctx);
+        let dirs_labelled =
+            apply_selinux_context_for_ancestors(module_root, &mod_rel, device_root, fallback_ctx);
+        if require_labels && !(file_labelled && dirs_labelled) {
+            eprintln!(
+                "warning: failed to label capability overlay {}",
+                target_path.display()
+            );
+            outcome.overlay_errors.push(device_display);
+            continue;
+        }
+        written.insert(entry);
         match candidate.kind {
-            OverlayKind::VintfDeviceManifest => vintf_overlays.push(device_display),
-            OverlayKind::OemPermissions => permission_overlays.push(device_display),
+            OverlayKind::VintfDeviceManifest => outcome.vintf_overlays.push(device_display),
+            OverlayKind::OemPermissions => outcome.permission_overlays.push(device_display),
         }
     }
 
-    if !written_rel_paths.is_empty() {
-        let manifest_body = format!("{}\n", written_rel_paths.join("\n"));
-        atomic_replace_preserving_metadata(
-            &module_root.join(OVERLAY_MANIFEST_NAME),
-            manifest_body.as_bytes(),
-            0o600,
-            owner_uid,
-            owner_gid,
-        )
-        .context("record capability overlay manifest")?;
-    }
-
-    Ok((vintf_overlays, permission_overlays))
+    let stale: Vec<&String> = journal.iter().filter(|e| !written.contains(*e)).collect();
+    let mut recorded = remove_overlay_entries(module_root, stale);
+    recorded.extend(written);
+    write_overlay_manifest(module_root, &recorded, owner_uid, owner_gid)?;
+    Ok(outcome)
 }
 
-fn find_metamodule_mirror_root(module_root: &Path) -> Option<PathBuf> {
-    let mod_id = module_root.file_name()?;
-    let candidate = Path::new(METAMODULE_MNT_BASE).join(mod_id);
-    if !candidate.is_dir() {
-        return None;
+enum MirrorTarget {
+    NotUsed,
+    Missing,
+    Present(PathBuf),
+}
+
+fn find_metamodule_mirror_root(module_root: &Path) -> MirrorTarget {
+    let base = Path::new(METAMODULE_MNT_BASE);
+    let Some(mod_id) = module_root.file_name() else {
+        return MirrorTarget::NotUsed;
+    };
+    if !base.is_dir() {
+        return MirrorTarget::NotUsed;
     }
-    let canon_mod = fs::canonicalize(module_root).ok()?;
-    let canon_mirror = fs::canonicalize(&candidate).ok()?;
-    (canon_mod != canon_mirror).then_some(candidate)
+    let candidate = base.join(mod_id);
+    if !candidate.is_dir() {
+        return MirrorTarget::Missing;
+    }
+    match (fs::canonicalize(module_root), fs::canonicalize(&candidate)) {
+        (Ok(canon_mod), Ok(canon_mirror)) if canon_mod != canon_mirror => {
+            MirrorTarget::Present(candidate)
+        }
+        (Ok(_), Ok(_)) => MirrorTarget::NotUsed,
+        _ => MirrorTarget::Missing,
+    }
+}
+
+/// Drop runtime records that do not provably belong to the current kernel
+/// boot. Records from this boot survive a lifecycle replay (for example a
+/// KernelSU soft-reboot), so an Ommega-stopped HAL stays restorable.
+fn clear_stale_runtime_state(boot_id: &str) {
+    let hal_current = !boot_id.is_empty()
+        && fs::read_to_string(HAL_STATE_PATH)
+            .ok()
+            .and_then(|text| HalRuntimeState::parse(&text).ok())
+            .is_some_and(|state| state.boot_id == boot_id);
+    if !hal_current {
+        let _ = fs::remove_file(HAL_STATE_PATH);
+    }
+    let summary_current = !boot_id.is_empty()
+        && fs::read_to_string(PREPARE_SUMMARY_PATH)
+            .ok()
+            .and_then(|text| serde_json::from_str::<PrepareSummary>(&text).ok())
+            .is_some_and(|summary| summary.boot_id == boot_id);
+    if !summary_current {
+        let _ = fs::remove_file(PREPARE_SUMMARY_PATH);
+    }
 }
 
 fn prepare(module: &Path) -> Result<()> {
+    let boot_id = read_boot_id();
+    clear_stale_runtime_state(&boot_id);
     let desired = read_config().and_then(|text| parse_config(text.as_deref()));
     // Never leave a previous boot's mask behind when a hand-edited policy is invalid.
     let config = desired.as_ref().copied().unwrap_or_default();
-    let device_root = Path::new("/");
-    let layout = detect_overlay_layout(device_root);
 
-    let (vintf_overlays, permission_overlays) =
-        write_module_tree(module, device_root, config, layout, 0, 0)?;
-
-    let mut metamodule_mirrored = false;
-    if let Some(mirror_root) = find_metamodule_mirror_root(module) {
-        match write_module_tree(&mirror_root, device_root, config, layout, 0, 0) {
-            Ok(_) => metamodule_mirrored = true,
-            Err(error) => {
-                eprintln!(
-                    "warning: failed to mirror capability overlays to {}: {error:#}",
-                    mirror_root.display()
-                );
-            }
-        }
+    if read_prepare_summary_for_current_boot().is_some() {
+        // Lifecycle replay inside the same kernel boot: the module tree is
+        // already mounted, so /vendor and /odm show the overlays themselves.
+        // Rewriting or cleaning them now would read the overlay view and
+        // modify mounted lower files. Partition overlays change on the next
+        // cold boot only.
+        write_system_xml(module, config, 0, 0)?;
+        desired?;
+        return Ok(());
     }
 
+    let device_root = Path::new("/");
+    let layout = detect_overlay_layout(device_root);
+    let mut outcome = write_module_tree(module, device_root, config, layout, (0, 0), true)?;
+
+    let metamodule_mirror = match find_metamodule_mirror_root(module) {
+        MirrorTarget::NotUsed => "not_used",
+        MirrorTarget::Missing => "missing",
+        MirrorTarget::Present(mirror_root) => {
+            match write_module_tree(&mirror_root, device_root, config, layout, (0, 0), true) {
+                Ok(mirror) => {
+                    outcome.overlay_errors.extend(mirror.overlay_errors);
+                    "mirrored"
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: failed to mirror capability overlays to {}: {error:#}",
+                        mirror_root.display()
+                    );
+                    "failed"
+                }
+            }
+        }
+    };
+
     let summary = PrepareSummary {
-        boot_id: read_boot_id(),
+        boot_id,
         strongbox: config.strongbox,
         device_id_attestation: config.device_id_attestation,
-        vintf_overlays,
-        permission_overlays,
+        vintf_overlays: outcome.vintf_overlays,
+        permission_overlays: outcome.permission_overlays,
         layout: layout.as_str().to_string(),
-        metamodule_mirrored,
+        metamodule_mirror: metamodule_mirror.to_string(),
+        unsupported_overlays: outcome.unsupported_overlays,
+        overlay_errors: outcome.overlay_errors,
     };
     if let Ok(json_bytes) = serde_json::to_vec_pretty(&summary) {
         let _ = atomic_replace_preserving_metadata(
@@ -455,7 +633,7 @@ fn read_prepare_summary_for_current_boot() -> Option<PrepareSummary> {
     let text = fs::read_to_string(PREPARE_SUMMARY_PATH).ok()?;
     let summary: PrepareSummary = serde_json::from_str(&text).ok()?;
     let boot_id = read_boot_id();
-    if !boot_id.is_empty() && summary.boot_id != boot_id {
+    if boot_id.is_empty() || summary.boot_id != boot_id {
         return None;
     }
     Some(summary)
@@ -465,7 +643,7 @@ fn read_hal_state_for_current_boot() -> Option<HalRuntimeState> {
     let text = fs::read_to_string(HAL_STATE_PATH).ok()?;
     let state = HalRuntimeState::parse(&text).ok()?;
     let boot_id = read_boot_id();
-    if !boot_id.is_empty() && state.boot_id != boot_id {
+    if boot_id.is_empty() || state.boot_id != boot_id {
         return None;
     }
     Some(state)
@@ -477,16 +655,90 @@ fn write_hal_state(state: &HalRuntimeState) -> Result<()> {
         .context("write StrongBox HAL state")
 }
 
-fn run_service_list() -> BTreeSet<String> {
-    for bin in ["/system/bin/service", "service"] {
-        if let Ok(output) = Command::new(bin).arg("list").output() {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                return parse_service_list_output(&stdout);
+fn hal_state(
+    boot_id: &str,
+    service: &str,
+    stopped_by_ommega: bool,
+    status: &str,
+    lazy: bool,
+    reason: impl Into<String>,
+) -> HalRuntimeState {
+    HalRuntimeState {
+        boot_id: boot_id.to_string(),
+        service: service.to_string(),
+        stopped_by_ommega,
+        status: status.to_string(),
+        lazy,
+        reason: reason.into(),
+    }
+}
+
+/// Run a short-lived read-only helper with a hard deadline. Only used for
+/// client tools such as `logcat`, never for a process inside a HAL call.
+fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let buf = reader.join().ok()?;
+                return status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
     }
-    BTreeSet::new()
+}
+
+fn binder_ready() -> bool {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| rsbinder::ProcessState::init_default().is_ok())
+}
+
+/// Registered names and host PIDs straight from `servicemanager`
+/// (`getServiceDebugInfo`), without contacting any registered service.
+fn query_registry() -> Option<ServiceRegistry> {
+    if !binder_ready() {
+        return None;
+    }
+    let infos = rsbinder::hub::default()
+        .ok()?
+        .get_service_debug_info()
+        .ok()?;
+    let registry: ServiceRegistry = infos
+        .into_iter()
+        .map(|info| {
+            let pid = u32::try_from(info.debugPid).ok().filter(|pid| *pid > 0);
+            (info.name, pid)
+        })
+        .collect();
+    (!registry.is_empty()).then_some(registry)
+}
+
+fn query_strongbox_declared() -> Option<bool> {
+    if !binder_ready() {
+        return None;
+    }
+    let sm = rsbinder::hub::default().ok()?;
+    Some(sm.is_declared(STRONGBOX_KEYMINT_SERVICE))
 }
 
 fn scan_live_processes() -> Vec<LiveProcess> {
@@ -502,44 +754,51 @@ fn scan_live_processes() -> Vec<LiveProcess> {
         let Ok(pid) = name_str.parse::<u32>() else {
             continue;
         };
-        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+        let Some(process) = read_live_process(pid) else {
             continue;
         };
-        if raw.is_empty() {
-            continue;
-        }
-        let parts: Vec<String> = raw
-            .split(|&b| b == 0)
-            .filter(|part| !part.is_empty())
-            .map(|part| String::from_utf8_lossy(part).into_owned())
-            .collect();
-        let Some(binary) = parts.first().cloned() else {
-            continue;
-        };
-        procs.push(LiveProcess {
-            pid,
-            binary,
-            cmdline: parts.join(" "),
-        });
+        procs.push(process);
     }
     procs
+}
+
+fn read_live_process(pid: u32) -> Option<LiveProcess> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let parts: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    let binary = parts.first()?.clone();
+    Some(LiveProcess {
+        pid,
+        binary,
+        cmdline: parts.join(" "),
+    })
 }
 
 fn collect_hal_environment() -> HalEnvironment {
     let services = scan_init_rc_services(Path::new("/"));
     let mut service_states = BTreeMap::new();
+    let mut init_pids = BTreeMap::new();
     for svc in &services {
         if let Some(state) = read_prop(&format!("init.svc.{}", svc.name)) {
             service_states.insert(svc.name.clone(), state);
         }
+        if let Some(pid) = read_prop(&format!("init.svc_debug_pid.{}", svc.name))
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|pid| *pid > 0)
+        {
+            init_pids.insert(svc.name.clone(), pid);
+        }
     }
-    let processes = scan_live_processes();
-    let registered_services = run_service_list();
     HalEnvironment {
         services,
         service_states,
-        processes,
-        registered_services,
+        init_pids,
+        processes: scan_live_processes(),
+        registry: query_registry(),
+        strongbox_declared: query_strongbox_declared(),
     }
 }
 
@@ -566,17 +825,6 @@ fn run_init_ctl(action: &str, service: &str) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_boot_completed() -> bool {
-    let start = Instant::now();
-    while start.elapsed() < BOOT_WAIT_TIMEOUT {
-        if read_prop("sys.boot_completed").as_deref() == Some("1") {
-            return true;
-        }
-        thread::sleep(Duration::from_secs(1));
-    }
-    read_prop("sys.boot_completed").as_deref() == Some("1")
-}
-
 #[cfg(unix)]
 fn acquire_hal_lock() -> Result<fs::File> {
     use std::os::fd::AsRawFd;
@@ -600,202 +848,355 @@ fn acquire_hal_lock() -> Result<()> {
     Ok(())
 }
 
-fn hal_apply(skip_boot_wait: bool) -> Result<()> {
+fn current_keystore_pid() -> Option<u32> {
+    let mut pids = scan_live_processes()
+        .into_iter()
+        .filter(|p| p.binary == KEYSTORE2_BINARY)
+        .map(|p| p.pid);
+    let pid = pids.next()?;
+    pids.next().is_none().then_some(pid)
+}
+
+/// `log` is the main-buffer output of one keystore2 process. Negotiation is
+/// complete only after `perform_shared_secret_negotiation()` logged success
+/// and, on Android 16+, `transfer_root_of_trust()` reached a terminal message,
+/// because that step may still call StrongBox.
+fn negotiation_completed_in_log(log: &str, sdk: u32) -> bool {
+    let Some(index) = log.find(NEGOTIATION_DONE_MARKER) else {
+        return false;
+    };
+    if sdk < ROT_TRANSFER_MIN_SDK {
+        return true;
+    }
+    let after = &log[index..];
+    ROT_TRANSFER_DONE_MARKERS
+        .iter()
+        .any(|marker| after.contains(marker))
+}
+
+fn keystore_negotiation_done(pid: u32) -> bool {
+    let sdk = read_prop("ro.build.version.sdk")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(u32::MAX);
+    let pid_arg = format!("--pid={pid}");
+    run_bounded(
+        "/system/bin/logcat",
+        &["-d", "-b", "main", "-v", "brief", &pid_arg],
+        LOGCAT_TIMEOUT,
+    )
+    .is_some_and(|log| negotiation_completed_in_log(&log, sdk))
+}
+
+/// Wait for `sys.boot_completed=1` while capturing negotiation evidence for
+/// the running keystore2 early, before its startup logs can rotate out.
+fn wait_for_boot_completed_with_proof() -> (bool, Option<u32>) {
+    let start = Instant::now();
+    let mut proven = None;
+    loop {
+        if proven.is_none() {
+            proven = current_keystore_pid().filter(|pid| keystore_negotiation_done(*pid));
+        }
+        let booted = read_prop("sys.boot_completed").as_deref() == Some("1");
+        if booted || start.elapsed() >= BOOT_WAIT_TIMEOUT {
+            return (booted, proven);
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyMode {
+    /// Post-boot apply launched by `service.sh`.
+    Boot,
+    /// Re-stop after daemon-injector restarted keystore2.
+    Resume,
+}
+
+fn hal_apply(mode: ApplyMode) -> Result<i32> {
     let boot_id = read_boot_id();
 
     // Never stop StrongBox HAL unless the active boot's mounted permissions XML
     // confirms StrongBox masking is enabled. Saving a draft in WebUI only edits
     // the persisted config and never alters the mounted XML before reboot.
     let prepared_strongbox = read_prepare_summary_for_current_boot().is_some_and(|s| s.strongbox);
-    let mounted_cfg = mounted_config_from_path(Path::new(MOUNTED_XML_PATH));
-    match mounted_cfg {
+    match mounted_config_from_path(Path::new(MOUNTED_XML_PATH)) {
         Some(cfg) if cfg.strongbox => {}
-        None if prepared_strongbox => {
+        None if prepared_strongbox && mode == ApplyMode::Boot => {
             let _lock = acquire_hal_lock()?;
-            write_hal_state(&HalRuntimeState {
-                boot_id,
-                service: String::new(),
-                stopped_by_ommega: false,
-                status: "skipped_unmounted".to_string(),
-                lazy: false,
-                reason: "System capability mask XML is not mounted in this boot; keeping StrongBox HAL running".to_string(),
-            })?;
-            return Ok(());
+            write_hal_state(&hal_state(
+                &boot_id,
+                "",
+                false,
+                "skipped_unmounted",
+                false,
+                "System capability mask XML is not mounted in this boot; keeping StrongBox HAL running",
+            ))?;
+            return Ok(EXIT_OK);
         }
+        _ if mode == ApplyMode::Resume => return Ok(EXIT_OK),
         _ => {
             let _lock = acquire_hal_lock()?;
-            let _ = fs::remove_file(HAL_STATE_PATH);
-            return Ok(());
+            if !read_hal_state_for_current_boot().is_some_and(|s| s.stopped_by_ommega) {
+                let _ = fs::remove_file(HAL_STATE_PATH);
+            }
+            return Ok(EXIT_OK);
         }
     }
 
-    if !skip_boot_wait {
-        if !wait_for_boot_completed() {
+    let mut proven_keystore = None;
+    if mode == ApplyMode::Boot {
+        let (booted, proof) = wait_for_boot_completed_with_proof();
+        if !booted {
             let _lock = acquire_hal_lock()?;
-            write_hal_state(&HalRuntimeState {
-                boot_id,
-                service: String::new(),
-                stopped_by_ommega: false,
-                status: "skipped_timeout".to_string(),
-                lazy: false,
-                reason: "Timed out waiting for sys.boot_completed=1; keeping StrongBox HAL running"
-                    .to_string(),
-            })?;
-            return Ok(());
+            write_hal_state(&hal_state(
+                &boot_id,
+                "",
+                false,
+                "skipped_timeout",
+                false,
+                "Timed out waiting for sys.boot_completed=1; keeping StrongBox HAL running",
+            ))?;
+            return Ok(EXIT_OK);
         }
-        // Give keystore2's ISharedSecret negotiation and earlyBootEnded a
-        // conservative settle window before stopping the StrongBox process.
+        proven_keystore = proof;
         thread::sleep(BOOT_SETTLE_DELAY);
     }
 
     let _lock = acquire_hal_lock()?;
+    let previous = read_hal_state_for_current_boot();
+    let temporarily_restored = previous
+        .as_ref()
+        .is_some_and(|s| s.stopped_by_ommega && s.status == STATUS_RESTORED_TEMPORARILY);
+    match mode {
+        // A lifecycle replay of this boot: the HAL is already under an Ommega
+        // record (stopped, or restored for a keystore2 restart that
+        // daemon-injector resumes). Never overwrite that ownership here.
+        ApplyMode::Boot if previous.as_ref().is_some_and(|s| s.stopped_by_ommega) => {
+            return Ok(EXIT_OK)
+        }
+        ApplyMode::Resume if !temporarily_restored => return Ok(EXIT_OK),
+        _ => {}
+    }
+    let prev_service = previous
+        .as_ref()
+        .map(|s| s.service.clone())
+        .unwrap_or_default();
+
+    let keystore_negotiated = current_keystore_pid()
+        .is_some_and(|pid| proven_keystore == Some(pid) || keystore_negotiation_done(pid));
     let env = collect_hal_environment();
+    let keystore_published = env
+        .registry
+        .as_ref()
+        .is_some_and(|r| r.contains_key(KEYSTORE_SERVICE));
+    if !keystore_negotiated || !keystore_published {
+        if mode == ApplyMode::Resume {
+            return Ok(EXIT_DEFERRED);
+        }
+        write_hal_state(&hal_state(
+            &boot_id,
+            &prev_service,
+            false,
+            "skipped_unsafe",
+            false,
+            "keystore2 shared-secret negotiation is not confirmed for the running keystore2; keeping StrongBox HAL running",
+        ))?;
+        return Ok(EXIT_OK);
+    }
+
     match classify_strongbox_hal(&env) {
         HalDecision::NotPresent { reason } => {
-            write_hal_state(&HalRuntimeState {
-                boot_id,
-                service: String::new(),
-                stopped_by_ommega: false,
-                status: "not_present".to_string(),
-                lazy: false,
+            write_hal_state(&hal_state(
+                &boot_id,
+                "",
+                false,
+                "not_present",
+                false,
                 reason,
-            })?;
-            Ok(())
+            ))?;
+            Ok(EXIT_OK)
         }
         HalDecision::SkippedUnsafe { service, reason } => {
             eprintln!("ommega: skipping StrongBox HAL stop: {reason}");
-            write_hal_state(&HalRuntimeState {
-                boot_id,
-                service: service.unwrap_or_default(),
-                stopped_by_ommega: false,
-                status: "skipped_unsafe".to_string(),
-                lazy: false,
+            write_hal_state(&hal_state(
+                &boot_id,
+                &service.unwrap_or(prev_service),
+                false,
+                "skipped_unsafe",
+                false,
                 reason,
-            })?;
-            Ok(())
+            ))?;
+            Ok(EXIT_OK)
         }
         HalDecision::Eligible {
             service,
-            running,
+            running: false,
             lazy,
             ..
         } => {
-            let prev_stopped = read_hal_state_for_current_boot()
+            let prev_stopped = previous
+                .as_ref()
                 .is_some_and(|s| s.stopped_by_ommega && s.service == service);
-            if !running && !has_strongbox_registered(&env.registered_services) {
-                write_hal_state(&HalRuntimeState {
-                    boot_id,
-                    service,
-                    stopped_by_ommega: prev_stopped,
-                    status: "stopped".to_string(),
-                    lazy,
-                    reason: String::new(),
-                })?;
-                return Ok(());
-            }
-
-            // Persist intent BEFORE stopping so daemon-injector and uninstall.sh
-            // always know which init service must be restored before any
-            // keystore2 restart.
-            write_hal_state(&HalRuntimeState {
-                boot_id: boot_id.clone(),
-                service: service.clone(),
-                stopped_by_ommega: true,
-                status: "stopping".to_string(),
-                lazy,
-                reason: String::new(),
-            })?;
-
-            if let Err(error) = run_init_ctl("stop", &service) {
-                write_hal_state(&HalRuntimeState {
-                    boot_id,
-                    service,
-                    stopped_by_ommega: false,
-                    status: "error".to_string(),
-                    lazy,
-                    reason: format!("failed to stop service: {error:#}"),
-                })?;
-                return Err(error);
-            }
-
-            let start = Instant::now();
-            let mut unregistered = false;
-            while start.elapsed() < HAL_STOP_TIMEOUT {
-                let svc_state = read_prop(&format!("init.svc.{service}"));
-                let live_svcs = run_service_list();
-                if svc_state.as_deref() != Some("running") && !has_strongbox_registered(&live_svcs)
-                {
-                    unregistered = true;
-                    break;
-                }
-                thread::sleep(HAL_POLL_INTERVAL);
-            }
-
-            let (status, reason) = if unregistered {
-                if lazy {
-                    (
-                        "stopped".to_string(),
-                        "Lazy StrongBox HAL stopped; on-demand clients may respawn it".to_string(),
-                    )
-                } else {
-                    ("stopped".to_string(), String::new())
-                }
+            let (status, reason) = if prev_stopped {
+                (STATUS_STOPPED, String::new())
             } else {
                 (
-                    "stop_incomplete".to_string(),
-                    "StrongBox service remained registered after stop timeout".to_string(),
+                    "not_running",
+                    "StrongBox HAL is not running and was not stopped by Ommega in this boot"
+                        .to_string(),
                 )
             };
-
-            write_hal_state(&HalRuntimeState {
-                boot_id,
-                service,
-                stopped_by_ommega: true,
+            write_hal_state(&hal_state(
+                &boot_id,
+                &service,
+                prev_stopped,
                 status,
                 lazy,
                 reason,
-            })?;
-            Ok(())
+            ))?;
+            Ok(EXIT_OK)
         }
+        HalDecision::Eligible {
+            service,
+            binary,
+            lazy,
+            host_pid,
+            ..
+        } => stop_and_verify(&boot_id, &service, &binary, lazy, host_pid),
     }
 }
 
-fn hal_restore(temporary: bool) -> Result<()> {
-    let _lock = acquire_hal_lock()?;
-    let Some(mut state) = read_hal_state_for_current_boot() else {
-        return Ok(());
-    };
-    if !state.stopped_by_ommega || state.service.is_empty() {
-        return Ok(());
+fn stop_and_verify(
+    boot_id: &str,
+    service: &str,
+    binary: &str,
+    lazy: bool,
+    host_pid: Option<u32>,
+) -> Result<i32> {
+    // Persist intent BEFORE stopping so every keystore2 restart path knows
+    // which init service must be restored first.
+    write_hal_state(&hal_state(
+        boot_id,
+        service,
+        true,
+        STATUS_STOPPING,
+        lazy,
+        "",
+    ))?;
+
+    if let Err(error) = run_init_ctl("stop", service) {
+        write_hal_state(&hal_state(
+            boot_id,
+            service,
+            true,
+            "error",
+            lazy,
+            format!("failed to stop service: {error:#}"),
+        ))?;
+        return Err(error);
     }
-    let service = state.service.clone();
-    run_init_ctl("start", &service)?;
 
     let start = Instant::now();
-    while start.elapsed() < HAL_START_TIMEOUT {
-        if read_prop(&format!("init.svc.{service}")).as_deref() == Some("running") {
-            let svcs = run_service_list();
-            if svcs.is_empty() || has_strongbox_registered(&svcs) {
-                break;
-            }
+    let mut verified = false;
+    while start.elapsed() < HAL_STOP_TIMEOUT {
+        let init_stopped = read_prop(&format!("init.svc.{service}")).as_deref() == Some("stopped");
+        let unregistered = query_registry().is_some_and(|r| !has_strongbox_registered(&r));
+        let host_gone = host_pid
+            .and_then(read_live_process)
+            .is_none_or(|p| p.binary != binary);
+        if init_stopped && unregistered && host_gone {
+            verified = true;
+            break;
         }
         thread::sleep(HAL_POLL_INTERVAL);
     }
 
-    if temporary {
-        state.status = "restored_temporarily".to_string();
-        state.reason = "Temporarily restored across keystore2 restart".to_string();
-        let _ = write_hal_state(&state);
-        println!("{service}");
-    } else {
-        state.stopped_by_ommega = false;
-        state.status = "restored".to_string();
-        state.reason = String::new();
-        let _ = write_hal_state(&state);
-        let _ = fs::remove_file(HAL_STATE_PATH);
-        println!("{service}");
+    if !verified {
+        write_hal_state(&hal_state(
+            boot_id,
+            service,
+            true,
+            STATUS_STOP_INCOMPLETE,
+            lazy,
+            "Stop was not confirmed: init state, ServiceManager registry, or host process did not settle",
+        ))?;
+        eprintln!("ommega: StrongBox HAL stop of {service} was not confirmed");
+        return Ok(EXIT_FAILED);
     }
-    Ok(())
+
+    let reason = if lazy {
+        "Lazy StrongBox HAL stopped; on-demand clients may respawn it"
+    } else {
+        ""
+    };
+    write_hal_state(&hal_state(
+        boot_id,
+        service,
+        true,
+        STATUS_STOPPED,
+        lazy,
+        reason,
+    ))?;
+    Ok(EXIT_OK)
+}
+
+/// Exit codes: `EXIT_OK` restored and re-registration verified,
+/// `EXIT_NOT_NEEDED` nothing recorded for this boot, `EXIT_FAILED` the HAL did
+/// not come back (the record is kept so no caller proceeds as if it had).
+fn hal_restore(temporary: bool) -> Result<i32> {
+    let _lock = acquire_hal_lock()?;
+    let Some(mut state) = read_hal_state_for_current_boot() else {
+        return Ok(EXIT_NOT_NEEDED);
+    };
+    if !state.stopped_by_ommega || state.service.is_empty() {
+        return Ok(EXIT_NOT_NEEDED);
+    }
+    let service = state.service.clone();
+
+    let restored = match run_init_ctl("start", &service) {
+        Ok(()) => {
+            let start = Instant::now();
+            let mut restored = false;
+            while start.elapsed() < HAL_START_TIMEOUT {
+                let running =
+                    read_prop(&format!("init.svc.{service}")).as_deref() == Some("running");
+                if running
+                    && query_registry().is_some_and(|r| r.contains_key(STRONGBOX_KEYMINT_SERVICE))
+                {
+                    restored = true;
+                    break;
+                }
+                thread::sleep(HAL_POLL_INTERVAL);
+            }
+            if restored {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{service} did not re-register {STRONGBOX_KEYMINT_SERVICE} within {}s",
+                    HAL_START_TIMEOUT.as_secs()
+                ))
+            }
+        }
+        Err(error) => Err(format!("failed to start {service}: {error:#}")),
+    };
+
+    if let Err(reason) = restored {
+        state.status = STATUS_RESTORE_FAILED.to_string();
+        state.reason = reason.clone();
+        let _ = write_hal_state(&state);
+        eprintln!("ommega: StrongBox HAL restore failed: {reason}");
+        return Ok(EXIT_FAILED);
+    }
+
+    if temporary {
+        state.status = STATUS_RESTORED_TEMPORARILY.to_string();
+        state.reason = "Temporarily restored across keystore2 restart".to_string();
+        write_hal_state(&state)?;
+    } else {
+        fs::remove_file(HAL_STATE_PATH).context("remove StrongBox HAL state")?;
+    }
+    println!("{service}");
+    Ok(EXIT_OK)
 }
 
 fn build_status_json() -> Result<Value> {
@@ -811,69 +1212,78 @@ fn build_status_json() -> Result<Value> {
         Err(error) => (None, Some(error.to_string())),
     };
 
-    let prepare_summary = read_prepare_summary_for_current_boot();
+    let prepare_summary = read_prepare_summary_for_current_boot().unwrap_or_default();
     let visible_vintf = scan_visible_strongbox_vintf(Path::new("/"));
     let vintf_json = json!({
         "declared_on_disk": !visible_vintf.is_empty(),
         "visible_paths": visible_vintf,
-        "overlaid_vintf": prepare_summary.as_ref().map(|s| s.vintf_overlays.clone()).unwrap_or_default(),
-        "overlaid_permissions": prepare_summary.as_ref().map(|s| s.permission_overlays.clone()).unwrap_or_default(),
+        "overlaid_vintf": prepare_summary.vintf_overlays,
+        "overlaid_permissions": prepare_summary.permission_overlays,
+        "unsupported_overlays": prepare_summary.unsupported_overlays,
+        "overlay_errors": prepare_summary.overlay_errors,
+        "metamodule_mirror": prepare_summary.metamodule_mirror,
     });
 
     let env = collect_hal_environment();
-    let sb_registered = has_strongbox_registered(&env.registered_services);
-    let tee_registered = has_tee_registered(&env.registered_services);
-    let hal_state = read_hal_state_for_current_boot();
-    let hal_json = if let Some(state) = hal_state {
-        let effective_state = if state.status == "stopped" && sb_registered {
-            "respawned"
-        } else {
-            state.status.as_str()
+    let sb_registered = env.registry.as_ref().map(has_strongbox_registered);
+    let tee_registered = env.registry.as_ref().map(has_tee_registered);
+    let strongbox_entries: Vec<String> = env
+        .registry
+        .as_ref()
+        .map(|r| {
+            r.keys()
+                .filter(|name| is_strongbox_instance_name(name))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let hal_json = if let Some(state) = read_hal_state_for_current_boot() {
+        let effective_state = match (state.status.as_str(), sb_registered) {
+            (STATUS_STOPPED, Some(true)) => "respawned",
+            (STATUS_STOPPED, None) => "unknown",
+            (status, _) => status,
         };
         json!({
             "state": effective_state,
             "service": if state.service.is_empty() { Value::Null } else { Value::String(state.service) },
             "stopped_by_ommega": state.stopped_by_ommega,
             "strongbox_registered": sb_registered,
+            "strongbox_entries": strongbox_entries,
             "tee_registered": tee_registered,
             "lazy": state.lazy,
             "reason": state.reason,
         })
     } else {
-        match classify_strongbox_hal(&env) {
+        let (state, service, lazy, reason) = match classify_strongbox_hal(&env) {
             HalDecision::Eligible {
                 service,
                 running,
                 lazy,
                 ..
-            } => json!({
-                "state": if running || sb_registered { "running" } else { "stopped" },
-                "service": service,
-                "stopped_by_ommega": false,
-                "strongbox_registered": sb_registered,
-                "tee_registered": tee_registered,
-                "lazy": lazy,
-                "reason": "",
-            }),
-            HalDecision::NotPresent { reason } => json!({
-                "state": "not_present",
-                "service": Value::Null,
-                "stopped_by_ommega": false,
-                "strongbox_registered": sb_registered,
-                "tee_registered": tee_registered,
-                "lazy": false,
-                "reason": reason,
-            }),
-            HalDecision::SkippedUnsafe { service, reason } => json!({
-                "state": "unsafe",
-                "service": service,
-                "stopped_by_ommega": false,
-                "strongbox_registered": sb_registered,
-                "tee_registered": tee_registered,
-                "lazy": false,
-                "reason": reason,
-            }),
-        }
+            } => (
+                if running { "running" } else { "not_running" },
+                Value::String(service),
+                lazy,
+                String::new(),
+            ),
+            HalDecision::NotPresent { reason } => ("not_present", Value::Null, false, reason),
+            HalDecision::SkippedUnsafe { service, reason } => (
+                "unsafe",
+                service.map(Value::String).unwrap_or(Value::Null),
+                false,
+                reason,
+            ),
+        };
+        json!({
+            "state": state,
+            "service": service,
+            "stopped_by_ommega": false,
+            "strongbox_registered": sb_registered,
+            "strongbox_entries": strongbox_entries,
+            "tee_registered": tee_registered,
+            "lazy": lazy,
+            "reason": reason,
+        })
     };
 
     Ok(json!({
@@ -886,10 +1296,11 @@ fn build_status_json() -> Result<Value> {
     }))
 }
 
-fn execute() -> Result<()> {
+fn execute() -> Result<i32> {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [command] if command == "status" => {
             println!("{}", build_status_json()?);
+            Ok(EXIT_OK)
         }
         [command] if command == "write" => {
             let mut bytes = Vec::new();
@@ -918,25 +1329,31 @@ fn execute() -> Result<()> {
             )
             .context("save system capability policy; reload if another editor changed it")?;
             println!("saved");
+            Ok(EXIT_OK)
         }
-        [command, module] if command == "prepare" => prepare(Path::new(module))?,
-        [command] if command == "hal-apply" => hal_apply(false)?,
-        [command, flag] if command == "hal-apply" && flag == "--skip-boot-wait" => hal_apply(true)?,
-        [command] if command == "hal-restore" => hal_restore(false)?,
-        [command, flag] if command == "hal-restore" && flag == "--temporary" => hal_restore(true)?,
-        _ => {
-            return Err(anyhow!(
-                "usage: ommega-capability-policy status | write < request.json | prepare MODULE | hal-apply [--skip-boot-wait] | hal-restore [--temporary]"
-            ))
+        [command, module] if command == "prepare" => {
+            prepare(Path::new(module))?;
+            Ok(EXIT_OK)
         }
+        [command] if command == "hal-apply" => hal_apply(ApplyMode::Boot),
+        [command, flag] if command == "hal-apply" && flag == "--resume" => {
+            hal_apply(ApplyMode::Resume)
+        }
+        [command] if command == "hal-restore" => hal_restore(false),
+        [command, flag] if command == "hal-restore" && flag == "--temporary" => hal_restore(true),
+        _ => Err(anyhow!(
+            "usage: ommega-capability-policy status | write < request.json | prepare MODULE | hal-apply [--resume] | hal-restore [--temporary]"
+        )),
     }
-    Ok(())
 }
 
 fn main() {
-    if let Err(error) = execute() {
-        eprintln!("{error:#}");
-        std::process::exit(1);
+    match execute() {
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("{error:#}");
+            std::process::exit(EXIT_FAILED);
+        }
     }
 }
 
@@ -957,19 +1374,20 @@ mod tests {
 
         assert_eq!(
             module_overlay_relative_path(&root, odm_rel, OverlayLayout::KsuTopLevel),
-            PathBuf::from("odm/etc/vintf/manifest/sb.xml")
+            Some(PathBuf::from("odm/etc/vintf/manifest/sb.xml"))
         );
         assert_eq!(
             module_overlay_relative_path(&root, vendor_rel, OverlayLayout::KsuTopLevel),
-            PathBuf::from("vendor/etc/vintf/manifest/sb.xml")
+            Some(PathBuf::from("vendor/etc/vintf/manifest/sb.xml"))
         );
+        // Magisk cannot mount a standalone /odm partition.
         assert_eq!(
             module_overlay_relative_path(&root, odm_rel, OverlayLayout::MagiskUnderSystem),
-            PathBuf::from("system/odm/etc/vintf/manifest/sb.xml")
+            None
         );
         assert_eq!(
             module_overlay_relative_path(&root, vendor_rel, OverlayLayout::MagiskUnderSystem),
-            PathBuf::from("system/vendor/etc/vintf/manifest/sb.xml")
+            Some(PathBuf::from("system/vendor/etc/vintf/manifest/sb.xml"))
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -999,20 +1417,27 @@ mod tests {
 
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
-        let (vintf, perms) = write_module_tree(
+        let enabled = Config {
+            strongbox: true,
+            device_id_attestation: false,
+        };
+        let outcome = write_module_tree(
             &module_root,
             &device_root,
-            Config {
-                strongbox: true,
-                device_id_attestation: false,
-            },
+            enabled,
             OverlayLayout::KsuTopLevel,
-            uid,
-            gid,
+            (uid, gid),
+            false,
         )
         .unwrap();
-        assert_eq!(vintf, vec!["/odm/etc/vintf/manifest/keymint-sb.xml"]);
-        assert_eq!(perms, vec!["/odm/etc/permissions/sb-feature.xml"]);
+        assert_eq!(
+            outcome.vintf_overlays,
+            vec!["/odm/etc/vintf/manifest/keymint-sb.xml"]
+        );
+        assert_eq!(
+            outcome.permission_overlays,
+            vec!["/odm/etc/permissions/sb-feature.xml"]
+        );
         assert!(module_root
             .join("odm/etc/vintf/manifest/keymint-sb.xml")
             .is_file());
@@ -1021,23 +1446,51 @@ mod tests {
             .is_file());
         assert!(module_root.join(OVERLAY_MANIFEST_NAME).is_file());
 
+        // A file left behind by an interrupted run is still recorded, so the
+        // next run removes it even when the switch is now off.
+        let orphan = "odm/etc/vintf/manifest/orphan.xml";
+        let mut journal = read_overlay_manifest(&module_root);
+        journal.insert(orphan.to_string());
+        write_overlay_manifest(&module_root, &journal, uid, gid).unwrap();
+        fs::write(module_root.join(orphan), "<manifest/>").unwrap();
+
         // Turning the switch off removes all generated overlays and prunes empty dirs.
-        let (vintf_off, perms_off) = write_module_tree(
+        let off = write_module_tree(
             &module_root,
             &device_root,
             Config::default(),
             OverlayLayout::KsuTopLevel,
-            uid,
-            gid,
+            (uid, gid),
+            false,
         )
         .unwrap();
-        assert!(vintf_off.is_empty());
-        assert!(perms_off.is_empty());
+        assert!(off.vintf_overlays.is_empty());
+        assert!(off.permission_overlays.is_empty());
+        assert!(!module_root.join(orphan).exists());
         assert!(!module_root.join("odm").exists());
         assert!(!module_root.join(OVERLAY_MANIFEST_NAME).exists());
         assert!(module_root.join(XML_PATH).is_file());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn negotiation_requires_success_marker_and_rot_terminal_on_android_16() {
+        let negotiated = format!("I/keystore2( 900): {NEGOTIATION_DONE_MARKER}\n");
+        assert!(negotiation_completed_in_log(&negotiated, 35));
+        assert!(!negotiation_completed_in_log(&negotiated, 36));
+        assert!(!negotiation_completed_in_log(
+            "I/keystore2( 900): connecting\n",
+            35
+        ));
+
+        let rot_done =
+            format!("{negotiated}I/keystore2( 900): RootOfTrust transfer process complete\n");
+        assert!(negotiation_completed_in_log(&rot_done, 36));
+        let rot_before =
+            format!("I/keystore2( 900): RootOfTrust transfer process complete\n{negotiated}");
+        assert!(!negotiation_completed_in_log(&rot_before, 37));
+        assert!(!negotiation_completed_in_log(&negotiated, u32::MAX));
     }
 
     #[test]

@@ -11,9 +11,9 @@ STATE_DIR=/data/adb/ommega
 # $TARGET_DIR, so the UI and the keystore process (uid 1017) share one copy).
 CLIENTA_DIR=/data/adb/ommega
 
-# Clear transient runtime markers from any earlier boot before preparing overlays.
+# The capability tool drops StrongBox HAL / overlay records from earlier
+# kernel boots itself and keeps this boot's records across a lifecycle replay.
 mkdir -p "$STATE_DIR"
-rm -f "$STATE_DIR/strongbox-hal.state" "$STATE_DIR/capability-prepare.json"
 
 # Prepare declarations, VINTF device manifests, and vendor/odm permissions
 # overlays before the module tree is mounted and Zygote starts.

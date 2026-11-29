@@ -3241,6 +3241,15 @@ function ommegaCapabilityRuntimeText(state) {
       } else if (hal.state === "stop_incomplete" || hal.state === "error") {
         parts.push(ommegaUiLocalize(
           "StrongBox HAL 未完全停用" + svc + reason + " / StrongBox HAL did not stop cleanly" + svc + reason));
+      } else if (hal.state === "restore_failed") {
+        parts.push(ommegaUiLocalize(
+          "StrongBox HAL 恢复失败" + svc + reason + "，已暂停 keystore2 重启 / StrongBox HAL restore failed" + svc + reason + "; keystore2 restart withheld"));
+      } else if (hal.state === "not_running") {
+        parts.push(ommegaUiLocalize(
+          "StrongBox HAL 未运行，且不是本次开机由 Ommega 停用" + svc + " / StrongBox HAL is not running and was not stopped by Ommega in this boot" + svc));
+      } else if (hal.state === "unknown" || hal.strongbox_registered === null) {
+        parts.push(ommegaUiLocalize(
+          "无法读取 ServiceManager 注册表，StrongBox HAL 状态未知" + svc + " / ServiceManager registry unavailable; StrongBox HAL state unknown" + svc));
       }
     }
     const vintf = state.vintf;
@@ -3252,6 +3261,19 @@ function ommegaCapabilityRuntimeText(state) {
             "VINTF 覆盖已准备 " + count + " 项，但当前挂载视图仍可见 StrongBox 声明 / Prepared " + count + " VINTF overlay(s), but StrongBox is still visible on disk")
           : ommegaUiLocalize(
             "VINTF 已覆盖 " + count + " 个清单文件（卸载模块挂载的应用仍可能读到原分区 XML） / Overlaid " + count + " VINTF manifest(s) (apps with module mounts unmounted may still read raw partition XML)"));
+      } else if (vintf.declared_on_disk) {
+        parts.push(ommegaUiLocalize(
+          "当前挂载视图仍可见 StrongBox VINTF 声明 / StrongBox VINTF declaration is still visible in the current mount view"));
+      }
+      const skipped = (Array.isArray(vintf.unsupported_overlays) ? vintf.unsupported_overlays.length : 0) +
+        (Array.isArray(vintf.overlay_errors) ? vintf.overlay_errors.length : 0);
+      if (skipped > 0) {
+        parts.push(ommegaUiLocalize(
+          skipped + " 个覆盖无法由当前模块管理器挂载或写入 / " + skipped + " overlay(s) could not be mounted or written by this module manager"));
+      }
+      if (vintf.metamodule_mirror === "missing" || vintf.metamodule_mirror === "failed") {
+        parts.push(ommegaUiLocalize(
+          "meta-overlayfs 挂载树在准备阶段不可用，覆盖可能未生效 / meta-overlayfs mount tree was unavailable during preparation; overlays may not apply"));
       }
     }
   } else if (state.config && state.config.strongbox) {
@@ -5205,8 +5227,9 @@ async function ommegaDiagNativeProbe() {
     'esac',
     'echo "==zygisk"', 'ls "$M/zygisk" 2>/dev/null | head -n 3',
     'echo "==soter"', '[ -f /data/adb/ommega/soterta/enabled ] && echo on || echo off',
-    'echo "==cap-hal"', 'cat /data/adb/ommega/strongbox-hal.state 2>/dev/null; echo',
-    'echo "==cap-prepare"', 'cat /data/adb/ommega/capability-prepare.json 2>/dev/null; echo',
+    'echo "==cap-status"',
+    'C="$M/libs/arm64-v8a/ommega-capability-policy"; [ -x "$C" ] || C="$M/libs/x86_64/ommega-capability-policy"',
+    '[ -x "$C" ] && "$C" status 2>/dev/null; echo',
     'echo "==errors"',
     'grep -a "Error::Km(ErrorCode(-" "$D/logs/keymint.log" 2>/dev/null | sed -n "s/.*for AppUid(\\([0-9]*\\)).*/\\1/p" | awk \'$1>=10000\' | wc -l'].join("\n"));
   const lines = String((response && response.stdout) || "").split("\n");
@@ -5288,31 +5311,39 @@ async function ommegaDiagNativeProbe() {
     soter ? "如本地完整性检查失败，可关闭接管" : "Enable takeover if local integrity checks fail",
     soter ? "Disable takeover if local integrity checks fail" : "Enable takeover if local integrity checks fail");
 
-  const capHalLines = pick("cap-hal");
-  const capPrepareRaw = pick("cap-prepare").join(" ");
-  let capPrepare = null;
-  if (capPrepareRaw) { try { capPrepare = JSON.parse(capPrepareRaw); } catch {} }
-  const capStatus = (capHalLines.find(line => line.startsWith("status=")) || "").slice(7);
-  const capSvc = (capHalLines.find(line => line.startsWith("service=")) || "").slice(8);
-  const capReason = (capHalLines.find(line => line.startsWith("reason=")) || "").slice(7);
-  if (capStatus || (capPrepare && capPrepare.strongbox)) {
-    const vintfCount = capPrepare && Array.isArray(capPrepare.vintf_overlays) ? capPrepare.vintf_overlays.length : 0;
-    const svcTag = capSvc ? " (" + capSvc + ")" : "";
-    if (capStatus === "stopped" || capStatus === "not_present") {
+  // Live StrongBox deep-mask state from `ommega-capability-policy status`: the
+  // HAL row compares the boot record with the current ServiceManager registry.
+  let capStatus = null;
+  try { capStatus = JSON.parse(pick("cap-status").join(" ") || "null"); } catch {}
+  const capHal = capStatus && capStatus.hal && typeof capStatus.hal === "object" ? capStatus.hal : null;
+  if (capHal && capStatus.mounted && capStatus.mounted.strongbox) {
+    const vintf = capStatus.vintf && typeof capStatus.vintf === "object" ? capStatus.vintf : {};
+    const vintfCount = Array.isArray(vintf.overlaid_vintf) ? vintf.overlaid_vintf.length : 0;
+    const halState = typeof capHal.state === "string" ? capHal.state : "unknown";
+    const svcTag = typeof capHal.service === "string" && capHal.service ? " (" + capHal.service + ")" : "";
+    const reason = typeof capHal.reason === "string" ? capHal.reason : "";
+    const verifiedStop = halState === "stopped" && capHal.strongbox_registered === false;
+    if ((verifiedStop || halState === "not_present") && vintf.declared_on_disk !== true) {
       push(true,
-        "StrongBox 深度隐藏：" + (capStatus === "stopped" ? "HAL 已停用" + svcTag : "无 StrongBox HAL") + " · VINTF 覆盖 " + vintfCount + " 项",
-        "StrongBox deep mask: " + (capStatus === "stopped" ? "HAL stopped" + svcTag : "no StrongBox HAL") + " · " + vintfCount + " VINTF overlay(s)",
+        "StrongBox 深度隐藏：" + (verifiedStop ? "HAL 已停用" + svcTag : "无 StrongBox HAL") + " · VINTF 覆盖 " + vintfCount + " 项",
+        "StrongBox deep mask: " + (verifiedStop ? "HAL stopped" + svcTag : "no StrongBox HAL") + " · " + vintfCount + " VINTF overlay(s)",
         "", "");
-    } else if (capStatus === "skipped_unsafe") {
+    } else if (halState === "skipped_unsafe" || halState === "unsafe") {
       push(null,
-        "StrongBox HAL 未停用（安全闸门跳过" + svcTag + "）" + (capReason ? "：" + capReason : ""),
-        "StrongBox HAL kept running (safety gate skipped" + svcTag + ")" + (capReason ? ": " + capReason : ""),
-        "该机型 StrongBox 与关键安全服务未完全隔离，仅保留系统声明与 Keystore2 拦截",
-        "StrongBox is not isolated from critical security services on this device; feature and Keystore2 masking remain active");
-    } else if (capStatus) {
+        "StrongBox HAL 未停用（安全闸门跳过" + svcTag + "）" + (reason ? "：" + reason : ""),
+        "StrongBox HAL kept running (safety gate skipped" + svcTag + ")" + (reason ? ": " + reason : ""),
+        "无法证明 StrongBox HAL 可安全停用，仅保留系统声明与 Keystore2 拦截",
+        "Safe StrongBox HAL stop could not be proven; feature and Keystore2 masking remain active");
+    } else if (verifiedStop || halState === "not_present") {
       push(false,
-        "StrongBox HAL 状态异常：" + capStatus + svcTag + (capReason ? " · " + capReason : ""),
-        "StrongBox HAL state: " + capStatus + svcTag + (capReason ? " · " + capReason : ""),
+        "StrongBox VINTF 声明仍可见" + svcTag,
+        "StrongBox VINTF declaration still visible" + svcTag,
+        "VINTF 覆盖未在当前挂载视图生效，请确认模块管理器支持 vendor/odm 分区挂载",
+        "The VINTF overlay is not effective in the current mount view; confirm the module manager mounts vendor/odm");
+    } else {
+      push(false,
+        "StrongBox HAL 状态异常：" + halState + svcTag + (reason ? " · " + reason : ""),
+        "StrongBox HAL state: " + halState + svcTag + (reason ? " · " + reason : ""),
         "在「设置 → 系统能力屏蔽」查看详情，必要时确认模块挂载后重启",
         "Check Settings → System capability mask, confirm module mounting and restart if needed");
     }

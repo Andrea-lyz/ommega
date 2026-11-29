@@ -72,6 +72,15 @@ function ommegaCapabilityRuntimeText(state) {
       } else if (hal.state === "stop_incomplete" || hal.state === "error") {
         parts.push(ommegaUiLocalize(
           "StrongBox HAL 未完全停用" + svc + reason + " / StrongBox HAL did not stop cleanly" + svc + reason));
+      } else if (hal.state === "restore_failed") {
+        parts.push(ommegaUiLocalize(
+          "StrongBox HAL 恢复失败" + svc + reason + "，已暂停 keystore2 重启 / StrongBox HAL restore failed" + svc + reason + "; keystore2 restart withheld"));
+      } else if (hal.state === "not_running") {
+        parts.push(ommegaUiLocalize(
+          "StrongBox HAL 未运行，且不是本次开机由 Ommega 停用" + svc + " / StrongBox HAL is not running and was not stopped by Ommega in this boot" + svc));
+      } else if (hal.state === "unknown" || hal.strongbox_registered === null) {
+        parts.push(ommegaUiLocalize(
+          "无法读取 ServiceManager 注册表，StrongBox HAL 状态未知" + svc + " / ServiceManager registry unavailable; StrongBox HAL state unknown" + svc));
       }
     }
     const vintf = state.vintf;
@@ -83,6 +92,19 @@ function ommegaCapabilityRuntimeText(state) {
             "VINTF 覆盖已准备 " + count + " 项，但当前挂载视图仍可见 StrongBox 声明 / Prepared " + count + " VINTF overlay(s), but StrongBox is still visible on disk")
           : ommegaUiLocalize(
             "VINTF 已覆盖 " + count + " 个清单文件（卸载模块挂载的应用仍可能读到原分区 XML） / Overlaid " + count + " VINTF manifest(s) (apps with module mounts unmounted may still read raw partition XML)"));
+      } else if (vintf.declared_on_disk) {
+        parts.push(ommegaUiLocalize(
+          "当前挂载视图仍可见 StrongBox VINTF 声明 / StrongBox VINTF declaration is still visible in the current mount view"));
+      }
+      const skipped = (Array.isArray(vintf.unsupported_overlays) ? vintf.unsupported_overlays.length : 0) +
+        (Array.isArray(vintf.overlay_errors) ? vintf.overlay_errors.length : 0);
+      if (skipped > 0) {
+        parts.push(ommegaUiLocalize(
+          skipped + " 个覆盖无法由当前模块管理器挂载或写入 / " + skipped + " overlay(s) could not be mounted or written by this module manager"));
+      }
+      if (vintf.metamodule_mirror === "missing" || vintf.metamodule_mirror === "failed") {
+        parts.push(ommegaUiLocalize(
+          "meta-overlayfs 挂载树在准备阶段不可用，覆盖可能未生效 / meta-overlayfs mount tree was unavailable during preparation; overlays may not apply"));
       }
     }
   } else if (state.config && state.config.strongbox) {

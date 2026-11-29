@@ -524,6 +524,7 @@ pub fn rewrite_vintf_device_manifest(xml: &str) -> Result<RewriteOutcome> {
 
     let before_snapshot = extract_vintf_safety_snapshot(&doc)?;
     let mut total_pruned = 0usize;
+    let mut emptied_override = false;
 
     retain_elements_clean(&mut doc.root.children, |hal| {
         if hal.name != "hal" {
@@ -576,9 +577,18 @@ pub fn rewrite_vintf_device_manifest(xml: &str) -> Result<RewriteOutcome> {
                 XmlNode::Element(el) if el.name == "fqname" || el.name == "interface"
             )
         });
-        has_remaining_decl || is_override
+        if !has_remaining_decl && is_override {
+            // libvintf treats an instance-less `override="true"` HAL as a
+            // disabled HAL that removes every same-name HAL from the merged
+            // manifest. Neither keeping nor dropping it preserves the merge.
+            emptied_override = true;
+        }
+        has_remaining_decl
     });
 
+    if emptied_override {
+        bail!("pruning would leave an instance-less override HAL; keeping the original manifest");
+    }
     if total_pruned == 0 {
         return Ok(RewriteOutcome::Unchanged);
     }
@@ -920,6 +930,40 @@ mod tests {
             };
             assert_eq!(out, "<manifest version=\"1.0\" type=\"device\"/>\n");
         }
+    }
+
+    #[test]
+    fn refuses_to_leave_an_instance_less_override_hal() {
+        let override_only_strongbox = r#"<manifest version="1.0" type="device">
+    <hal format="hidl" override="true">
+        <name>android.hardware.keymaster</name>
+        <transport>hwbinder</transport>
+        <version>4.1</version>
+        <interface>
+            <name>IKeymasterDevice</name>
+            <instance>strongbox</instance>
+        </interface>
+    </hal>
+</manifest>
+"#;
+        assert!(rewrite_vintf_device_manifest(override_only_strongbox).is_err());
+
+        // An override HAL that keeps other instances is still pruned normally.
+        let override_mixed = r#"<manifest version="1.0" type="device">
+    <hal format="aidl" override="true">
+        <name>android.hardware.security.keymint</name>
+        <fqname>IKeyMintDevice/default</fqname>
+        <fqname>IKeyMintDevice/strongbox</fqname>
+    </hal>
+</manifest>
+"#;
+        let RewriteOutcome::Rewritten(out) = rewrite_vintf_device_manifest(override_mixed).unwrap()
+        else {
+            panic!("expected rewrite");
+        };
+        assert!(out.contains("override=\"true\""));
+        assert!(out.contains("IKeyMintDevice/default"));
+        assert!(!out.contains("strongbox"));
     }
 
     #[test]
