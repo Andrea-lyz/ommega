@@ -113,4 +113,20 @@ if [ -f "$MODDIR/webui-trust.sh" ]; then
   fi
 fi
 # END VB_SYNC
+
+# Stop an isolated vendor StrongBox HAL only after sys.boot_completed=1 so
+# keystore2 early_hal startup and ISharedSecret negotiation finish cleanly.
+# Runs asynchronously in the background and never restarts keystore2.
+for _cap_bin in "$MODDIR/libs/arm64-v8a/ommega-capability-policy" \
+                "$MODDIR/libs/x86_64/ommega-capability-policy"; do
+  [ -x "$_cap_bin" ] || continue
+  (
+    if ! "$_cap_bin" hal-apply 2>&1; then
+      log -t ommega "StrongBox HAL apply reported an error"
+    fi
+  ) >/dev/null 2>&1 &
+  break
+done
+unset _cap_bin
+
 exit "$service_status"

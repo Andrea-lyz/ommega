@@ -620,8 +620,8 @@ function capabilityFixture(ctx, config = {strongbox:false, device_id_attestation
   const elements = {
     "ommega-capability-dialog": {open:true, setAttribute() {}, querySelectorAll:() => []},
     "ommega-capability-status": {}, "ommega-capability-summary": {},
-    "ommega-capability-mount-note": {}, "ommega-capability-strongbox": {},
-    "ommega-capability-device-id": {},
+    "ommega-capability-mount-note": {}, "ommega-capability-runtime-note": {},
+    "ommega-capability-strongbox": {}, "ommega-capability-device-id": {},
   };
   const original = "version=1\r\nstrongbox=false\r\ndevice_id_attestation=false\r\n";
   const state = {original, config, mounted:{strongbox:false, device_id_attestation:false}, mount_error:null};
@@ -701,6 +701,29 @@ test("a capability read completing after cancellation does not replace a later d
   finish({errno:0, stdout:JSON.stringify(f.state)});
   await read;
   assert.equal(vm.runInContext('ommegaCapabilityDraft.strongbox && ommegaCapabilityDraft.device_id_attestation', ctx), true);
+});
+
+test("capability runtime note reports stopped StrongBox HAL, VINTF overlays, and safety skips", async () => {
+  const ctx = loadGlue();
+  const f = capabilityFixture(ctx, {strongbox:true, device_id_attestation:false});
+  ctx._ = async () => ({errno:0, stdout:JSON.stringify({
+    ...f.state,
+    mounted: {strongbox:true, device_id_attestation:false},
+    vintf: {declared_on_disk:false, visible_paths:[], overlaid_vintf:['/odm/etc/vintf/manifest/sb.xml'], overlaid_permissions:[]},
+    hal: {state:'stopped', service:'vendor.keymint-strongbox', stopped_by_ommega:true, strongbox_registered:false, tee_registered:true, lazy:false, reason:''}
+  })});
+  await ctx.ommegaCapabilityRefresh();
+  assert.match(f.elements["ommega-capability-runtime-note"].textContent, /StrongBox HAL stopped \(vendor\.keymint-strongbox\)/);
+  assert.match(f.elements["ommega-capability-runtime-note"].textContent, /Overlaid 1 VINTF manifest/);
+
+  ctx._ = async () => ({errno:0, stdout:JSON.stringify({
+    ...f.state,
+    mounted: {strongbox:true, device_id_attestation:false},
+    vintf: {declared_on_disk:false, visible_paths:[], overlaid_vintf:[], overlaid_permissions:[]},
+    hal: {state:'skipped_unsafe', service:'vendor.keymint-strongbox', stopped_by_ommega:false, strongbox_registered:true, tee_registered:true, lazy:false, reason:'co-hosts protected interface (IWeaver)'}
+  })});
+  await ctx.ommegaCapabilityRefresh();
+  assert.match(f.elements["ommega-capability-runtime-note"].textContent, /safety check skipped.*IWeaver/);
 });
 
 test("CPU scope is independent, strictly validates packages and preserves source bytes", () => {

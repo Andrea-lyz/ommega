@@ -285,6 +285,13 @@ A/B WebUI 只提供简体中文与 English，可跟随系统语言，并切换�
   `StrongBox` 覆盖全局禁用，但 StrongBox 功能声明被全局隐藏时对所有调用者
   不可用；`TEE` 把该应用的请求改写为 TEE。策略保存在
   `target-security.toml`，注入器实时读取。
+- **系统能力屏蔽（A 端）**：在「设置 → 系统能力屏蔽」开启「屏蔽 StrongBox」并重启 A
+  后，除全局隐藏 `android.hardware.strongbox_keystore` 与拦截所有调用者的 StrongBox
+  Keystore2 请求外，`post-fs-data` 还会通过模块挂载树精准剔除 `/vendor`、`/odm` 中
+  device VINTF 清单与权限 XML 的 StrongBox 声明；`service.sh` 等待开机完成后通过安全
+  隔离校验停用独立的原厂 StrongBox HAL，从 `servicemanager` 注册表移除 StrongBox，并在
+  `keystore2` 热更新重启或卸载模块时自动恢复协同。详见
+  [`SYSTEM-CAPABILITY-MASK.md`](a-side/source/docs/SYSTEM-CAPABILITY-MASK.md)。
 - **冷启动与生物认证**：Binder hook 先于远程 RPC 安装；`ommega-rpc-warmup` 后台初始化
   RPC；`OnDeviceUnlocked`、auth token 和用户维护事件进入内存 mirror 队列，RPC 恢复后
   顺序重放。

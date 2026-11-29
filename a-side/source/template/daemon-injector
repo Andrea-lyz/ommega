@@ -83,10 +83,83 @@ is_injected() {
   return 1
 }
 
+HAL_STATE_FILE=$STATE_DIR/strongbox-hal.state
+
+find_capability_policy() {
+  if [ -x "$MODDIR/libs/arm64-v8a/ommega-capability-policy" ]; then
+    echo "$MODDIR/libs/arm64-v8a/ommega-capability-policy"
+    return 0
+  fi
+  if [ -x "$MODDIR/libs/x86_64/ommega-capability-policy" ]; then
+    echo "$MODDIR/libs/x86_64/ommega-capability-policy"
+    return 0
+  fi
+  return 1
+}
+
+strongbox_hal_stopped_by_ommega() {
+  local cur_boot state_boot stopped
+  [ -f "$HAL_STATE_FILE" ] || return 1
+  cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+  state_boot=$(sed -n 's/^boot_id=//p' "$HAL_STATE_FILE" 2>/dev/null | head -n 1)
+  stopped=$(sed -n 's/^stopped_by_ommega=//p' "$HAL_STATE_FILE" 2>/dev/null | head -n 1)
+  [ "$stopped" = "true" ] || return 1
+  [ -z "$cur_boot" ] || [ "$state_boot" = "$cur_boot" ]
+}
+
+restore_strongbox_hal_temporarily() {
+  local cap_bin sb_svc i
+  strongbox_hal_stopped_by_ommega || return 1
+  cap_bin=$(find_capability_policy 2>/dev/null)
+  if [ -n "$cap_bin" ]; then
+    echo "[injector-daemon] temporarily restoring StrongBox HAL before keystore2 startup"
+    if "$cap_bin" hal-restore --temporary >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  sb_svc=$(sed -n 's/^service=//p' "$HAL_STATE_FILE" 2>/dev/null | head -n 1)
+  case "$sb_svc" in
+    ''|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  echo "[injector-daemon] temporarily starting $sb_svc before keystore2 startup"
+  start "$sb_svc" 2>/dev/null || return 1
+  i=0
+  while [ "$i" -lt 24 ]; do
+    [ "$(getprop "init.svc.$sb_svc" 2>/dev/null)" = "running" ] && break
+    sleep 0.25
+    i=$((i + 1))
+  done
+  return 0
+}
+
+keystore_service_ready() {
+  service check android.system.keystore2.IKeystoreService/default 2>/dev/null | grep -Eq ':[[:space:]]*found[[:space:]]*$'
+}
+
+reapply_strongbox_hal_after_keystore() {
+  local cap_bin i
+  cap_bin=$(find_capability_policy 2>/dev/null)
+  [ -n "$cap_bin" ] || return 0
+  # Wait for fresh keystore2 to publish IKeystoreService/default and finish
+  # ISharedSecret negotiation before stopping the isolated StrongBox HAL again.
+  i=0
+  while [ "$i" -lt 16 ]; do
+    keystore_service_ready && break
+    sleep 0.5
+    i=$((i + 1))
+  done
+  sleep 3
+  echo "[injector-daemon] re-stopping isolated StrongBox HAL after keystore2 re-injection"
+  "$cap_bin" hal-apply --skip-boot-wait >/dev/null 2>&1 || true
+}
+
 restart_keystore() {
   local pid
   pid=$1
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    if restore_strongbox_hal_temporarily; then
+      sb_temp_restored=1
+    fi
     echo "[injector-daemon] restart requested; stopping keystore2 pid=$pid"
     kill -TERM "$pid" 2>/dev/null
     sleep 2
@@ -98,6 +171,7 @@ restart_keystore() {
 
 mkdir -p "$STATE_DIR"
 pending_restart=0
+sb_temp_restored=0
 last_attempt_pid=
 last_attempt_at=0
 retry_cooldown=15
@@ -142,8 +216,26 @@ while true; do
   if is_injected "$pid"; then
     pending_restart=0
     last_attempt_pid=
+    if [ "$sb_temp_restored" -eq 1 ]; then
+      reapply_strongbox_hal_after_keystore
+      sb_temp_restored=0
+    fi
     poll_sleep
     continue
+  fi
+
+  # Self-healing guard: if keystore2 crashed and respawned while the StrongBox
+  # HAL was stopped, restore the HAL briefly if IKeystoreService is still
+  # blocked waiting for early-boot VINTF participants.
+  if [ "$sb_temp_restored" -eq 0 ] && strongbox_hal_stopped_by_ommega; then
+    if ! keystore_service_ready; then
+      sleep 3
+      if ! keystore_service_ready; then
+        if restore_strongbox_hal_temporarily; then
+          sb_temp_restored=1
+        fi
+      fi
+    fi
   fi
 
   if [ "$last_attempt_pid" = "$pid" ] && [ "$pending_restart" -eq 0 ]; then

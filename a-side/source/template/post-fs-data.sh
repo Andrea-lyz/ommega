@@ -11,7 +11,12 @@ STATE_DIR=/data/adb/ommega
 # $TARGET_DIR, so the UI and the keystore process (uid 1017) share one copy).
 CLIENTA_DIR=/data/adb/ommega
 
-# Prepare declarations before the module's system tree is mounted and Zygote starts.
+# Clear transient runtime markers from any earlier boot before preparing overlays.
+mkdir -p "$STATE_DIR"
+rm -f "$STATE_DIR/strongbox-hal.state" "$STATE_DIR/capability-prepare.json"
+
+# Prepare declarations, VINTF device manifests, and vendor/odm permissions
+# overlays before the module tree is mounted and Zygote starts.
 # Saving from WebUI only changes the policy for the next boot.
 for capability_writer in "$MODDIR/libs/arm64-v8a/ommega-capability-policy" \
                          "$MODDIR/libs/x86_64/ommega-capability-policy"; do

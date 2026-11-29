@@ -596,6 +596,8 @@ async function ommegaDiagNativeProbe() {
     'esac',
     'echo "==zygisk"', 'ls "$M/zygisk" 2>/dev/null | head -n 3',
     'echo "==soter"', '[ -f /data/adb/ommega/soterta/enabled ] && echo on || echo off',
+    'echo "==cap-hal"', 'cat /data/adb/ommega/strongbox-hal.state 2>/dev/null; echo',
+    'echo "==cap-prepare"', 'cat /data/adb/ommega/capability-prepare.json 2>/dev/null; echo',
     'echo "==errors"',
     'grep -a "Error::Km(ErrorCode(-" "$D/logs/keymint.log" 2>/dev/null | sed -n "s/.*for AppUid(\\([0-9]*\\)).*/\\1/p" | awk \'$1>=10000\' | wc -l'].join("\n"));
   const lines = String((response && response.stdout) || "").split("\n");
@@ -676,6 +678,36 @@ async function ommegaDiagNativeProbe() {
     soter ? "SOTER software TA active" : "SOTER uses the stock HAL",
     soter ? "如本地完整性检查失败，可关闭接管" : "Enable takeover if local integrity checks fail",
     soter ? "Disable takeover if local integrity checks fail" : "Enable takeover if local integrity checks fail");
+
+  const capHalLines = pick("cap-hal");
+  const capPrepareRaw = pick("cap-prepare").join(" ");
+  let capPrepare = null;
+  if (capPrepareRaw) { try { capPrepare = JSON.parse(capPrepareRaw); } catch {} }
+  const capStatus = (capHalLines.find(line => line.startsWith("status=")) || "").slice(7);
+  const capSvc = (capHalLines.find(line => line.startsWith("service=")) || "").slice(8);
+  const capReason = (capHalLines.find(line => line.startsWith("reason=")) || "").slice(7);
+  if (capStatus || (capPrepare && capPrepare.strongbox)) {
+    const vintfCount = capPrepare && Array.isArray(capPrepare.vintf_overlays) ? capPrepare.vintf_overlays.length : 0;
+    const svcTag = capSvc ? " (" + capSvc + ")" : "";
+    if (capStatus === "stopped" || capStatus === "not_present") {
+      push(true,
+        "StrongBox 深度隐藏：" + (capStatus === "stopped" ? "HAL 已停用" + svcTag : "无 StrongBox HAL") + " · VINTF 覆盖 " + vintfCount + " 项",
+        "StrongBox deep mask: " + (capStatus === "stopped" ? "HAL stopped" + svcTag : "no StrongBox HAL") + " · " + vintfCount + " VINTF overlay(s)",
+        "", "");
+    } else if (capStatus === "skipped_unsafe") {
+      push(null,
+        "StrongBox HAL 未停用（安全闸门跳过" + svcTag + "）" + (capReason ? "：" + capReason : ""),
+        "StrongBox HAL kept running (safety gate skipped" + svcTag + ")" + (capReason ? ": " + capReason : ""),
+        "该机型 StrongBox 与关键安全服务未完全隔离，仅保留系统声明与 Keystore2 拦截",
+        "StrongBox is not isolated from critical security services on this device; feature and Keystore2 masking remain active");
+    } else if (capStatus) {
+      push(false,
+        "StrongBox HAL 状态异常：" + capStatus + svcTag + (capReason ? " · " + capReason : ""),
+        "StrongBox HAL state: " + capStatus + svcTag + (capReason ? " · " + capReason : ""),
+        "在「设置 → 系统能力屏蔽」查看详情，必要时确认模块挂载后重启",
+        "Check Settings → System capability mask, confirm module mounting and restart if needed");
+    }
+  }
 
   const errors = Number(pick("errors")[0] || 0);
   push(errors === 0, "近期密钥链路错误：" + errors, "Recent key-link errors: " + errors,

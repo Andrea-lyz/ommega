@@ -502,3 +502,57 @@ test("native diagnostics reject a multiline relay-mode marker", async () => {
   assert.equal(items.some(item => item.en.startsWith("Keybox manufacturer")), false,
     "the local profile is not trusted while the mode is unknown");
 });
+
+test("native diagnostics surface StrongBox deep-mask HAL and VINTF state", async () => {
+  const ctx = load();
+  ctx.ommegaReadOnly = async command => {
+    if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+    if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+    return {errno:0,stdout:[
+      "==module","version=test",
+      "==services","android.security.keymint: found","android.security.keystore: found",
+      "==keybox","1","2",
+      "==mode","remote",
+      "==remote","remote: true",
+      "==health","{}",
+      "==mask","enabled=false",
+      "==zygisk","arm64-v8a.so",
+      "==soter","off",
+      "==cap-hal","version=1","service=vendor.keymint-strongbox","stopped_by_ommega=true","status=stopped","lazy=false","reason=",
+      "==cap-prepare",'{"strongbox":true,"vintf_overlays":["/odm/etc/vintf/manifest/sb.xml"]}',
+      "==errors","0"
+    ].join("\n")};
+  };
+  const items = await ctx.ommegaDiagNativeProbe();
+  const row = items.find(item => item.en.startsWith("StrongBox deep mask:"));
+  assert.ok(row);
+  assert.equal(row.ok, true);
+  assert.match(row.en, /HAL stopped \(vendor\.keymint-strongbox\).*1 VINTF overlay/);
+});
+
+test("native diagnostics mark safety-skipped StrongBox HAL as neutral with explanation", async () => {
+  const ctx = load();
+  ctx.ommegaReadOnly = async command => {
+    if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+    if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+    return {errno:0,stdout:[
+      "==module","version=test",
+      "==services","android.security.keymint: found","android.security.keystore: found",
+      "==keybox","1","2",
+      "==mode","remote",
+      "==remote","remote: true",
+      "==health","{}",
+      "==mask","enabled=false",
+      "==zygisk","arm64-v8a.so",
+      "==soter","off",
+      "==cap-hal","version=1","service=vendor.keymint-strongbox","stopped_by_ommega=false","status=skipped_unsafe","lazy=false","reason=co-hosts protected interface (IWeaver)",
+      "==cap-prepare",'{"strongbox":true,"vintf_overlays":[]}',
+      "==errors","0"
+    ].join("\n")};
+  };
+  const items = await ctx.ommegaDiagNativeProbe();
+  const row = items.find(item => item.en.startsWith("StrongBox HAL kept running"));
+  assert.ok(row);
+  assert.equal(row.ok, null);
+  assert.match(row.en, /IWeaver/);
+});

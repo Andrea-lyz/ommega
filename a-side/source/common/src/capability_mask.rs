@@ -1,5 +1,8 @@
 //! Boot-time system feature declarations, independent of KeyMint routing.
 
+pub mod hal;
+pub mod xml;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 

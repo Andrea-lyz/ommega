@@ -45,8 +45,18 @@ window.ksu = {
           };
           stdout='saved';
         }
-      } else stdout = JSON.stringify({original:capabilityPolicy, config:capabilityConfig,
-        mounted:window.__OM_CAPABILITY_MOUNT__ === undefined ? {strongbox:false,device_id_attestation:false} : window.__OM_CAPABILITY_MOUNT__, mount_error:null});
+      } else {
+        const mounted = window.__OM_CAPABILITY_MOUNT__ === undefined ? {strongbox:false,device_id_attestation:false} : window.__OM_CAPABILITY_MOUNT__;
+        const sbActive = Boolean(mounted && mounted.strongbox);
+        stdout = JSON.stringify({
+          original:capabilityPolicy, config:capabilityConfig, mounted, mount_error:null,
+          vintf:{declared_on_disk:!sbActive, visible_paths:sbActive ? [] : ['/odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml'],
+            overlaid_vintf:sbActive ? ['/odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml'] : [],
+            overlaid_permissions:sbActive ? ['/odm/etc/permissions/android.hardware.hardware_keystore.jc-strongbox-keymint3.nxp.xml'] : []},
+          hal:{state:sbActive ? 'stopped' : 'running', service:'vendor.keymint-strongbox', stopped_by_ommega:sbActive,
+            strongbox_registered:!sbActive, tee_registered:true, lazy:false, reason:''}
+        });
+      }
     }
     else if (command.includes('ommega_app_writer=') && command.includes('base64 -d')) {
       const match = command.match(/printf '%s' '([^']+)'/);
