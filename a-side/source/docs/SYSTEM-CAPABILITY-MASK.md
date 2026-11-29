@@ -124,11 +124,37 @@ is stopped again; until then it keeps running. Uninstalling Ommega restores the
 vendor StrongBox HAL before restarting `keystore2`, and skips that restart when
 the restore fails.
 
-Stopping the HAL sends it a normal init stop while no Ommega component is calling
-it; Ommega cannot observe whether another platform client (such as `rkpd`) is in
-the middle of a StrongBox call at that instant, and clients that wait for every
-declared `IRemotelyProvisionedComponent` instance may wait for the stopped one.
-Validate this behavior on a disposable device before relying on it.
+Stopping the HAL is the only way to remove its names from the registry that
+ordinary apps can read: `servicemanager` gates `listServices()` and
+`getServiceDebugInfo()` with a single `list` check, which platform policy grants
+to `untrusted_app_all`, and returns every registered name without per-name
+filtering.
+
+The stop has these platform side effects while the mask is active:
+
+- **`rkpd` periodic provisioning blocks.** Its daily `PeriodicProvisioner`
+  (scheduled for network, charging and battery-not-low) enumerates every declared
+  `IRemotelyProvisionedComponent` and calls `waitForDeclaredService()` on each.
+  StrongBox stays declared, so the worker waits indefinitely while holding
+  `rkpd`'s periodic lock; later periodic runs queue behind it until the `rkpd`
+  process is recycled. Each run ends at the JobScheduler timeout. This stops
+  ahead-of-time key-pool refills and the periodic revoked-key cleanup.
+- **On-demand TEE attestation keys keep working.** When `keystore2` requests a key
+  for `IRemotelyProvisionedComponent/default`, `rkpd` waits only for that
+  instance, drops expiring keys, provisions synchronously when no valid key is
+  left and refills after each consumed key. The first attestation after the pool
+  runs out therefore needs network access to the RKP server and takes longer.
+  Keys served by Ommega's KeyMint do not use the `rkpd` pool.
+- **StrongBox OMAPI sessions are released.** A StrongBox HAL that reaches the
+  embedded secure element through OMAPI holds a session in
+  `com.android.se`; stopping it lets `SecureElementService` release that session
+  through its client-death cleanup.
+- **In-flight calls are not observable.** The stop is an ordinary init stop.
+  Ommega cannot see whether another platform client is inside a StrongBox call at
+  that instant.
+
+Validate NFC, secure-element readers and attestation of apps outside Ommega's
+scope on a disposable device before relying on the stop.
 
 The mask does not change certificates or migrate existing keys. While the mask
 is active, keys already created for `SecurityLevel::STRONGBOX` are unusable:
