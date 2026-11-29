@@ -331,6 +331,104 @@ static void localJavaPolicy(bool attestPropPresent, bool oldAndroid) {
     kViewMode = ViewMode::RelayFull;
 }
 
+static void mountPropagationParsing() {
+    using maskcpu::MountPropagationCheck;
+    using maskcpu::inspectCoveringMountPropagation;
+    char covering[600];
+    const char* area = "/dev/__properties__/u:object_r:build_prop:s0";
+
+    // Stock ColorOS layout: /dev and its children are slave copies of host
+    // peer groups (master tags only), so no mount is shared.
+    const char* stock =
+        "23 1 0:24 / / rw,relatime master:1 - ext4 /dev/block/dm-0 rw,seclabel\n"
+        "33 23 0:32 / /dev rw,nosuid,relatime master:2 - tmpfs tmpfs rw,seclabel,mode=755\n"
+        "34 33 0:33 / /dev/pts rw,relatime master:3 - devpts devpts rw,seclabel,mode=600\n"
+        "35 33 0:25 / /dev/blkio rw,relatime master:29 - cgroup2 none rw\n";
+    assert(inspectCoveringMountPropagation(stock, "/dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::Isolated);
+    assert(!strcmp(covering, "/dev"));
+    assert(inspectCoveringMountPropagation(stock, area, covering, sizeof(covering)) ==
+           MountPropagationCheck::Isolated);
+    assert(!strcmp(covering, "/dev"));
+
+    // A shared /dev is what must be detached before any bind.
+    const char* sharedDev =
+        "23 1 0:24 / / rw,relatime master:1 - ext4 /dev/block/dm-0 rw,seclabel\n"
+        "33 23 0:32 / /dev rw,nosuid,relatime shared:2 - tmpfs tmpfs rw,seclabel,mode=755\n";
+    assert(inspectCoveringMountPropagation(sharedDev, "/dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::Shared);
+    assert(!strcmp(covering, "/dev"));
+
+    // Slave copies propagate upward when they are also shared themselves.
+    const char* sharedSlave =
+        "33 23 0:32 / /dev rw,nosuid,relatime master:2 shared:99 - tmpfs tmpfs rw,seclabel,mode=755\n";
+    assert(inspectCoveringMountPropagation(sharedSlave, "/dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::Shared);
+    assert(!strcmp(covering, "/dev"));
+
+    // A private /dev carries no propagation tag at all.
+    const char* privateDev =
+        "33 23 0:32 / /dev rw,nosuid,relatime - tmpfs tmpfs rw,seclabel,mode=755\n";
+    assert(inspectCoveringMountPropagation(privateDev, "/dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::Isolated);
+    assert(!strcmp(covering, "/dev"));
+
+    // A separately mounted properties area covers its files more tightly than
+    // /dev and is what the shared check must see.
+    const char* splitProps =
+        "33 23 0:32 / /dev rw,nosuid,relatime master:2 - tmpfs tmpfs rw,seclabel,mode=755\n"
+        "50 33 0:60 / /dev/__properties__ rw,relatime shared:40 - tmpfs tmpfs rw,seclabel\n";
+    assert(inspectCoveringMountPropagation(splitProps, "/dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::Isolated);
+    assert(!strcmp(covering, "/dev"));
+    assert(inspectCoveringMountPropagation(splitProps, area, covering, sizeof(covering)) ==
+           MountPropagationCheck::Shared);
+    assert(!strcmp(covering, "/dev/__properties__"));
+
+    // Stacked mounts on one point: the later line is the topmost mount.
+    const char* stackedSharedFirst =
+        "60 33 0:70 / /dev/__properties__/u:object_r:build_prop:s0 rw,relatime shared:50 - tmpfs tmpfs rw\n"
+        "61 33 0:71 / /dev/__properties__/u:object_r:build_prop:s0 rw,relatime master:2 - tmpfs tmpfs rw\n";
+    assert(inspectCoveringMountPropagation(stackedSharedFirst, area, covering, sizeof(covering)) ==
+           MountPropagationCheck::Isolated);
+    const char* stackedSharedLast =
+        "60 33 0:70 / /dev/__properties__/u:object_r:build_prop:s0 rw,relatime master:2 - tmpfs tmpfs rw\n"
+        "61 33 0:71 / /dev/__properties__/u:object_r:build_prop:s0 rw,relatime shared:50 - tmpfs tmpfs rw\n";
+    assert(inspectCoveringMountPropagation(stackedSharedLast, area, covering, sizeof(covering)) ==
+           MountPropagationCheck::Shared);
+    assert(!strcmp(covering, area));
+
+    // Arbitrarily long unrelated mount paths never break the parse.
+    std::string longMount = "90 23 0:90 / /mnt/";
+    longMount.append(1100, 'x');
+    longMount += " rw,relatime shared:70 - tmpfs tmpfs rw\n";
+    longMount += stock;
+    assert(inspectCoveringMountPropagation(longMount.c_str(), "/dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::Isolated);
+    assert(!strcmp(covering, "/dev"));
+
+    // /dev2 must not cover /dev; without a /dev line the root mount covers it.
+    const char* boundary =
+        "23 1 0:24 / / rw,relatime master:1 - ext4 /dev/block/dm-0 rw,seclabel\n"
+        "33 23 0:32 / /dev2 rw,nosuid,relatime shared:2 - tmpfs tmpfs rw,seclabel,mode=755\n";
+    assert(inspectCoveringMountPropagation(boundary, "/dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::Isolated);
+    assert(!strcmp(covering, "/"));
+
+    // A malformed line without the "-" separator fails closed, and a covering
+    // path too long for the caller buffer is never truncated into a lie.
+    const char* malformed =
+        "33 23 0:32 / /dev rw,nosuid,relatime master:2 tmpfs tmpfs rw\n";
+    assert(inspectCoveringMountPropagation(malformed, "/dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::MissingOrBad);
+    assert(inspectCoveringMountPropagation(stock, "/dev", covering, 4) ==
+           MountPropagationCheck::MissingOrBad);
+    assert(inspectCoveringMountPropagation(nullptr, "/dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::MissingOrBad);
+    assert(inspectCoveringMountPropagation(stock, "dev", covering, sizeof(covering)) ==
+           MountPropagationCheck::MissingOrBad);
+}
+
 int main() {
     nativePolicy("2024-02-05", "2026-10-05");
     nativePolicy("2026-10-05", "2024-02-05");
@@ -345,5 +443,6 @@ int main() {
     localJavaPolicy(true, false);
     localJavaPolicy(false, false);
     localJavaPolicy(false, true);
+    mountPropagationParsing();
     puts("host SPL planning/directFound/native APIs/child-listing policy/Java transaction mocks passed");
 }

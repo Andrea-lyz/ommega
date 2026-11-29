@@ -53,4 +53,16 @@ int openReadOnlySnapshots(const AreaFile* areas, size_t count, int* snapshots,
                           SnapshotOpenStatus* status = nullptr);
 int remapSnapshots(const AreaFile* areas, const int* snapshots, size_t count);
 
+enum class MountPropagationCheck {
+    Isolated,
+    Shared,
+    MissingOrBad,
+};
+
+MountPropagationCheck inspectCoveringMountPropagation(const char* mountInfoText,
+                                                      const char* targetPath,
+                                                      char* coveringMountPoint,
+                                                      size_t capacity);
+int detachPropertyMountPropagation(const AreaFile* areas, size_t count);
+
 }  // namespace maskcpu
