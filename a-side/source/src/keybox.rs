@@ -163,7 +163,7 @@ pub fn initialize() -> Result<()> {
     ensure_keybox_file(KEYBOX_PATH)?;
     reload_from_disk_inner(false)?;
     KEYBOX_WATCHER.get_or_init(|| {
-        if let Err(error) = kmr_common::runtime::file_watch::spawn_path_watcher(
+        if let Err(error) = kmr_common::runtime::file_watch::spawn_path_watcher_including_removal(
             "ommega-keybox-watch",
             PathBuf::from(KEYBOX_PATH),
             |_trigger| {
@@ -174,7 +174,7 @@ pub fn initialize() -> Result<()> {
         ) {
             error!("failed to watch keybox.xml: {error:#}");
         }
-        if let Err(error) = kmr_common::runtime::file_watch::spawn_path_watcher(
+        if let Err(error) = kmr_common::runtime::file_watch::spawn_path_watcher_including_removal(
             "ommega-keybox-strongbox-watch",
             PathBuf::from(KEYBOX_STRONGBOX_PATH),
             |_trigger| {

@@ -66,6 +66,12 @@ keybox certificate to the root, preferring the StrongBox keybox and falling back
 to the TEE keybox only when that keybox is authoritative. It publishes the result
 as `/data/misc/keystore/ommega/data/local-device-profile.conf`.
 
+Adding, replacing, renaming away or deleting `keybox.xml` or
+`keybox-strongbox.xml` immediately republishes the local manufacturer: the
+StrongBox keybox is preferred, then `keybox.xml`, and the profile is cleared
+when neither carries one. Already-running target apps must be reopened to see
+the new value.
+
 This local view is deliberately narrow. It projects only
 `ro.product.manufacturer` and, when the host already defines it,
 `ro.product.manufacturer_for_attestation`; Java `Build.MANUFACTURER` follows the
