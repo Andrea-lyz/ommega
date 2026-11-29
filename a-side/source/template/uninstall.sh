@@ -29,12 +29,33 @@ pkill -9 -f "$STATE_DIR/soterta/soter-svc" 2>/dev/null
 pkill -9 -f 'soterta.sh' 2>/dev/null
 sleep 1
 
+# Restore any isolated vendor StrongBox HAL that Ommega stopped during this
+# boot BEFORE restarting keystore2. If the HAL cannot be verified back, keep
+# its record and leave keystore2 running instead of restarting it without one.
+HAL_STATE_FILE="$STATE_DIR/strongbox-hal.state"
+_restart_keystore=1
+if [ -f "$HAL_STATE_FILE" ]; then
+  _rc=1
+  for _cap_bin in "$MODDIR/libs/arm64-v8a/ommega-capability-policy"                   "$MODDIR/libs/x86_64/ommega-capability-policy"; do
+    [ -x "$_cap_bin" ] || continue
+    "$_cap_bin" hal-restore >/dev/null 2>&1
+    _rc=$?
+    break
+  done
+  case "$_rc" in
+    0|2) ;;
+    *) _restart_keystore=0
+       log -t ommega "StrongBox HAL restore failed during uninstall (rc=$_rc); keystore2 not restarted" ;;
+  esac
+  unset _rc _cap_bin
+fi
+
 # Restart keystore2 so it drops any Ommega payload the injector loaded into it.
 # The system service manager respawns keystore2 automatically; the fresh
 # process no longer carries the injected library and falls back to the stock
 # hardware keymint HAL.
 K2=$(pidof keystore2 2>/dev/null | awk '{print $1}')
-if [ -n "$K2" ] && kill -0 "$K2" 2>/dev/null; then
+if [ "$_restart_keystore" -eq 1 ] && [ -n "$K2" ] && kill -0 "$K2" 2>/dev/null; then
   kill -TERM "$K2" 2>/dev/null
   sleep 2
   kill -0 "$K2" 2>/dev/null && kill -KILL "$K2" 2>/dev/null
@@ -63,6 +84,11 @@ rm -f "$STATE_DIR/keymint-daemon.pid"
 rm -f "$STATE_DIR/injector-daemon.pid"
 rm -rf "$STATE_DIR/soterta"           # software Soter TA ledger, flag, status
 rm -f "$STATE_DIR/soterta-watchdog.pid"
+# Keep the HAL record when its restore failed so the failure stays visible.
+[ "$_restart_keystore" -eq 1 ] && rm -f "$STATE_DIR/strongbox-hal.state"
+rm -f "$STATE_DIR/.strongbox-hal.lock"
+rm -f "$STATE_DIR/capability-prepare.json"
+rm -f "$STATE_DIR/keystore-negotiation.proof"
 
 # ---------------------------------------------------------------------------
 # 4. WebUI temp files

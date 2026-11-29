@@ -502,3 +502,138 @@ test("native diagnostics reject a multiline relay-mode marker", async () => {
   assert.equal(items.some(item => item.en.startsWith("Keybox manufacturer")), false,
     "the local profile is not trusted while the mode is unknown");
 });
+
+test("native diagnostics surface StrongBox deep-mask HAL and VINTF state", async () => {
+  const ctx = load();
+  ctx.ommegaReadOnly = async command => {
+    if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+    if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+    return {errno:0,stdout:[
+      "==module","version=test",
+      "==services","android.security.keymint: found","android.security.keystore: found",
+      "==keybox","1","2",
+      "==mode","remote",
+      "==remote","remote: true",
+      "==health","{}",
+      "==mask","enabled=false",
+      "==zygisk","arm64-v8a.so",
+      "==soter","off",
+      "==cap-status",'{"mounted":{"strongbox":true,"device_id_attestation":false},"vintf":{"declared_on_disk":false,"overlaid_vintf":["/odm/etc/vintf/manifest/sb.xml"]},"hal":{"state":"stopped","service":"vendor.keymint-strongbox","strongbox_registered":false,"reason":""}}',
+      "==errors","0"
+    ].join("\n")};
+  };
+  const items = await ctx.ommegaDiagNativeProbe();
+  const row = items.find(item => item.en.startsWith("StrongBox deep mask:"));
+  assert.ok(row);
+  assert.equal(row.ok, true);
+  assert.match(row.en, /HAL stopped \(vendor\.keymint-strongbox\).*1 VINTF overlay/);
+});
+
+test("native diagnostics mark safety-skipped StrongBox HAL as neutral with explanation", async () => {
+  const ctx = load();
+  ctx.ommegaReadOnly = async command => {
+    if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+    if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+    return {errno:0,stdout:[
+      "==module","version=test",
+      "==services","android.security.keymint: found","android.security.keystore: found",
+      "==keybox","1","2",
+      "==mode","remote",
+      "==remote","remote: true",
+      "==health","{}",
+      "==mask","enabled=false",
+      "==zygisk","arm64-v8a.so",
+      "==soter","off",
+      "==cap-status",'{"mounted":{"strongbox":true,"device_id_attestation":false},"vintf":{"declared_on_disk":false,"overlaid_vintf":[]},"hal":{"state":"skipped_unsafe","service":"vendor.keymint-strongbox","strongbox_registered":true,"reason":"co-hosts protected interface (IWeaver)"}}',
+      "==errors","0"
+    ].join("\n")};
+  };
+  const items = await ctx.ommegaDiagNativeProbe();
+  const row = items.find(item => item.en.startsWith("StrongBox HAL kept running"));
+  assert.ok(row);
+  assert.equal(row.ok, null);
+  assert.match(row.en, /IWeaver/);
+});
+
+test("native diagnostics show a StrongBox stop waiting for first unlock as neutral", async () => {
+  const ctx = load();
+  ctx.ommegaReadOnly = async command => {
+    if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+    if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+    return {errno:0,stdout:[
+      "==module","version=test",
+      "==services","android.security.keymint: found","android.security.keystore: found",
+      "==keybox","1","2",
+      "==mode","remote",
+      "==remote","remote: true",
+      "==health","{}",
+      "==mask","enabled=false",
+      "==zygisk","arm64-v8a.so",
+      "==soter","off",
+      "==cap-status",JSON.stringify({mounted:{strongbox:true,device_id_attestation:false},vintf:{declared_on_disk:false,overlaid_vintf:[]},hal:{state:"waiting_unlock",service:null,strongbox_registered:true,reason:""}}),
+      "==errors","0"
+    ].join("\n")};
+  };
+  const items = await ctx.ommegaDiagNativeProbe();
+  const row = items.find(item => item.en.startsWith("StrongBox HAL stop waits for the first unlock"));
+  assert.ok(row);
+  assert.equal(row.ok, null);
+});
+
+test("native diagnostics show a disabled StrongBox HAL stop as neutral", async () => {
+  const ctx = load();
+  ctx.ommegaReadOnly = async command => {
+    if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+    if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+    return {errno:0,stdout:[
+      "==module","version=test",
+      "==services","android.security.keymint: found","android.security.keystore: found",
+      "==keybox","1","2",
+      "==mode","remote",
+      "==remote","remote: true",
+      "==health","{}",
+      "==mask","enabled=false",
+      "==zygisk","arm64-v8a.so",
+      "==soter","off",
+      "==cap-status",JSON.stringify({mounted:{strongbox:true,device_id_attestation:false},vintf:{declared_on_disk:false,overlaid_vintf:[]},hal:{state:"hal_stop_disabled",service:"vendor.keymint-strongbox",strongbox_registered:true,reason:""}}),
+      "==errors","0"
+    ].join("\n")};
+  };
+  const items = await ctx.ommegaDiagNativeProbe();
+  const row = items.find(item => item.en.startsWith("StrongBox HAL stop is off"));
+  assert.ok(row);
+  assert.equal(row.ok, null);
+  assert.equal(items.some(item => item.en.startsWith("StrongBox deep mask:")), false);
+});
+
+test("native diagnostics never report a respawned or unverifiable StrongBox stop as success", async () => {
+  for (const [hal, vintf, expected] of [
+    [{"state":"respawned","service":"vendor.keymint-strongbox","strongbox_registered":true,"reason":""}, {"declared_on_disk":false,"overlaid_vintf":[]}, /StrongBox HAL state: respawned/],
+    [{"state":"unknown","service":"vendor.keymint-strongbox","strongbox_registered":null,"reason":""}, {"declared_on_disk":false,"overlaid_vintf":[]}, /StrongBox HAL state: unknown/],
+    [{"state":"stopped","service":"vendor.keymint-strongbox","strongbox_registered":false,"reason":""}, {"declared_on_disk":true,"overlaid_vintf":["/odm/etc/vintf/manifest/sb.xml"]}, /VINTF declaration still visible/],
+  ]) {
+    const ctx = load();
+    ctx.ommegaReadOnly = async command => {
+      if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+      if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+      return {errno:0,stdout:[
+        "==module","version=test",
+        "==services","android.security.keymint: found","android.security.keystore: found",
+        "==keybox","1","2",
+        "==mode","remote",
+        "==remote","remote: true",
+        "==health","{}",
+        "==mask","enabled=false",
+        "==zygisk","arm64-v8a.so",
+        "==soter","off",
+        "==cap-status",JSON.stringify({mounted:{strongbox:true,device_id_attestation:false},vintf,hal}),
+        "==errors","0"
+      ].join("\n")};
+    };
+    const items = await ctx.ommegaDiagNativeProbe();
+    assert.equal(items.some(item => item.en.startsWith("StrongBox deep mask:")), false);
+    const row = items.find(item => expected.test(item.en));
+    assert.ok(row, "expected a row matching " + expected);
+    assert.equal(row.ok, false);
+  }
+});

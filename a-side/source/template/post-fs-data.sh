@@ -11,7 +11,12 @@ STATE_DIR=/data/adb/ommega
 # $TARGET_DIR, so the UI and the keystore process (uid 1017) share one copy).
 CLIENTA_DIR=/data/adb/ommega
 
-# Prepare declarations before the module's system tree is mounted and Zygote starts.
+# The capability tool drops StrongBox HAL / overlay records from earlier
+# kernel boots itself and keeps this boot's records across a lifecycle replay.
+mkdir -p "$STATE_DIR"
+
+# Prepare declarations, VINTF device manifests, and vendor/odm permissions
+# overlays before the module tree is mounted and Zygote starts.
 # Saving from WebUI only changes the policy for the next boot.
 for capability_writer in "$MODDIR/libs/arm64-v8a/ommega-capability-policy" \
                          "$MODDIR/libs/x86_64/ommega-capability-policy"; do
@@ -19,6 +24,10 @@ for capability_writer in "$MODDIR/libs/arm64-v8a/ommega-capability-policy" \
   if ! "$capability_writer" prepare "$MODDIR"; then
     log -t ommega "System capability policy could not be prepared; keeping defaults"
   fi
+  # Follow keystore2's log now, seconds after it started, so its shared-secret
+  # negotiation evidence is recorded before boot-time logging rotates it out.
+  # Bounded inside the tool; it never blocks this stage.
+  "$capability_writer" hal-watch >/dev/null 2>&1 &
   chcon u:object_r:system_file:s0 "$MODDIR/system/etc/permissions/ommega-capability-mask.xml" 2>/dev/null || true
   break
 done

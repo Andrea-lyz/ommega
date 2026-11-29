@@ -83,10 +83,87 @@ is_injected() {
   return 1
 }
 
+HAL_STATE_FILE=$STATE_DIR/strongbox-hal.state
+
+find_capability_policy() {
+  if [ -x "$MODDIR/libs/arm64-v8a/ommega-capability-policy" ]; then
+    echo "$MODDIR/libs/arm64-v8a/ommega-capability-policy"
+    return 0
+  fi
+  if [ -x "$MODDIR/libs/x86_64/ommega-capability-policy" ]; then
+    echo "$MODDIR/libs/x86_64/ommega-capability-policy"
+    return 0
+  fi
+  return 1
+}
+
+# Print one field of this boot's StrongBox HAL record; fails when the record
+# is absent or does not provably belong to the current kernel boot.
+strongbox_hal_field() {
+  local cur_boot state_boot
+  [ -f "$HAL_STATE_FILE" ] || return 1
+  cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+  state_boot=$(sed -n 's/^boot_id=//p' "$HAL_STATE_FILE" 2>/dev/null | head -n 1)
+  [ -n "$cur_boot" ] && [ "$state_boot" = "$cur_boot" ] || return 1
+  sed -n "s/^$1=//p" "$HAL_STATE_FILE" 2>/dev/null | head -n 1
+}
+
+strongbox_hal_stopped_by_ommega() {
+  [ "$(strongbox_hal_field stopped_by_ommega)" = "true" ]
+}
+
+strongbox_hal_temporarily_restored() {
+  strongbox_hal_stopped_by_ommega &&
+    [ "$(strongbox_hal_field status)" = "restored_temporarily" ]
+}
+
+# Succeeds only when keystore2 may be restarted: no Ommega-stopped StrongBox
+# HAL is recorded, or it is running again with re-registration verified.
+prepare_strongbox_for_keystore_restart() {
+  local cap_bin rc
+  strongbox_hal_stopped_by_ommega || return 0
+  strongbox_hal_temporarily_restored && return 0
+  cap_bin=$(find_capability_policy 2>/dev/null)
+  if [ -z "$cap_bin" ]; then
+    echo "[injector-daemon] StrongBox HAL is stopped but ommega-capability-policy is missing; not restarting keystore2"
+    return 1
+  fi
+  echo "[injector-daemon] temporarily restoring StrongBox HAL before keystore2 restart"
+  "$cap_bin" hal-restore --temporary >/dev/null 2>&1
+  rc=$?
+  case "$rc" in
+    0|2) return 0 ;;
+  esac
+  echo "[injector-daemon] StrongBox HAL restore failed (rc=$rc); not restarting keystore2"
+  return 1
+}
+
+# Re-stop the StrongBox HAL once the fresh keystore2 has finished shared-secret
+# negotiation. The capability tool checks that itself and answers 3 while the
+# precondition is not met yet, so this simply retries on the next poll.
+resume_strongbox_hal_stop() {
+  local cap_bin rc
+  strongbox_hal_temporarily_restored || return 0
+  cap_bin=$(find_capability_policy 2>/dev/null) || return 0
+  "$cap_bin" hal-apply --resume >/dev/null 2>&1
+  rc=$?
+  case "$rc" in
+    0) strongbox_hal_temporarily_restored ||
+         echo "[injector-daemon] StrongBox HAL stop resumed after keystore2 restart" ;;
+    3) ;;
+    *) echo "[injector-daemon] StrongBox HAL stop did not complete (rc=$rc)" ;;
+  esac
+}
+
+keystore_service_ready() {
+  service check android.system.keystore2.IKeystoreService/default 2>/dev/null | grep -Eq ':[[:space:]]*found[[:space:]]*$'
+}
+
 restart_keystore() {
   local pid
   pid=$1
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    prepare_strongbox_for_keystore_restart || return 1
     echo "[injector-daemon] restart requested; stopping keystore2 pid=$pid"
     kill -TERM "$pid" 2>/dev/null
     sleep 2
@@ -94,6 +171,7 @@ restart_keystore() {
       kill -KILL "$pid" 2>/dev/null
     fi
   fi
+  return 0
 }
 
 mkdir -p "$STATE_DIR"
@@ -125,7 +203,9 @@ while true; do
 
   if consume_restart_request; then
     pending_restart=1
-    restart_keystore "$(get_keystore_pid)"
+    if ! restart_keystore "$(get_keystore_pid)"; then
+      pending_restart=0
+    fi
     if ! prepare_injector; then
       poll_sleep
       continue
@@ -142,8 +222,23 @@ while true; do
   if is_injected "$pid"; then
     pending_restart=0
     last_attempt_pid=
+    resume_strongbox_hal_stop
     poll_sleep
     continue
+  fi
+
+  # Self-healing guard: if keystore2 crashed and respawned while the StrongBox
+  # HAL was stopped, restore the HAL briefly if IKeystoreService is still
+  # blocked waiting for early-boot VINTF participants.
+  # A recorded restore_failed is not retried here; it stays visible instead.
+  if strongbox_hal_stopped_by_ommega && ! strongbox_hal_temporarily_restored &&
+     [ "$(strongbox_hal_field status)" != "restore_failed" ]; then
+    if ! keystore_service_ready; then
+      sleep 3
+      if ! keystore_service_ready; then
+        prepare_strongbox_for_keystore_restart || true
+      fi
+    fi
   fi
 
   if [ "$last_attempt_pid" = "$pid" ] && [ "$pending_restart" -eq 0 ]; then

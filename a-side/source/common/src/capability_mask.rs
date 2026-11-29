@@ -1,5 +1,8 @@
 //! Boot-time system feature declarations, independent of KeyMint routing.
 
+pub mod hal;
+pub mod xml;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
@@ -16,6 +19,10 @@ pub const MAX_CONFIG: usize = 4096;
 pub struct Config {
     pub strongbox: bool,
     pub device_id_attestation: bool,
+    /// Opt-in: also stop an isolated vendor StrongBox HAL after boot. Only
+    /// effective together with `strongbox`; absent from older policies, so an
+    /// upgrade never starts stopping the HAL without an explicit choice.
+    pub strongbox_hal_stop: bool,
 }
 
 impl Config {
@@ -23,7 +30,7 @@ impl Config {
         if text.len() > MAX_CONFIG {
             return Err("System capability policy too large");
         }
-        let (mut version, mut strongbox, mut device_id) = (None, None, None);
+        let (mut version, mut strongbox, mut device_id, mut hal_stop) = (None, None, None, None);
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -39,6 +46,9 @@ impl Config {
                 ("device_id_attestation", "true" | "false") if device_id.is_none() => {
                     device_id = Some(value.trim() == "true");
                 }
+                ("strongbox_hal_stop", "true" | "false") if hal_stop.is_none() => {
+                    hal_stop = Some(value.trim() == "true");
+                }
                 _ => return Err("Unsupported or duplicate system capability setting"),
             }
         }
@@ -46,9 +56,15 @@ impl Config {
             (Some(()), Some(strongbox), Some(device_id_attestation)) => Ok(Self {
                 strongbox,
                 device_id_attestation,
+                strongbox_hal_stop: hal_stop.unwrap_or(false),
             }),
             _ => Err("Incomplete system capability policy"),
         }
+    }
+
+    /// The StrongBox HAL stop applies only while StrongBox itself is masked.
+    pub fn hal_stop_enabled(self) -> bool {
+        self.strongbox && self.strongbox_hal_stop
     }
 
     pub fn permissions_xml(self) -> String {
@@ -74,6 +90,7 @@ impl Config {
                 let config = Self {
                     strongbox,
                     device_id_attestation,
+                    strongbox_hal_stop: false,
                 };
                 if normalized.trim() == config.permissions_xml().trim() {
                     return Ok(config);
@@ -356,6 +373,38 @@ mod tests {
     }
 
     #[test]
+    fn hal_stop_is_opt_in_and_backward_compatible() {
+        let legacy =
+            Config::parse("version=1\nstrongbox=true\ndevice_id_attestation=false\n").unwrap();
+        assert!(legacy.strongbox && !legacy.strongbox_hal_stop && !legacy.hal_stop_enabled());
+
+        let opted = Config::parse(
+            "version=1\nstrongbox=true\ndevice_id_attestation=false\nstrongbox_hal_stop=true\n",
+        )
+        .unwrap();
+        assert!(opted.hal_stop_enabled());
+
+        let without_mask = Config::parse(
+            "version=1\nstrongbox=false\ndevice_id_attestation=false\nstrongbox_hal_stop=true\n",
+        )
+        .unwrap();
+        assert!(!without_mask.hal_stop_enabled());
+
+        for bad in [
+            "version=1\nstrongbox=true\ndevice_id_attestation=false\nstrongbox_hal_stop=yes\n",
+            "version=1\nstrongbox=true\ndevice_id_attestation=false\nstrongbox_hal_stop=true\nstrongbox_hal_stop=false\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        // The mounted XML never carries the opt-in.
+        assert!(
+            !Config::from_xml(&opted.permissions_xml())
+                .unwrap()
+                .strongbox_hal_stop
+        );
+    }
+
+    #[test]
     fn mounted_config_reader_handles_missing_valid_and_invalid_xml() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("ommega-cap-mask-test-{}.xml", std::process::id()));
@@ -364,7 +413,7 @@ mod tests {
 
         let masked = Config {
             strongbox: true,
-            device_id_attestation: false,
+            ..Config::default()
         };
         std::fs::write(&path, masked.permissions_xml()).unwrap();
         assert_eq!(mounted_config_from_path(&path), Some(masked));
@@ -412,8 +461,8 @@ mod tests {
         std::fs::write(
             &xml,
             Config {
-                strongbox: false,
                 device_id_attestation: true,
+                ..Config::default()
             }
             .permissions_xml(),
         )

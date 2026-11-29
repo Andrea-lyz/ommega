@@ -596,6 +596,9 @@ async function ommegaDiagNativeProbe() {
     'esac',
     'echo "==zygisk"', 'ls "$M/zygisk" 2>/dev/null | head -n 3',
     'echo "==soter"', '[ -f /data/adb/ommega/soterta/enabled ] && echo on || echo off',
+    'echo "==cap-status"',
+    'C="$M/libs/arm64-v8a/ommega-capability-policy"; [ -x "$C" ] || C="$M/libs/x86_64/ommega-capability-policy"',
+    '[ -x "$C" ] && "$C" status 2>/dev/null; echo',
     'echo "==errors"',
     'grep -a "Error::Km(ErrorCode(-" "$D/logs/keymint.log" 2>/dev/null | sed -n "s/.*for AppUid(\\([0-9]*\\)).*/\\1/p" | awk \'$1>=10000\' | wc -l'].join("\n"));
   const lines = String((response && response.stdout) || "").split("\n");
@@ -676,6 +679,55 @@ async function ommegaDiagNativeProbe() {
     soter ? "SOTER software TA active" : "SOTER uses the stock HAL",
     soter ? "如本地完整性检查失败，可关闭接管" : "Enable takeover if local integrity checks fail",
     soter ? "Disable takeover if local integrity checks fail" : "Enable takeover if local integrity checks fail");
+
+  // Live StrongBox deep-mask state from `ommega-capability-policy status`: the
+  // HAL row compares the boot record with the current ServiceManager registry.
+  let capStatus = null;
+  try { capStatus = JSON.parse(pick("cap-status").join(" ") || "null"); } catch {}
+  const capHal = capStatus && capStatus.hal && typeof capStatus.hal === "object" ? capStatus.hal : null;
+  if (capHal && capStatus.mounted && capStatus.mounted.strongbox) {
+    const vintf = capStatus.vintf && typeof capStatus.vintf === "object" ? capStatus.vintf : {};
+    const vintfCount = Array.isArray(vintf.overlaid_vintf) ? vintf.overlaid_vintf.length : 0;
+    const halState = typeof capHal.state === "string" ? capHal.state : "unknown";
+    const svcTag = typeof capHal.service === "string" && capHal.service ? " (" + capHal.service + ")" : "";
+    const reason = typeof capHal.reason === "string" ? capHal.reason : "";
+    const verifiedStop = halState === "stopped" && capHal.strongbox_registered === false;
+    if ((verifiedStop || halState === "not_present") && vintf.declared_on_disk !== true) {
+      push(true,
+        "StrongBox 深度隐藏：" + (verifiedStop ? "HAL 已停用" + svcTag : "无 StrongBox HAL") + " · VINTF 覆盖 " + vintfCount + " 项",
+        "StrongBox deep mask: " + (verifiedStop ? "HAL stopped" + svcTag : "no StrongBox HAL") + " · " + vintfCount + " VINTF overlay(s)",
+        "", "");
+    } else if (halState === "hal_stop_disabled") {
+      push(null,
+        "StrongBox HAL 停用未开启（ServiceManager 仍列出 StrongBox）",
+        "StrongBox HAL stop is off (ServiceManager still lists StrongBox)",
+        "可在「设置 → 系统能力屏蔽」开启“同时停用 StrongBox HAL”，重启后生效",
+        "Enable \"Also stop StrongBox HAL\" in Settings → System capability mask and restart");
+    } else if (halState === "waiting_unlock") {
+      push(null,
+        "StrongBox HAL 等待首次解锁后停用" + svcTag,
+        "StrongBox HAL stop waits for the first unlock" + svcTag,
+        "解锁设备后会自动继续", "Continues automatically after the device is unlocked");
+    } else if (halState === "skipped_unsafe" || halState === "unsafe") {
+      push(null,
+        "StrongBox HAL 未停用（安全闸门跳过" + svcTag + "）" + (reason ? "：" + reason : ""),
+        "StrongBox HAL kept running (safety gate skipped" + svcTag + ")" + (reason ? ": " + reason : ""),
+        "无法证明 StrongBox HAL 可安全停用，仅保留系统声明与 Keystore2 拦截",
+        "Safe StrongBox HAL stop could not be proven; feature and Keystore2 masking remain active");
+    } else if (verifiedStop || halState === "not_present") {
+      push(false,
+        "StrongBox VINTF 声明仍可见" + svcTag,
+        "StrongBox VINTF declaration still visible" + svcTag,
+        "VINTF 覆盖未在当前挂载视图生效，请确认模块管理器支持 vendor/odm 分区挂载",
+        "The VINTF overlay is not effective in the current mount view; confirm the module manager mounts vendor/odm");
+    } else {
+      push(false,
+        "StrongBox HAL 状态异常：" + halState + svcTag + (reason ? " · " + reason : ""),
+        "StrongBox HAL state: " + halState + svcTag + (reason ? " · " + reason : ""),
+        "在「设置 → 系统能力屏蔽」查看详情，必要时确认模块挂载后重启",
+        "Check Settings → System capability mask, confirm module mounting and restart if needed");
+    }
+  }
 
   const errors = Number(pick("errors")[0] || 0);
   push(errors === 0, "近期密钥链路错误：" + errors, "Recent key-link errors: " + errors,

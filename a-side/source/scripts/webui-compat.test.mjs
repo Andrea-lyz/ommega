@@ -618,10 +618,15 @@ test("CPU app toggle does not activate previously saved unrelated apps", async (
 
 function capabilityFixture(ctx, config = {strongbox:false, device_id_attestation:false}) {
   const elements = {
-    "ommega-capability-dialog": {open:true, setAttribute() {}, querySelectorAll:() => []},
+    "ommega-capability-dialog": {open:true, setAttribute() {}, querySelectorAll() {
+      return ["ommega-capability-strongbox", "ommega-capability-device-id", "ommega-capability-strongbox-hal"]
+        .map(id => elements[id]);
+    }},
     "ommega-capability-status": {}, "ommega-capability-summary": {},
-    "ommega-capability-mount-note": {}, "ommega-capability-strongbox": {},
-    "ommega-capability-device-id": {},
+    "ommega-capability-mount-note": {}, "ommega-capability-runtime-note": {},
+    "ommega-capability-strongbox": {id:"ommega-capability-strongbox"},
+    "ommega-capability-device-id": {id:"ommega-capability-device-id"},
+    "ommega-capability-strongbox-hal": {id:"ommega-capability-strongbox-hal"},
   };
   const original = "version=1\r\nstrongbox=false\r\ndevice_id_attestation=false\r\n";
   const state = {original, config, mounted:{strongbox:false, device_id_attestation:false}, mount_error:null};
@@ -645,6 +650,88 @@ test("system capabilities save independently and never issue a live apply or res
   assert.throws(() => ctx.ommegaCapabilityCommand("prepare"), /Unsupported/);
   assert.throws(() => ctx.ommegaCapabilityCommand("write"), /Unsupported/);
   assert.throws(() => ctx.ommegaCapabilityText({strongbox:true, device_id_attestation:"false"}), /Invalid/);
+});
+
+test("capability text writes StrongBox HAL stop only as an applicable opt-in", () => {
+  const ctx = loadGlue();
+  const legacyOff = "version=1\nstrongbox=false\ndevice_id_attestation=false\n";
+  const legacyOn = "version=1\nstrongbox=true\ndevice_id_attestation=false\n";
+  assert.equal(ctx.ommegaCapabilityText({strongbox:true, device_id_attestation:false, strongbox_hal_stop:true}),
+    legacyOn + "strongbox_hal_stop=true\n");
+  assert.equal(ctx.ommegaCapabilityText({strongbox:false, device_id_attestation:false, strongbox_hal_stop:true}), legacyOff);
+  assert.equal(ctx.ommegaCapabilityText({strongbox:true, device_id_attestation:false, strongbox_hal_stop:false}), legacyOn);
+  assert.equal(ctx.ommegaCapabilityText({strongbox:true, device_id_attestation:false}), legacyOn);
+  assert.throws(() => ctx.ommegaCapabilityText({strongbox:true, device_id_attestation:false, strongbox_hal_stop:"true"}), /Invalid/);
+});
+
+test("capability sync keeps the StrongBox HAL sub-option subordinate to StrongBox masking", () => {
+  const off = loadGlue();
+  capabilityFixture(off);
+  vm.runInContext('ommegaCapabilityBusy = false; ommegaCapabilityDraft = {strongbox:false,device_id_attestation:false,strongbox_hal_stop:true}', off);
+  off.ommegaCapabilitySync();
+  assert.equal(off.document.getElementById("ommega-capability-strongbox-hal").checked, false);
+  assert.equal(off.document.getElementById("ommega-capability-strongbox-hal").disabled, true);
+
+  const on = loadGlue();
+  capabilityFixture(on);
+  vm.runInContext('ommegaCapabilityBusy = false; ommegaCapabilityDraft = {strongbox:true,device_id_attestation:false,strongbox_hal_stop:true}', on);
+  on.ommegaCapabilitySync();
+  assert.equal(on.document.getElementById("ommega-capability-strongbox-hal").checked, true);
+  assert.equal(on.document.getElementById("ommega-capability-strongbox-hal").disabled, false);
+});
+
+test("capability save drops the StrongBox HAL sub-option when StrongBox masking is off", async () => {
+  const ctx = loadGlue();
+  const f = capabilityFixture(ctx);
+  vm.runInContext('ommegaCapabilityDraft = {strongbox:false,device_id_attestation:false,strongbox_hal_stop:true}', ctx);
+  let writeCommand;
+  ctx._ = async command => {
+    if (command.endsWith('"$ommega_capability_writer" write')) {
+      writeCommand = command;
+      return {errno:0, stdout:"saved"};
+    }
+    return {errno:0, stdout:JSON.stringify({...f.state, original:"saved", config:{strongbox:false, device_id_attestation:false}})};
+  };
+  await ctx.ommegaCapabilitySave();
+  assert.ok(writeCommand);
+  const payload = JSON.parse(Buffer.from(writeCommand.match(/printf '%s' '([^']+)'/)[1], "base64").toString("utf8"));
+  assert.equal(payload.replacement, "version=1\nstrongbox=false\ndevice_id_attestation=false\n");
+});
+
+test("capability reads normalize an inapplicable or absent StrongBox HAL sub-option", async () => {
+  for (const config of [
+    {strongbox:false, device_id_attestation:false, strongbox_hal_stop:true},
+    {strongbox:false, device_id_attestation:false},
+  ]) {
+    const ctx = loadGlue();
+    const f = capabilityFixture(ctx);
+    ctx._ = async () => ({errno:0, stdout:JSON.stringify({...f.state, config})});
+    await ctx.ommegaCapabilityRefresh();
+    assert.equal(vm.runInContext('ommegaCapabilityDraft.strongbox_hal_stop', ctx), false);
+    assert.equal(f.elements["ommega-capability-strongbox-hal"].checked, false);
+  }
+});
+
+test("capability runtime note reports the disabled and pending StrongBox HAL stop states", async () => {
+  const ctx = loadGlue();
+  const f = capabilityFixture(ctx, {strongbox:true, device_id_attestation:false});
+  const runtimeState = hal => ({
+    ...f.state,
+    config: {strongbox:true, device_id_attestation:false, strongbox_hal_stop:false},
+    mounted: {strongbox:true, device_id_attestation:false},
+    vintf: {declared_on_disk:false, visible_paths:[], overlaid_vintf:[], overlaid_permissions:[]},
+    hal_stop_active: false,
+    hal,
+  });
+  ctx._ = async () => ({errno:0, stdout:JSON.stringify(runtimeState({state:"hal_stop_disabled", service:"vendor.keymint-strongbox", strongbox_registered:true, reason:""}))});
+  await ctx.ommegaCapabilityRefresh();
+  assert.match(f.elements["ommega-capability-runtime-note"].textContent, /StrongBox HAL stop is off/);
+
+  const pending = runtimeState({state:"hal_stop_disabled", service:"vendor.keymint-strongbox", strongbox_registered:true, reason:""});
+  pending.config.strongbox_hal_stop = true;
+  ctx._ = async () => ({errno:0, stdout:JSON.stringify(pending)});
+  await ctx.ommegaCapabilityRefresh();
+  assert.match(f.elements["ommega-capability-runtime-note"].textContent, /HAL stop change takes effect after the next restart/);
 });
 
 test("capability save verifies readback and keeps the restart notice visible in the open dialog", async () => {
@@ -701,6 +788,29 @@ test("a capability read completing after cancellation does not replace a later d
   finish({errno:0, stdout:JSON.stringify(f.state)});
   await read;
   assert.equal(vm.runInContext('ommegaCapabilityDraft.strongbox && ommegaCapabilityDraft.device_id_attestation', ctx), true);
+});
+
+test("capability runtime note reports stopped StrongBox HAL, VINTF overlays, and safety skips", async () => {
+  const ctx = loadGlue();
+  const f = capabilityFixture(ctx, {strongbox:true, device_id_attestation:false});
+  ctx._ = async () => ({errno:0, stdout:JSON.stringify({
+    ...f.state,
+    mounted: {strongbox:true, device_id_attestation:false},
+    vintf: {declared_on_disk:false, visible_paths:[], overlaid_vintf:['/odm/etc/vintf/manifest/sb.xml'], overlaid_permissions:[]},
+    hal: {state:'stopped', service:'vendor.keymint-strongbox', stopped_by_ommega:true, strongbox_registered:false, tee_registered:true, lazy:false, reason:''}
+  })});
+  await ctx.ommegaCapabilityRefresh();
+  assert.match(f.elements["ommega-capability-runtime-note"].textContent, /StrongBox HAL stopped \(vendor\.keymint-strongbox\)/);
+  assert.match(f.elements["ommega-capability-runtime-note"].textContent, /Overlaid 1 VINTF manifest/);
+
+  ctx._ = async () => ({errno:0, stdout:JSON.stringify({
+    ...f.state,
+    mounted: {strongbox:true, device_id_attestation:false},
+    vintf: {declared_on_disk:false, visible_paths:[], overlaid_vintf:[], overlaid_permissions:[]},
+    hal: {state:'skipped_unsafe', service:'vendor.keymint-strongbox', stopped_by_ommega:false, strongbox_registered:true, tee_registered:true, lazy:false, reason:'co-hosts protected interface (IWeaver)'}
+  })});
+  await ctx.ommegaCapabilityRefresh();
+  assert.match(f.elements["ommega-capability-runtime-note"].textContent, /safety check skipped.*IWeaver/);
 });
 
 test("CPU scope is independent, strictly validates packages and preserves source bytes", () => {
