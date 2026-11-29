@@ -47,10 +47,32 @@ class ProfileContract(unittest.TestCase):
         self.assertIn("if (preserveHost) nativeOk &= verifyNativeKey(field.property, field.value)", view)
         self.assertIn("verifyPolicy(alias.value, value, alias.value == alias.hostValue)", view)
         self.assertIn("strcmp(value, direct->value)", view)
+        storage = (ROOT / "a-side/source/cpu-mask/src/property_storage.cpp").read_text(encoding="utf-8")
+        rules = (ROOT / "a-side/source/cpu-mask/src/property_rules.h").read_text(encoding="utf-8")
         self.assertNotIn("MS_PRIVATE", view)
         self.assertNotIn("MS_REC", view)
+        self.assertNotIn("MS_PRIVATE", storage)
+        self.assertNotIn("MS_REC", storage)
         self.assertIn("detachPropertyMountPropagation(reply.areas, plan.count)", view)
         self.assertIn("detachPropertyMountPropagation(reply.areas, reply.count)", view)
+        detach_bp = "detachBuildPropMountPropagation(buildPropFiles, buildPropCount)"
+        bind_bp = "bindReadOnlySnapshotSet(buildPropFiles, buildPropSnapshots, buildPropCount,"
+        self.assertIn(detach_bp, view)
+        self.assertIn(bind_bp, view)
+        self.assertLess(view.index(detach_bp), view.index(bind_bp))
+        self.assertIn("verifyBuildPropFiles()", view)
+        self.assertRegex(view, r'"companion post-specialize shared status:[^"]* mode=%s"')
+        for prop_file in (
+            "/system/build.prop",
+            "/system_ext/etc/build.prop",
+            "/vendor/build.prop",
+            "/vendor/odm/etc/build.prop",
+            "/odm/etc/build.prop",
+            "/product/etc/build.prop",
+            "/vendor_dlkm/etc/build.prop",
+            "/odm_dlkm/etc/build.prop",
+        ):
+            self.assertIn(f'"{prop_file}"', rules)
         java = (ROOT / "a-side/source/cpu-mask/src/main.cpp").read_text(encoding="utf-8")
         self.assertNotIn("property(33)", java)
         self.assertNotRegex(java, r'queueField\(fields, &count, version, "SECURITY_PATCH"')

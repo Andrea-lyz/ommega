@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -41,6 +42,7 @@ struct ScopeRequest { uint32_t protocol; int32_t pid; uint32_t uid; char package
 struct ScopeReply { uint32_t protocol; int32_t error; uint32_t debugLog; uint32_t mode; RuntimeProfile profile; };
 bool gAppDebugLogEnabled = false;
 bool gLocalHostAttestManufacturerLong = false;
+char gLocalHostAttestManufacturer[PROP_VALUE_MAX]{};
 
 void captureLongProperty(void* cookie, const char*, const char* value, uint32_t serial) {
     auto* longProperty = static_cast<bool*>(cookie);
@@ -51,8 +53,12 @@ void captureHostIdentity() {
     if (kViewMode == ViewMode::LocalManufacturer) {
         __system_property_get("ro.product.manufacturer", kHostValues[3]);
         gLocalHostAttestManufacturerLong = false;
+        gLocalHostAttestManufacturer[0] = '\0';
         if (const prop_info* property = __system_property_find("ro.product.manufacturer_for_attestation")) {
             __system_property_read_callback(property, captureLongProperty, &gLocalHostAttestManufacturerLong);
+            if (!gLocalHostAttestManufacturerLong) {
+                __system_property_get("ro.product.manufacturer_for_attestation", gLocalHostAttestManufacturer);
+            }
         }
         return;
     }
@@ -464,6 +470,203 @@ int createSnapshot(const AreaPlan& area, int* snapshot, char* temporary, size_t 
     return 0;
 }
 
+bool isNonRootReadable(const struct stat& info) {
+    return (info.st_mode & S_IROTH) != 0 || ((info.st_mode & S_IRGRP) != 0 && info.st_gid != 0);
+}
+
+int readRegularFileText(int fd, size_t size, char** output) {
+    *output = nullptr;
+    if (size == 0 || size > kMaxBuildPropBytes) {
+        errno = EINVAL;
+        return -1;
+    }
+    char* buffer = static_cast<char*>(malloc(size + 1));
+    if (!buffer) {
+        errno = ENOMEM;
+        return -1;
+    }
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t chunk = pread(fd, buffer + done, size - done, static_cast<off_t>(done));
+        if (chunk < 0 && errno == EINTR) continue;
+        if (chunk <= 0) {
+            const int error = chunk == 0 ? EIO : errno;
+            free(buffer);
+            errno = error;
+            return -1;
+        }
+        done += static_cast<size_t>(chunk);
+    }
+    if (memchr(buffer, '\0', size) != nullptr) {
+        free(buffer);
+        errno = EINVAL;
+        return -1;
+    }
+    buffer[size] = '\0';
+    *output = buffer;
+    return 0;
+}
+
+int writeAllBytes(int fd, const char* data, size_t size) {
+    if (ftruncate(fd, static_cast<off_t>(size)) != 0) return -1;
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t written = pwrite(fd, data + done, size - done, static_cast<off_t>(done));
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            if (written == 0) errno = EIO;
+            return -1;
+        }
+        done += static_cast<size_t>(written);
+    }
+    return 0;
+}
+
+int createBuildPropSnapshots(const Plan& plan, AreaFile* files, int* snapshots,
+                             char temporary[kMaxBuildPropFiles][128], size_t* outCount) {
+    *outCount = 0;
+    if (plan.patches == 0) return 0;
+
+    auto* replacements = static_cast<BuildPropReplacement*>(
+        malloc(plan.patches * sizeof(BuildPropReplacement)));
+    if (!replacements) {
+        errno = ENOMEM;
+        return -1;
+    }
+    size_t replacementCount = 0;
+    for (size_t i = 0; i < plan.count; ++i) {
+        for (size_t j = 0; j < plan.areas[i].count; ++j) {
+            if (replacementCount < plan.patches) {
+                replacements[replacementCount++] = {
+                    plan.areas[i].properties[j].name,
+                    plan.areas[i].properties[j].replacement,
+                };
+            }
+        }
+    }
+
+    struct SeenFile { uint64_t device; uint64_t inode; };
+    SeenFile seen[sizeof(kBuildPropPaths) / sizeof(kBuildPropPaths[0])]{};
+    size_t seenCount = 0;
+
+    int error = 0;
+    for (const char* candidate : kBuildPropPaths) {
+        char resolved[PATH_MAX];
+        if (realpath(candidate, resolved) == nullptr) continue;
+        if (!isAllowedBuildPropPath(resolved) || strlen(resolved) >= sizeof(files[0].path)) continue;
+        Fd source(open(resolved, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (source.get() < 0) continue;
+        struct stat info{};
+        if (fstat(source.get(), &info) != 0 || !S_ISREG(info.st_mode)) continue;
+        bool duplicate = false;
+        for (size_t i = 0; i < seenCount; ++i) {
+            if (seen[i].device == static_cast<uint64_t>(info.st_dev) &&
+                seen[i].inode == static_cast<uint64_t>(info.st_ino)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        if (seenCount < sizeof(seen) / sizeof(seen[0])) {
+            seen[seenCount++] = {static_cast<uint64_t>(info.st_dev), static_cast<uint64_t>(info.st_ino)};
+        }
+        // Only project files an unprivileged app can actually read; root-only
+        // files (e.g. 0600) stay untouched with no extra bind mount.
+        if (!isNonRootReadable(info)) continue;
+        if (info.st_size <= 0 || static_cast<uint64_t>(info.st_size) > kMaxBuildPropBytes) continue;
+
+        char* original = nullptr;
+        if (readRegularFileText(source.get(), static_cast<size_t>(info.st_size), &original) != 0) {
+            continue;
+        }
+        char* rewritten = nullptr;
+        size_t rewrittenSize = 0;
+        bool changed = false;
+        const bool ok = rewriteBuildPropContent(original, static_cast<size_t>(info.st_size),
+                                                replacements, replacementCount,
+                                                &rewritten, &rewrittenSize, &changed);
+        const int rewriteError = errno;
+        free(original);
+        if (!ok) {
+            error = rewriteError ? rewriteError : EINVAL;
+            break;
+        }
+        if (!changed) {
+            free(rewritten);
+            continue;
+        }
+        if (*outCount >= kMaxBuildPropFiles) {
+            free(rewritten);
+            error = E2BIG;
+            break;
+        }
+
+        char tempPath[128]{};
+        snprintf(tempPath, sizeof(tempPath), "/dev/.maskcpu-%d-XXXXXX", getpid());
+        const int fd = mkostemp(tempPath, O_CLOEXEC);
+        if (fd < 0) {
+            error = errno;
+            free(rewritten);
+            break;
+        }
+        const bool written = writeAllBytes(fd, rewritten, rewrittenSize) == 0;
+        const int writeError = errno;
+        free(rewritten);
+        if (!written) {
+            close(fd);
+            unlink(tempPath);
+            error = writeError;
+            break;
+        }
+
+        char context[256];
+        const ssize_t contextLength = fgetxattr(source.get(), "security.selinux", context, sizeof(context));
+        if (contextLength <= 0) {
+            const int xattrError = contextLength == 0 ? EINVAL : errno;
+            close(fd);
+            unlink(tempPath);
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "build.prop snapshot selinux read skipped: path=%s error=%s",
+                                resolved, strerror(xattrError));
+            continue;
+        }
+        if (fsetxattr(fd, "security.selinux", context, static_cast<size_t>(contextLength), 0) != 0) {
+            const int xattrError = errno;
+            close(fd);
+            unlink(tempPath);
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "build.prop snapshot selinux label skipped: path=%s error=%s",
+                                resolved, strerror(xattrError));
+            continue;
+        }
+        const mode_t mode = static_cast<mode_t>(info.st_mode & 0644);
+        if (fchown(fd, info.st_uid, info.st_gid) != 0 || fchmod(fd, mode) != 0) {
+            error = errno;
+            close(fd);
+            unlink(tempPath);
+            break;
+        }
+        const timespec times[2] = {info.st_atim, info.st_mtim};
+        (void)futimens(fd, times);
+
+        const size_t index = (*outCount)++;
+        files[index] = {};
+        files[index].device = static_cast<uint64_t>(info.st_dev);
+        files[index].inode = static_cast<uint64_t>(info.st_ino);
+        files[index].size = static_cast<uint64_t>(rewrittenSize);
+        strcpy(files[index].path, resolved);
+        snapshots[index] = fd;
+        strcpy(temporary[index], tempPath);
+    }
+
+    free(replacements);
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
+
 bool processHasUid(pid_t pid, uid_t expected) {
     char path[80], line[256];
     snprintf(path, sizeof(path), "/proc/%d/status", pid);
@@ -649,6 +852,12 @@ void companionWork(int socket) {
         // No socket operations are required in the app after its SELinux
         // transition. The pre-authenticated shared page signals post entry;
         // kernel proc data and pidfd still determine identity and lifetime.
+        AreaFile buildPropFiles[kMaxBuildPropFiles]{};
+        int buildPropSnapshots[kMaxBuildPropFiles];
+        char buildPropTemporary[kMaxBuildPropFiles][128]{};
+        for (int& descriptor : buildPropSnapshots) descriptor = -1;
+        size_t buildPropCount = 0;
+        size_t buildPropMounted = 0;
         do {
             if (setns(ownNamespace.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
             entered = false;
@@ -675,6 +884,24 @@ void companionWork(int socket) {
             if (detachPropertyMountPropagation(reply.areas, reply.count) != 0) {
                 reply.error = errno; break;
             }
+            // Prepare and isolate readable build.prop targets in the final app
+            // namespace before installing any bind mounts so every covering
+            // mount is verified isolated with non-recursive MS_SLAVE first.
+            if (createBuildPropSnapshots(plan, buildPropFiles, buildPropSnapshots,
+                                         buildPropTemporary, &buildPropCount) != 0) {
+                reply.error = errno;
+                __android_log_print(ANDROID_LOG_ERROR, kTag, "build.prop snapshot prepare failed: error=%s",
+                                    strerror(reply.error));
+                break;
+            }
+            if (buildPropCount > 0 &&
+                detachBuildPropMountPropagation(buildPropFiles, buildPropCount) != 0) {
+                reply.error = errno;
+                __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                    "build.prop propagation detach failed: count=%zu error=%s",
+                                    buildPropCount, strerror(reply.error));
+                break;
+            }
             size_t failed = 0;
             if (bindReadOnlySnapshotSet(reply.areas, snapshots, reply.count, &failed) != 0) {
                 reply.error = errno;
@@ -683,16 +910,34 @@ void companionWork(int socket) {
                 break;
             }
             mounted = reply.count;
+            if (buildPropCount > 0) {
+                size_t failedBuildProp = 0;
+                if (bindReadOnlySnapshotSet(buildPropFiles, buildPropSnapshots, buildPropCount,
+                                            &failedBuildProp) != 0) {
+                    reply.error = errno;
+                    __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                        "build.prop mount failed: path=%s error=%s",
+                                        failedBuildProp < buildPropCount ? buildPropFiles[failedBuildProp].path : "<none>",
+                                        strerror(reply.error));
+                    break;
+                }
+                buildPropMounted = buildPropCount;
+            }
             if (!verifyOriginalAreas(plan)) { reply.error = ESTALE; break; }
         } while (false);
+        for (size_t i = 0; i < kMaxBuildPropFiles; ++i) {
+            if (buildPropTemporary[i][0]) unlink(buildPropTemporary[i]);
+            if (buildPropSnapshots[i] >= 0) close(buildPropSnapshots[i]);
+        }
         if (reply.error && entered) {
+            while (buildPropMounted > 0) umount2(buildPropFiles[--buildPropMounted].path, MNT_DETACH);
             while (mounted > 0) umount2(plan.areas[--mounted].file.path, MNT_DETACH);
         }
         __atomic_store_n(&shared.get()->error, reply.error, __ATOMIC_RELAXED);
         __atomic_store_n(&shared.get()->done, 1u, __ATOMIC_RELEASE);
         __android_log_print(reply.error ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, kTag,
-                            "companion post-specialize shared status: areas=%u status=%d uid=%d pidfd_bound=yes mode=%s",
-                            reply.count, reply.error, request.uid,
+                            "companion post-specialize shared status: areas=%u build_props=%zu status=%d uid=%d pidfd_bound=yes mode=%s",
+                            reply.count, buildPropMounted, reply.error, request.uid,
                             kViewMode == ViewMode::LocalManufacturer ? "local" : "relay");
     }
     // Temporary paths belong to the worker's original /dev, even if the app
@@ -992,6 +1237,141 @@ static bool verifyPolicy(const char* expected, const char* actual, bool preserve
     return strcmp(actual, expected) == 0;
 }
 
+bool expectedRewrittenBuildPropLive(const char* key, char* liveOut, size_t liveCapacity) {
+    if (!key || strncmp(key, "ro.", 3) != 0 || !liveOut || liveCapacity < PROP_VALUE_MAX) return false;
+    const prop_info* property = __system_property_find(key);
+    if (!property) return false;
+    bool isLong = false;
+    __system_property_read_callback(property, captureLongProperty, &isLong);
+    if (isLong) return false;
+    char live[PROP_VALUE_MAX]{};
+    const int length = __system_property_get(key, live);
+    if (length < 0 || static_cast<size_t>(length) >= liveCapacity) return false;
+    if (kViewMode == ViewMode::LocalManufacturer) {
+        if (strcmp(key, "ro.product.manufacturer") == 0) {
+            if (strcmp(kIdentity[3].hostValue, kIdentity[3].value) == 0 ||
+                strcmp(live, kIdentity[3].value) != 0) {
+                return false;
+            }
+            strcpy(liveOut, live);
+            return true;
+        }
+        if (strcmp(key, "ro.product.manufacturer_for_attestation") == 0 &&
+            !gLocalHostAttestManufacturerLong &&
+            strcmp(gLocalHostAttestManufacturer, kIdentity[3].value) != 0 &&
+            strcmp(live, kIdentity[3].value) == 0) {
+            strcpy(liveOut, live);
+            return true;
+        }
+        return false;
+    }
+    const auto* direct = directProperty(key);
+    const char* expected = direct ? direct->value : identityPropertyOverride(key);
+    if (!expected) return false;
+    if (direct && direct->value == direct->hostValue) return false;
+    if (!direct && expected[0] == '\0') return false;
+    const char* hostValue = direct ? direct->hostValue : nullptr;
+    if (!hostValue) {
+        const auto* field = identityFieldForProperty(key);
+        if (!field) return false;
+        hostValue = field->hostValue;
+    }
+    if (strcmp(hostValue, expected) == 0) return false;
+    if (strcmp(live, expected) != 0) return false;
+    strcpy(liveOut, live);
+    return true;
+}
+
+bool verifyBuildPropText(const char* path, const char* text, size_t size,
+                         unsigned* checked, unsigned* mismatches) {
+    if (!text || !checked || !mismatches) return false;
+    const char* cursor = text;
+    const char* const end = text + size;
+    unsigned localMismatches = 0;
+    while (cursor < end) {
+        const char* lineEnd = static_cast<const char*>(
+            memchr(cursor, '\n', static_cast<size_t>(end - cursor)));
+        const char* nextCursor = lineEnd ? lineEnd + 1 : end;
+        const char* contentEnd = lineEnd ? lineEnd : end;
+        if (contentEnd > cursor && contentEnd[-1] == '\r') --contentEnd;
+
+        const bool commentOrEmpty = buildPropLineIsCommentOrEmpty(cursor, contentEnd);
+        const char* blockEnd = nextCursor;
+        bool hadContinuation = false;
+        if (!commentOrEmpty && buildPropLineHasContinuation(cursor, contentEnd)) {
+            hadContinuation = true;
+            while (blockEnd < end) {
+                const char* contBegin = blockEnd;
+                const char* contLineEnd = static_cast<const char*>(
+                    memchr(contBegin, '\n', static_cast<size_t>(end - contBegin)));
+                const char* contNext = contLineEnd ? contLineEnd + 1 : end;
+                const char* contContentEnd = contLineEnd ? contLineEnd : end;
+                if (contContentEnd > contBegin && contContentEnd[-1] == '\r') --contContentEnd;
+                blockEnd = contNext;
+                if (!buildPropLineHasContinuation(contBegin, contContentEnd)) break;
+            }
+        }
+
+        BuildPropAssignment assignment{};
+        if (!commentOrEmpty && parseBuildPropAssignment(cursor, contentEnd, &assignment) &&
+            assignment.keyLength < 128) {
+            char key[128]{};
+            memcpy(key, assignment.keyBegin, assignment.keyLength);
+            char live[PROP_VALUE_MAX]{};
+            if (expectedRewrittenBuildPropLive(key, live, sizeof(live))) {
+                ++(*checked);
+                const size_t liveLength = strlen(live);
+                const bool matches = !hadContinuation && assignment.valueLength == liveLength &&
+                    memcmp(assignment.valueBegin, live, liveLength) == 0;
+                if (!matches) {
+                    ++(*mismatches);
+                    ++localMismatches;
+                    MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag,
+                                    "build.prop mismatch: path=%s key=%s runtime=%s",
+                                    path ? path : "<inline>", key, live);
+                }
+            }
+        }
+        cursor = blockEnd;
+    }
+    return localMismatches == 0;
+}
+
+bool verifyBuildPropFiles() {
+    struct SeenFile { uint64_t device; uint64_t inode; };
+    SeenFile seen[sizeof(kBuildPropPaths) / sizeof(kBuildPropPaths[0])]{};
+    size_t seenCount = 0;
+    unsigned readable = 0, checked = 0, mismatches = 0;
+    for (const char* candidate : kBuildPropPaths) {
+        Fd file(open(candidate, O_RDONLY | O_CLOEXEC));
+        if (file.get() < 0) continue;
+        struct stat info{};
+        if (fstat(file.get(), &info) != 0 || !S_ISREG(info.st_mode)) continue;
+        bool duplicate = false;
+        for (size_t i = 0; i < seenCount; ++i) {
+            if (seen[i].device == static_cast<uint64_t>(info.st_dev) &&
+                seen[i].inode == static_cast<uint64_t>(info.st_ino)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        if (seenCount < sizeof(seen) / sizeof(seen[0])) {
+            seen[seenCount++] = {static_cast<uint64_t>(info.st_dev), static_cast<uint64_t>(info.st_ino)};
+        }
+        if (info.st_size <= 0 || static_cast<uint64_t>(info.st_size) > kMaxBuildPropBytes) continue;
+        char* text = nullptr;
+        if (readRegularFileText(file.get(), static_cast<size_t>(info.st_size), &text) != 0) continue;
+        ++readable;
+        verifyBuildPropText(candidate, text, static_cast<size_t>(info.st_size), &checked, &mismatches);
+        free(text);
+    }
+    MASKCPU_APP_LOG(mismatches == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
+                    "build.prop view: readable=%u checked=%u mismatches=%u verified=%s",
+                    readable, checked, mismatches, mismatches == 0 ? "yes" : "no");
+    return mismatches == 0;
+}
+
 bool verifyPropertyView() {
     if (kViewMode == ViewMode::LocalManufacturer) {
         bool nativeOk = verifyNativeKey("ro.product.manufacturer", kIdentity[3].value);
@@ -1033,7 +1413,8 @@ bool verifyPropertyView() {
         MASKCPU_APP_LOG(childOk ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
                         "child local manufacturer=%s attest=%s verified=%s",
                         child, childAttest[0] ? childAttest : "<empty>", childOk ? "yes" : "no");
-        const bool complete = nativeOk && childOk;
+        const bool buildPropOk = verifyBuildPropFiles();
+        const bool complete = nativeOk && childOk && buildPropOk;
         MASKCPU_APP_LOG(complete ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
                         "local manufacturer native/child complete=%s", complete ? "yes" : "no");
         return complete;
@@ -1108,7 +1489,8 @@ bool verifyPropertyView() {
                     childOk ? "yes" : "not verified", childOk ? "yes" : "no");
     // Partition aliases and uncovered properties are reported for diagnosis, but
     // only the properties the policy actually claims decide completeness.
-    const bool complete = nativeOk && childOk;
+    const bool buildPropOk = verifyBuildPropFiles();
+    const bool complete = nativeOk && childOk && buildPropOk;
     MASKCPU_APP_LOG(complete ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
                     "native/child identity complete=%s alias_mismatches=%u (informational) "
                     "uncovered_partition_aliases=%u",
