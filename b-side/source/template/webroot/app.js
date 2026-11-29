@@ -1,6 +1,6 @@
-import {KEYS, LEVELS, parseConfig, validateConfig, serializeConfig, readCommand, parseSnapshot, saveCommand} from './relay-config.js?v=material-ui-6';
-import {applyAppearance, appearanceControls, bindAppearance, icon, installDialogGuard, parseProperties, pollWhenVisible, setText, text} from './ui-kit.js?v=material-ui-6';
-import {t, translatePage} from './i18n.js?v=material-ui-6';
+import {KEYS, LEVELS, parseConfig, validateConfig, serializeConfig, readCommand, parseSnapshot, saveCommand} from './relay-config.js?v=material-ui-7';
+import {applyAppearance, appearanceControls, bindAppearance, icon, installDialogGuard, parseProperties, pollWhenVisible, setText, text} from './ui-kit.js?v=material-ui-7';
+import {t, translatePage} from './i18n.js?v=material-ui-7';
 
 applyAppearance();
 translatePage();

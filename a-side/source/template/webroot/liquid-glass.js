@@ -12,7 +12,7 @@ export const LIQUID_GLASS_PARAMS = Object.freeze({scale: 88, bezel: 22, chroma: 
 // A pressed switch thumb is a small lens: a thin, sharp bezel that bends the
 // track colour at its rim without blurring it. The map must match the thumb,
 // so there is one filter per thumb size (`om-liquid-lens-<size>`).
-export const LIQUID_LENS_PARAMS = Object.freeze({scale: 14, bezel: 7, chroma: 3, blur: 0, saturate: 1.6, sizes: Object.freeze([20, 18])});
+export const LIQUID_LENS_PARAMS = Object.freeze({scale: 14, bezel: 7, chroma: 3, blur: 0, saturate: 1.6, sizes: Object.freeze([20])});
 
 // Signed-distance displacement map of a rounded rectangle. The centre stays
 // neutral (128); inside the bezel R/G point inwards with a convex falloff.

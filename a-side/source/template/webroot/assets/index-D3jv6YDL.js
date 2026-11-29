@@ -1326,11 +1326,17 @@ ommegaRebind("save-remote-config", async () => {
 
 
 // ── Ommega detector compatibility policy (target-compat.toml) ────────────────
+// DEPRECATED: positive key ID compatibility is an obsolete workaround and its
+// switch is no longer shown in Settings (OMMEGA_COMPAT_SETTING_SHOWN below).
+// The reader, writer and refresh code stay so an existing target-compat.toml
+// keeps parsing and the switch can be restored by flipping that constant; do
+// not build new features on it.
 // One global switch: every target app gets positive key ids, for clients that
 // treat a non-positive key id as "unspecified". It is off by default, so the
-// stock id distribution is kept until it is turned on in Settings.
+// stock id distribution is kept until it is turned on.
 // Applied by scripts/webui-patch.py to the prebuilt WebUI bundle.
 const OMMEGA_TARGET_COMPAT = "/data/adb/ommega/ommegadata/target-compat.toml";
+const OMMEGA_COMPAT_SETTING_SHOWN = false;
 let ommegaCompatEnabled = false, ommegaCompatSaving = false, ommegaCompatRevision = 0;
 let ommegaAppsBaseline = null;
 
@@ -1532,7 +1538,8 @@ async function ommegaInstallGlobalCompat() {
     status.textContent = "";
   } catch (error) { status.textContent = ommegaUiLocalize("读取失败 / Could not read settings") + ": " + error.message; }
 }
-if (typeof window !== "undefined") window.addEventListener("ommega-settings-ready", ommegaInstallGlobalCompat);
+// Deprecated setting: kept but not mounted (see the section header).
+if (OMMEGA_COMPAT_SETTING_SHOWN && typeof window !== "undefined") window.addEventListener("ommega-settings-ready", ommegaInstallGlobalCompat);
 
 // ── Ommega relay verdict (remote-health.json) ───────────────────────────────
 // The keymint daemon records the last relay verdict, but this prebuilt bundle

@@ -1769,3 +1769,13 @@ test("local device property controls and mode CSS are bundled", () => {
   const css = readFileSync(join(here, "../../../ui/shared/material-you.css"), "utf8");
   assert.match(css, /body:not\(\[data-om-relay-mode="local"\]\) \.om-local-only \{ display: none; \}/);
 });
+
+test("the deprecated positive key ID switch is not mounted in Settings", () => {
+  const ctx = loadGlue();
+  assert.equal(vm.runInContext("OMMEGA_COMPAT_SETTING_SHOWN", ctx), false);
+  const mounts = [...glue.matchAll(/^.*addEventListener\("ommega-settings-ready", ommegaInstallGlobalCompat\).*$/gm)].map(match => match[0]);
+  assert.equal(mounts.length, 1);
+  assert.match(mounts[0], /^if \(OMMEGA_COMPAT_SETTING_SHOWN && /, "the Settings mount must stay behind the deprecation switch");
+  // The reader stays for existing target-compat.toml files.
+  assert.equal(ctx.ommegaParseTargetCompat("[positive_key_id]\nenabled = true\n"), true);
+});

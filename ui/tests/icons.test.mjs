@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {icon, iconNames} from '../shared/icons.js';
 
-const designIcons = ['shield','shield-error','shield-alert','grid','apps','settings','link','chevron','back','more','arrow','refresh','moon','sun','cpu','key','clock','server','phone','battery','check','search','eye','palette','globe','sliders','lock','file','info','close','help'];
+const designIcons = ['shield','shield-error','shield-alert','grid','dashboard','apps','settings','link','chevron','back','more','arrow','refresh','moon','sun','cpu','key','clock','server','phone','battery','check','search','eye','palette','globe','sliders','lock','file','info','close','help'];
 
 test('the shared set carries every design glyph', () => {
   assert.deepEqual([...iconNames].sort(), [...designIcons].sort());
@@ -17,7 +17,9 @@ test('the shared set carries every design glyph', () => {
 });
 
 test('page-specific names resolve to the design glyphs', () => {
-  assert.match(icon('overview'), /<rect x="3.5"/);
+  assert.match(icon('overview'), /<rect x="3.5" y="3.5" width="7" height="9"/);
+  assert.notEqual(icon('overview'), icon('apps'), 'Overview and Apps need distinct glyphs');
+  assert.notEqual(icon('overview'), icon('grid'));
   assert.match(icon('apps'), /<rect x="3" y="3" width="8"/);
   assert.match(icon('settings'), /<circle cx="9" cy="7"/);
   assert.match(icon('arrow'), /M4 12h15/);
