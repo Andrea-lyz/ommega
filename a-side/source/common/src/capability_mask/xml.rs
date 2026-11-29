@@ -990,6 +990,7 @@ mod tests {
             Config {
                 strongbox: true,
                 device_id_attestation: false,
+                ..Config::default()
             },
         )
         .unwrap() else {
@@ -1159,6 +1160,7 @@ mod tests {
             Config {
                 strongbox: true,
                 device_id_attestation: false,
+                ..Config::default()
             },
         )
         .unwrap() else {
@@ -1180,6 +1182,7 @@ mod tests {
             Config {
                 strongbox: true,
                 device_id_attestation: false,
+                ..Config::default()
             },
         )
         .unwrap() else {
@@ -1196,6 +1199,7 @@ mod tests {
                 Config {
                     strongbox: false,
                     device_id_attestation: false,
+                    ..Config::default()
                 }
             )
             .unwrap(),
@@ -1244,6 +1248,7 @@ mod tests {
             Config {
                 strongbox: true,
                 device_id_attestation: false,
+                ..Config::default()
             },
         );
         assert_eq!(found.len(), 2);

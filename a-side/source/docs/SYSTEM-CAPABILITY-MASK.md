@@ -1,15 +1,21 @@
 # System capability mask
 
-The A-side Settings page has a **System capability mask** dialog. Its two switches
-independently hide `android.hardware.strongbox_keystore` and
-`android.software.device_id_attestation`. Both default to off. Enabling a switch
-hides that declaration for the whole system, including apps outside KeyMint's
-scope. The switches do not enable hardware that the device does not have.
+The A-side Settings page has a **System capability mask** dialog. Its two mask
+switches independently hide `android.hardware.strongbox_keystore` and
+`android.software.device_id_attestation`. Under **Mask StrongBox**, the
+sub-option **Also stop StrongBox HAL (experimental)** controls the ServiceManager
+registry layer. All three controls default to off, and the sub-option can be used
+only while **Mask StrongBox** is on. Enabling a mask switch hides that declaration
+for the whole system, including apps outside KeyMint's scope. The switches do not
+enable hardware that the device does not have.
 
 Save settings stores the policy atomically, verifies readback and displays a
 restart notice. Returning without saving discards the draft. Saving does not
 restart services or the device. The settings are independent of the CPU view,
-authentication policy and KeyMint scope.
+authentication policy and KeyMint scope. The sub-option is stored as
+`strongbox_hal_stop=true`; that key is written only when the sub-option is
+enabled, and a policy without it keeps the StrongBox HAL running. Changes take
+effect after the next restart.
 
 The Rust helper stores the policy in
 `/data/misc/keystore/ommega/data/system-capability-mask.conf`. At `post-fs-data`,
@@ -56,14 +62,18 @@ XML, the current ServiceManager registry, whether StrongBox VINTF declarations a
 still visible in the current mount view, unsupported or failed overlays, and a
 `meta-overlayfs` mount tree that was missing during preparation. They distinguish
 the saved policy from the mounted policy; an absent mount is reported explicitly.
+The status exposes the saved sub-option as `config.strongbox_hal_stop` and the
+current boot's snapshot as `hal_stop_active`; when they differ, the HAL stop
+change takes effect after the next restart.
 
 No LSPosed or Zygisk component is used by this feature. Vendor hard-coded feature
 answers may bypass `SystemConfig` and need firmware-specific validation. Read-only
 `ro.strongbox.*` system properties are left unchanged.
 
-When StrongBox masking is active in the current boot, Ommega aligns all four
-StrongBox surfaces while keeping `keystore2` startup and `ISharedSecret`
-negotiation intact:
+When StrongBox masking is active in the current boot, Ommega aligns the
+PackageManager, Keystore2 and VINTF surfaces—and, when the HAL stop sub-option is
+active, the ServiceManager registry—while keeping `keystore2` startup and
+`ISharedSecret` negotiation intact:
 
 1. **PackageManager / SystemConfig**: `android.hardware.strongbox_keystore` is
    removed globally via `ommega-capability-mask.xml` and OEM permissions overlays.
@@ -78,8 +88,14 @@ negotiation intact:
    When a direct feature query is unavailable, each runtime falls back to the
    mounted XML and then to the saved config, so the mask still applies inside
    processes that cannot read the module-mounted XML.
-3. **ServiceManager runtime registry**: during `service.sh`, an asynchronous
-   background pass waits for `sys.boot_completed=1`, then without a deadline for
+3. **ServiceManager runtime registry**: this layer runs only when **Also stop
+   StrongBox HAL (experimental)** was enabled at `post-fs-data` of the current
+   boot. `prepare` snapshots that decision for the boot. Otherwise `hal-watch`
+   does nothing, `hal-apply` records `hal_stop_disabled`, and the HAL keeps
+   running, so ServiceManager still lists StrongBox while the other mask layers
+   still apply. Enabling or disabling the sub-option changes this layer after the
+   next restart. When the snapshot is on, an asynchronous background pass during
+   `service.sh` waits for `sys.boot_completed=1`, then without a deadline for
    the first unlock of user 0 in this boot (`sys.user.0.ce_available=true`,
    reported as `waiting_unlock`), and then a brief settle window. The StrongBox
    HAL is therefore never stopped before the first credential unlock, which on
@@ -122,9 +138,10 @@ negotiation intact:
    from callers that see the module mount tree. Ommega never performs raw manual
    `mount --bind` calls into `/vendor` or `/odm`; apps whose root manager
    unmounts module overlays may still read the underlying partition XML files,
-   while still observing `android.hardware.strongbox_keystore = false`,
-   Keystore2 `HARDWARE_TYPE_UNAVAILABLE`, and no StrongBox entry in
-   `servicemanager`.
+   while still observing `android.hardware.strongbox_keystore = false` and
+   Keystore2 `HARDWARE_TYPE_UNAVAILABLE`. They observe no StrongBox entry in
+   `servicemanager` only while the HAL stop sub-option is active and its safety
+   checks have stopped the HAL.
 
 If `daemon-injector` restarts `keystore2` during a hot update (or recovers from
 an unexpected `keystore2` restart) while Ommega has stopped the vendor StrongBox
@@ -138,13 +155,13 @@ is stopped again; until then it keeps running. Uninstalling Ommega restores the
 vendor StrongBox HAL before restarting `keystore2`, and skips that restart when
 the restore fails.
 
-Stopping the HAL is the only way to remove its names from the registry that
-ordinary apps can read: `servicemanager` gates `listServices()` and
-`getServiceDebugInfo()` with a single `list` check, which platform policy grants
-to `untrusted_app_all`, and returns every registered name without per-name
-filtering.
+When the sub-option is active, stopping the HAL is the only way to remove its
+names from the registry that ordinary apps can read: `servicemanager` gates
+`listServices()` and `getServiceDebugInfo()` with a single `list` check, which
+platform policy grants to `untrusted_app_all`, and returns every registered name
+without per-name filtering.
 
-The stop has these platform side effects while the mask is active:
+The sub-option has these platform side effects while the HAL stop is active:
 
 - **`rkpd` periodic provisioning blocks.** Its daily `PeriodicProvisioner`
   (scheduled for network, charging and battery-not-low) enumerates every declared
@@ -168,7 +185,8 @@ The stop has these platform side effects while the mask is active:
   that instant.
 
 Validate NFC, secure-element readers and attestation of apps outside Ommega's
-scope on a disposable device before relying on the stop.
+scope on a disposable device before enabling the StrongBox HAL stop sub-option on
+a device you rely on.
 
 The mask does not change certificates or migrate existing keys. While the mask
 is active, keys already created for `SecurityLevel::STRONGBOX` are unusable:
@@ -176,9 +194,11 @@ is active, keys already created for `SecurityLevel::STRONGBOX` are unusable:
 `keystore2` behavior when the key's KeyMint instance is missing. The same keys
 work again after the mask is turned off and the device restarted.
 
-To restore the device's own declarations and StrongBox HAL, turn both switches
-off, save and restart A. Another enabled capability-mask module can still hide
-the same declarations; disable the standalone StrongBoxCapabilityMask LSP module
-when using these controls. Removing or disabling Ommega also removes all generated
-overlays on the next boot. This feature and its restart notice apply only to the
-A-side module.
+To restore the device's own declarations and StrongBox HAL, turn **Mask
+StrongBox** off, save and restart A; this also clears the HAL stop sub-option. To
+restore only the StrongBox HAL while keeping the other StrongBox mask layers,
+turn the sub-option off, save and restart A. Another enabled capability-mask
+module can still hide the same declarations; disable the standalone
+StrongBoxCapabilityMask LSP module when using these controls. Removing or
+disabling Ommega also removes all generated overlays on the next boot. This
+feature and its restart notice apply only to the A-side module.

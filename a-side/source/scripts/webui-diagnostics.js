@@ -697,6 +697,12 @@ async function ommegaDiagNativeProbe() {
         "StrongBox 深度隐藏：" + (verifiedStop ? "HAL 已停用" + svcTag : "无 StrongBox HAL") + " · VINTF 覆盖 " + vintfCount + " 项",
         "StrongBox deep mask: " + (verifiedStop ? "HAL stopped" + svcTag : "no StrongBox HAL") + " · " + vintfCount + " VINTF overlay(s)",
         "", "");
+    } else if (halState === "hal_stop_disabled") {
+      push(null,
+        "StrongBox HAL 停用未开启（ServiceManager 仍列出 StrongBox）",
+        "StrongBox HAL stop is off (ServiceManager still lists StrongBox)",
+        "可在「设置 → 系统能力屏蔽」开启“同时停用 StrongBox HAL”，重启后生效",
+        "Enable \"Also stop StrongBox HAL\" in Settings → System capability mask and restart");
     } else if (halState === "waiting_unlock") {
       push(null,
         "StrongBox HAL 等待首次解锁后停用" + svcTag,

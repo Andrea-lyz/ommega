@@ -3174,14 +3174,23 @@ let ommegaCapabilityBusy = false, ommegaCapabilitySaving = false, ommegaCapabili
 
 function ommegaCapabilityValidate(config) {
   if (!config || typeof config.strongbox !== "boolean" ||
-      typeof config.device_id_attestation !== "boolean") throw new Error("Invalid system capability settings");
+      typeof config.device_id_attestation !== "boolean" ||
+      config.strongbox_hal_stop !== undefined && typeof config.strongbox_hal_stop !== "boolean")
+    throw new Error("Invalid system capability settings");
   return config;
 }
 
+// The opt-in StrongBox HAL stop is written only when it applies, so policies
+// without it keep the original two-key format.
 function ommegaCapabilityText(config) {
   ommegaCapabilityValidate(config);
   return "version=1\nstrongbox=" + config.strongbox +
-    "\ndevice_id_attestation=" + config.device_id_attestation + "\n";
+    "\ndevice_id_attestation=" + config.device_id_attestation + "\n" +
+    (config.strongbox && config.strongbox_hal_stop ? "strongbox_hal_stop=true\n" : "");
+}
+
+function ommegaCapabilityNormalize(config) {
+  return {...config, strongbox_hal_stop: Boolean(config.strongbox && config.strongbox_hal_stop)};
 }
 
 function ommegaCapabilityCommand(command, payload = null) {
@@ -3201,6 +3210,7 @@ async function ommegaCapabilityRead() {
   if (Number(response.errno) !== 0) throw new Error(response.stderr || "Could not read system capability settings");
   const state = JSON.parse(response.stdout);
   ommegaCapabilityValidate(state.config);
+  state.config = ommegaCapabilityNormalize(state.config);
   if (state.mounted !== null) ommegaCapabilityValidate(state.mounted);
   if (state.original !== null && typeof state.original !== "string" ||
       state.mount_error !== null && typeof state.mount_error !== "string") throw new Error("Invalid system capability response");
@@ -3221,7 +3231,10 @@ function ommegaCapabilityRuntimeText(state) {
     if (hal && typeof hal === "object") {
       const svc = typeof hal.service === "string" && hal.service ? " (" + hal.service + ")" : "";
       const reason = typeof hal.reason === "string" && hal.reason ? ": " + hal.reason : "";
-      if (hal.state === "stopped" && hal.strongbox_registered === false) {
+      if (hal.state === "hal_stop_disabled") {
+        parts.push(ommegaUiLocalize(
+          "未开启 StrongBox HAL 停用，ServiceManager 仍可见 StrongBox 注册项 / StrongBox HAL stop is off; ServiceManager still lists StrongBox"));
+      } else if (hal.state === "stopped" && hal.strongbox_registered === false) {
         parts.push(ommegaUiLocalize(
           "StrongBox HAL 已停用" + svc + "，ServiceManager 无注册项 / StrongBox HAL stopped" + svc + "; not registered in ServiceManager"));
       } else if (hal.state === "not_present") {
@@ -3280,8 +3293,15 @@ function ommegaCapabilityRuntimeText(state) {
       }
     }
   } else if (state.config && state.config.strongbox) {
+    parts.push(state.config.strongbox_hal_stop
+      ? ommegaUiLocalize(
+        "StrongBox 的 VINTF 覆盖与 HAL 停用将在下次重启后生效 / StrongBox VINTF overlays and HAL stop take effect after the next restart")
+      : ommegaUiLocalize(
+        "StrongBox 的 VINTF 覆盖将在下次重启后生效 / StrongBox VINTF overlays take effect after the next restart"));
+  }
+  if (mountedStrongbox && state.config && state.config.strongbox_hal_stop !== Boolean(state.hal_stop_active)) {
     parts.push(ommegaUiLocalize(
-      "StrongBox 的 VINTF 覆盖与独立 HAL 停用将在下次重启后生效 / StrongBox VINTF overlays and isolated HAL stop take effect after the next restart"));
+      "HAL 停用设置的更改将在下次重启后生效 / The HAL stop change takes effect after the next restart"));
   }
   return parts.join(" · ");
 }
@@ -3297,6 +3317,12 @@ function ommegaCapabilitySync() {
   if (ommegaCapabilityDraft) {
     get("ommega-capability-strongbox").checked = ommegaCapabilityDraft.strongbox;
     get("ommega-capability-device-id").checked = ommegaCapabilityDraft.device_id_attestation;
+    const halStop = get("ommega-capability-strongbox-hal");
+    if (halStop) {
+      halStop.checked = Boolean(ommegaCapabilityDraft.strongbox && ommegaCapabilityDraft.strongbox_hal_stop);
+      // The sub-option applies only while StrongBox itself is masked.
+      if (!ommegaCapabilityDraft.strongbox) halStop.disabled = true;
+    }
   }
   if (ommegaCapabilityState) {
     const count = Number(ommegaCapabilityState.config.strongbox) + Number(ommegaCapabilityState.config.device_id_attestation);
@@ -3342,7 +3368,7 @@ async function ommegaCapabilityOpen() {
 
 async function ommegaCapabilitySave() {
   if (ommegaCapabilityBusy || !ommegaCapabilityState || !ommegaCapabilityDraft) return;
-  const config = {...ommegaCapabilityDraft};
+  const config = ommegaCapabilityNormalize(ommegaCapabilityDraft);
   ommegaCapabilityBusy = true; ommegaCapabilitySaving = true; ommegaCapabilitySync();
   ommegaCapabilityStatus(ommegaUiLocalize("正在保存… / Saving…"));
   try {
@@ -3370,8 +3396,9 @@ function ommegaInstallCapabilityMask() {
     '<button type="button" id="ommega-capability-open" class="action-row"><span class="row-icon">' + shield + '</span><span class="row-text"><strong>系统能力屏蔽 / System capability mask</strong><small id="ommega-capability-summary">正在读取… / Loading…</small></span>' + forward + '</button>' +
     '<dialog id="ommega-capability-dialog" class="ommega-auth-modal" aria-labelledby="ommega-capability-heading" aria-describedby="ommega-capability-note" data-om-return-focus="ommega-capability-open">' +
     '<header class="ommega-auth-toolbar"><button type="button" id="ommega-capability-back" class="om-button secondary">' + back + '<span>返回 / Back</span></button><h2 id="ommega-capability-heading">系统能力屏蔽 / System capability mask</h2></header>' +
-    '<div class="ommega-auth-policy-content"><p id="ommega-capability-note" class="ommega-auth-note">开启开关以隐藏对应能力声明，对所有应用生效。开启 StrongBox 屏蔽后，重启时还会覆盖对应 VINTF 清单并在安全校验通过后停用独立 StrongBox HAL。保存后需重启设备。 / Turn on a switch to hide that capability from all apps. Masking StrongBox also overlays its VINTF declarations and stops an isolated StrongBox HAL after boot when safety checks pass. Restart the device after saving.</p>' +
+    '<div class="ommega-auth-policy-content"><p id="ommega-capability-note" class="ommega-auth-note">开启开关以隐藏对应能力声明，对所有应用生效。开启 StrongBox 屏蔽后，重启时还会覆盖对应 VINTF 清单。保存后需重启设备。 / Turn on a switch to hide that capability from all apps. Masking StrongBox also overlays its VINTF declarations. Restart the device after saving.</p>' +
     '<label class="ommega-capability-row"><span><strong>屏蔽 StrongBox / Mask StrongBox</strong><small id="ommega-capability-strongbox-id" class="ommega-capability-id">android.hardware.strongbox_keystore</small></span><input type="checkbox" role="switch" class="ommega-capability-switch" id="ommega-capability-strongbox" aria-describedby="ommega-capability-strongbox-id"></label>' +
+    '<label class="ommega-capability-row"><span><strong>同时停用 StrongBox HAL（实验性） / Also stop StrongBox HAL (experimental)</strong><small id="ommega-capability-strongbox-hal-note" class="ommega-capability-id">本次开机首次解锁后，仅在安全校验通过时停用独立的 StrongBox HAL，使 ServiceManager 不再列出 StrongBox。rkpd 后台预取会挂起；Weaver 与 StrongBox 共用安全芯片的机型需自行验证 PIN 解锁。 / After the first unlock of each boot, stops an isolated StrongBox HAL only when safety checks pass, so ServiceManager no longer lists StrongBox. rkpd background prefetch stalls; on devices whose Weaver shares the secure element, verify PIN unlock yourself.</small></span><input type="checkbox" role="switch" class="ommega-capability-switch" id="ommega-capability-strongbox-hal" aria-describedby="ommega-capability-strongbox-hal-note"></label>' +
     '<label class="ommega-capability-row"><span><strong>屏蔽设备 ID 证明 / Mask device ID attestation</strong><small id="ommega-capability-device-id-name" class="ommega-capability-id">android.software.device_id_attestation</small></span><input type="checkbox" role="switch" class="ommega-capability-switch" id="ommega-capability-device-id" aria-describedby="ommega-capability-device-id-name"></label>' +
     '<p id="ommega-capability-mount-note" class="ommega-auth-note"></p>' +
     '<p id="ommega-capability-runtime-note" class="ommega-auth-note"></p>' +
@@ -3391,10 +3418,14 @@ function ommegaInstallCapabilityMask() {
     }
     get("ommega-capability-open").focus();
   });
-  for (const [id, key] of [["strongbox", "strongbox"], ["device-id", "device_id_attestation"]]) {
+  for (const [id, key] of [["strongbox", "strongbox"], ["device-id", "device_id_attestation"], ["strongbox-hal", "strongbox_hal_stop"]]) {
     get("ommega-capability-" + id).addEventListener("change", event => {
-      if (ommegaCapabilityDraft) ommegaCapabilityDraft[key] = event.target.checked;
+      if (ommegaCapabilityDraft) {
+        ommegaCapabilityDraft[key] = event.target.checked;
+        if (key === "strongbox" && !event.target.checked) ommegaCapabilityDraft.strongbox_hal_stop = false;
+      }
       ommegaCapabilityStatus(ommegaUiLocalize("设置尚未保存 / Settings not saved yet"));
+      ommegaCapabilitySync();
     });
   }
   document.addEventListener("ommega-app-changes", event => {
@@ -5331,6 +5362,12 @@ async function ommegaDiagNativeProbe() {
         "StrongBox 深度隐藏：" + (verifiedStop ? "HAL 已停用" + svcTag : "无 StrongBox HAL") + " · VINTF 覆盖 " + vintfCount + " 项",
         "StrongBox deep mask: " + (verifiedStop ? "HAL stopped" + svcTag : "no StrongBox HAL") + " · " + vintfCount + " VINTF overlay(s)",
         "", "");
+    } else if (halState === "hal_stop_disabled") {
+      push(null,
+        "StrongBox HAL 停用未开启（ServiceManager 仍列出 StrongBox）",
+        "StrongBox HAL stop is off (ServiceManager still lists StrongBox)",
+        "可在「设置 → 系统能力屏蔽」开启“同时停用 StrongBox HAL”，重启后生效",
+        "Enable \"Also stop StrongBox HAL\" in Settings → System capability mask and restart");
     } else if (halState === "waiting_unlock") {
       push(null,
         "StrongBox HAL 等待首次解锁后停用" + svcTag,

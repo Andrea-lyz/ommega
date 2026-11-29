@@ -45,6 +45,7 @@ const NEGOTIATION_PROOF_PATH: &str = "/data/adb/ommega/keystore-negotiation.proo
 const UNLOCK_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const USER0_CE_AVAILABLE_PROP: &str = "sys.user.0.ce_available";
 const STATUS_WAITING_UNLOCK: &str = "waiting_unlock";
+const STATUS_HAL_STOP_DISABLED: &str = "hal_stop_disabled";
 const METAMODULE_MNT_BASE: &str = "/data/adb/metamodule/mnt";
 const HAL_LOCK_PATH: &str = "/data/adb/ommega/.strongbox-hal.lock";
 const KEYSTORE2_BINARY: &str = "/system/bin/keystore2";
@@ -83,6 +84,8 @@ struct PrepareSummary {
     boot_id: String,
     strongbox: bool,
     device_id_attestation: bool,
+    /// Boot-time snapshot of the opt-in StrongBox HAL stop.
+    strongbox_hal_stop: bool,
     vintf_overlays: Vec<String>,
     permission_overlays: Vec<String>,
     layout: String,
@@ -623,6 +626,7 @@ fn prepare(module: &Path) -> Result<()> {
         boot_id,
         strongbox: config.strongbox,
         device_id_attestation: config.device_id_attestation,
+        strongbox_hal_stop: config.hal_stop_enabled(),
         vintf_overlays: outcome.vintf_overlays,
         permission_overlays: outcome.permission_overlays,
         layout: layout.as_str().to_string(),
@@ -1027,7 +1031,10 @@ fn watch_negotiation(pid: u32, sdk: u32, timeout: Duration) -> bool {
 /// rotate it out of the log buffers.
 fn hal_watch() -> Result<i32> {
     let boot_id = read_boot_id();
-    if boot_id.is_empty() || !read_prepare_summary_for_current_boot().is_some_and(|s| s.strongbox) {
+    if boot_id.is_empty()
+        || !read_prepare_summary_for_current_boot()
+            .is_some_and(|s| s.strongbox && s.strongbox_hal_stop)
+    {
         return Ok(EXIT_OK);
     }
     let start = Instant::now();
@@ -1128,6 +1135,25 @@ fn hal_apply(mode: ApplyMode) -> Result<i32> {
             }
             return Ok(EXIT_OK);
         }
+    }
+
+    // The HAL stop is opt-in and fixed for the boot by `prepare`.
+    if !read_prepare_summary_for_current_boot().is_some_and(|s| s.strongbox_hal_stop) {
+        if mode == ApplyMode::Resume {
+            return Ok(EXIT_OK);
+        }
+        let _lock = acquire_hal_lock()?;
+        if !read_hal_state_for_current_boot().is_some_and(|s| s.stopped_by_ommega) {
+            write_hal_state(&hal_state(
+                &boot_id,
+                "",
+                false,
+                STATUS_HAL_STOP_DISABLED,
+                false,
+                "StrongBox HAL stop is not enabled in System capability mask; keeping StrongBox HAL running",
+            ))?;
+        }
+        return Ok(EXIT_OK);
     }
 
     let mut proven_keystore = read_negotiation_proof();
@@ -1421,6 +1447,7 @@ fn build_status_json() -> Result<Value> {
     };
 
     let prepare_summary = read_prepare_summary_for_current_boot().unwrap_or_default();
+    let hal_stop_active = prepare_summary.strongbox && prepare_summary.strongbox_hal_stop;
     let visible_vintf = scan_visible_strongbox_vintf(Path::new("/"));
     let vintf_json = json!({
         "declared_on_disk": !visible_vintf.is_empty(),
@@ -1496,7 +1523,12 @@ fn build_status_json() -> Result<Value> {
 
     Ok(json!({
         "original": original,
-        "config": config_json(config),
+        "config": {
+            "strongbox": config.strongbox,
+            "device_id_attestation": config.device_id_attestation,
+            "strongbox_hal_stop": config.strongbox_hal_stop,
+        },
+        "hal_stop_active": hal_stop_active,
         "mounted": mounted_config,
         "mount_error": mount_error,
         "vintf": vintf_json,
@@ -1629,6 +1661,7 @@ mod tests {
         let enabled = Config {
             strongbox: true,
             device_id_attestation: false,
+            ..Config::default()
         };
         let outcome = write_module_tree(
             &module_root,

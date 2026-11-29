@@ -331,12 +331,13 @@ paths, navigation and SPL behavior are defined by this README,
   hidden; `TEE` rewrites the app's requests to TEE. Policies live in
   `target-security.toml` and are read live.
 - **System capability mask (A-side)**: enabling **Mask StrongBox** in Settings and
-  restarting A aligns all four layers—hiding `android.hardware.strongbox_keystore`,
-  rejecting StrongBox Keystore2 requests for all callers, overlaying `/vendor` and
-  `/odm` device VINTF manifests and OEM permissions XMLs to prune only StrongBox
-  entries, and stopping the vendor StrongBox HAL after `sys.boot_completed` only
-  when `keystore2` negotiation is confirmed and exclusive ownership of every
-  StrongBox registration is proven, so StrongBox disappears from `servicemanager`;
+  restarting A hides `android.hardware.strongbox_keystore`, rejects StrongBox
+  Keystore2 requests for all callers, and overlays `/vendor` and `/odm` device
+  VINTF manifests and OEM permissions XMLs to prune only StrongBox entries. The
+  vendor StrongBox HAL is stopped after `sys.boot_completed` only when the
+  sub-option **Also stop StrongBox HAL (experimental)**—off by default—is enabled,
+  `keystore2` negotiation is confirmed, and exclusive ownership of every StrongBox
+  registration is proven, so StrongBox disappears from `servicemanager`;
   `keystore2` restarts and uninstall restore the HAL first and are withheld when the
   restore cannot be verified. See
   [`SYSTEM-CAPABILITY-MASK.md`](a-side/source/docs/SYSTEM-CAPABILITY-MASK.md).
