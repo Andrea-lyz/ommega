@@ -12,7 +12,9 @@ use std::{
 };
 
 use anyhow::Result;
-use kmr_common::Error;
+use kmr_common::{
+    local_device_props::LocalDeviceProfile, local_device_props::PROFILE_VERSION, Error,
+};
 use kmr_ta::device::{RetrieveCertSigningInfo, SigningInfoSnapshot, SigningKeyType};
 use kmr_wire::keymint;
 use log::{debug, error, info, warn};
@@ -66,11 +68,23 @@ fn retire_stale_keybox_bound_entries(current_identity: [u8; 32]) {
     }
 }
 
+fn sync_local_device_profile(keybox: &KeyBox, allow_tee: bool) {
+    let profile = keybox
+        .local_manufacturer(allow_tee)
+        .map(|(manufacturer, source)| LocalDeviceProfile {
+            version: PROFILE_VERSION,
+            source: source.to_string(),
+            manufacturer,
+        });
+    crate::local_device_props::publish(profile);
+}
+
 fn install_keybox(
     new_keybox: KeyBox,
     retire_db_entries: bool,
     db_retirement_allowed: bool,
 ) -> bool {
+    sync_local_device_profile(&new_keybox, db_retirement_allowed);
     let new_identity = new_keybox.identity_digest();
     let changed = {
         let mut keybox = KEYBOX.write().unwrap();

@@ -103,5 +103,47 @@ int main() {
         assert(!maskcpu::patchProperties(bytes, sizeof(bytes), &patch, 1));
         assert(bytes[132] == first);
     }
+    assert(maskcpu::parseViewMode("local") == maskcpu::ViewMode::LocalManufacturer);
+    assert(maskcpu::parseViewMode("  local\r\n") == maskcpu::ViewMode::LocalManufacturer);
+    assert(maskcpu::parseViewMode("remote") == maskcpu::ViewMode::RelayFull);
+    assert(maskcpu::parseViewMode("\tremote\n") == maskcpu::ViewMode::RelayFull);
+    assert(maskcpu::parseViewMode(nullptr) == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("loca") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("localx") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("unknown") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("LOCAL") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("Remote") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("local\nremote") == maskcpu::ViewMode::None);
+    auto localText = [](const char* manufacturer) {
+        return std::string("version=1\nsource=keybox-strongbox.xml\nmanufacturer=") + manufacturer + "\n";
+    };
+    char manufacturer[92]{}, source[24]{};
+    {
+        auto text = localText("Google");
+        assert(maskcpu::parseLocalProfile(text.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+        assert(!strcmp(manufacturer, "Google") && !strcmp(source, "keybox-strongbox.xml"));
+    }
+    {
+        auto text = localText(limit.c_str());
+        assert(maskcpu::parseLocalProfile(text.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+        text = localText(oversized.c_str());
+        assert(!maskcpu::parseLocalProfile(text.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+    }
+    for (std::string bad : {
+        std::string("version=1\nsource=keybox.xml\n"),
+        std::string("version=2\nsource=keybox.xml\nmanufacturer=Google\n"),
+        std::string("version=1\nsource=other.xml\nmanufacturer=Google\n"),
+        std::string("version=1\nsource=keybox.xml\nmanufacturer=\n"),
+        std::string("version=1\nsource=keybox.xml\nmanufacturer=Google\nunknown=x\n"),
+        std::string("version=1\nsource=keybox.xml\nsource=keybox.xml\nmanufacturer=Google\n"),
+    }) {
+        assert(!maskcpu::parseLocalProfile(bad.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+    }
+    {
+        std::string text = "version=1\nsource=keybox.xml\nmanufacturer=Google\n";
+        assert(maskcpu::parseLocalProfile(text.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
+        assert(!strcmp(source, "keybox.xml"));
+    }
     puts("B identity v2 scope/profile and readonly-record contract checks passed");
 }

@@ -275,6 +275,22 @@ pub(crate) fn extract_subject(cert: &keymint::Certificate) -> Result<Vec<u8>, Er
     Ok(subject_data)
 }
 
+#[cfg(test)]
+pub(crate) fn attestation_manufacturer_for_test(cert_der: &[u8]) -> Option<Vec<u8>> {
+    let cert = <x509_cert::Certificate as Decode>::from_der(cert_der).ok()?;
+    let extensions = cert.tbs_certificate().extensions()?;
+    let extension = extensions
+        .iter()
+        .find(|extension| extension.extn_id == X509_ATTESTATION_EXTENSION_OID)?;
+    let attestation = AttestationExtension::from_der(extension.extn_value.as_bytes()).ok()?;
+    attestation
+        .hw_enforced
+        .ids
+        .manufacturer
+        .as_ref()
+        .map(|manufacturer| manufacturer.as_ref().to_vec())
+}
+
 /// Parse the root-of-trust from a certificate's Android attestation extension.
 /// Returns `Ok(None)` when the certificate carries no attestation extension
 /// (a non-attested key) or no root-of-trust record.

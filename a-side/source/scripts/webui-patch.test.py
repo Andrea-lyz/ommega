@@ -94,6 +94,16 @@ class WebuiPatchTests(unittest.TestCase):
         self.assertIn("./modern.js?v=" + digest, self.page.read_text(encoding="utf-8"))
         self.assert_check_unchanged(0)
 
+    def test_crlf_resource_cannot_publish_a_worktree_only_hash(self):
+        css = self.webroot / 'a-modern.css'
+        css.write_bytes(css.read_bytes().replace(b'\n', b'\r\n'))
+        self.assert_check_unchanged(1)
+        before = self.snapshot()
+        result = self.run_patch()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('LF line endings', result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
     def test_missing_shell_resource_fails_closed(self):
         (self.webroot / "a-modern.css").unlink()
         self.assert_check_unchanged(1)

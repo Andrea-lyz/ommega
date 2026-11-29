@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <android/log.h>
 #include <unistd.h>
+#include <sys/system_properties.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <limits.h>
@@ -56,13 +57,20 @@ public:
         if (clearException("PushLocalFrame") || frameResult != JNI_OK) {
             return;
         }
-        const bool javaVerified = replaceBuildIdentity();
+        const bool javaVerified = maskcpu::kViewMode == maskcpu::ViewMode::LocalManufacturer ?
+            replaceLocalManufacturerIdentity() : replaceBuildIdentity();
         env_->PopLocalFrame(nullptr);
         const bool propertiesVerified = maskcpu::verifyPropertyView();
         const bool complete = viewReady_ && javaVerified && propertiesVerified;
-        MASKCPU_APP_LOG(complete ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kLogTag,
-                        "package=%s B identity view complete=%s (no keygen/KeyMint self-test)",
-                        maskcpu::kTargetPackage, complete ? "yes" : "no");
+        if (maskcpu::kViewMode == maskcpu::ViewMode::LocalManufacturer) {
+            MASKCPU_APP_LOG(complete ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kLogTag,
+                            "package=%s local device-property view complete=%s manufacturer=%s (no keygen/KeyMint self-test)",
+                            maskcpu::kTargetPackage, complete ? "yes" : "no", maskcpu::kIdentity[3].value);
+        } else {
+            MASKCPU_APP_LOG(complete ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kLogTag,
+                            "package=%s B identity view complete=%s (no keygen/KeyMint self-test)",
+                            maskcpu::kTargetPackage, complete ? "yes" : "no");
+        }
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs*) override {
@@ -202,6 +210,53 @@ private:
             arrayEqual(static_cast<jobjectArray>(current), static_cast<jobjectArray>(field.after.l));
         if (current) env_->DeleteLocalRef(current);
         return same;
+    }
+
+    bool replaceLocalManufacturerIdentity() {
+        jclass build = env_->FindClass("android/os/Build");
+        if (clearException("find Build") || !build) return false;
+        PendingField fields[4]{};
+        size_t count = 0;
+        const char* manufacturer = maskcpu::kIdentity[3].value;
+        if (!manufacturer[0] ||
+            !queueField(fields, &count, build, maskcpu::kIdentity[3].build, 'S', manufacturer)) return false;
+        bool attestPropPresent = __system_property_find("ro.product.manufacturer_for_attestation") != nullptr;
+        bool queueAttest = attestPropPresent;
+        const char* attestValue = manufacturer;
+        if (!attestPropPresent) {
+            jfieldID id = env_->GetStaticFieldID(build, maskcpu::kIdentity[3].attestationBuild, "Ljava/lang/String;");
+            if (env_->ExceptionCheck() || !id) {
+                env_->ExceptionClear();
+            } else {
+                auto current = static_cast<jstring>(env_->GetStaticObjectField(build, id));
+                if (clearException("read MANUFACTURER_FOR_ATTESTATION")) return false;
+                if (current) {
+                    const char* text = env_->GetStringUTFChars(current, nullptr);
+                    if (clearException("read attestation manufacturer") || !text) return false;
+                    queueAttest = !maskcpu::emptyOrUnknown(text);
+                    env_->ReleaseStringUTFChars(current, text);
+                    env_->DeleteLocalRef(current);
+                }
+                attestValue = "";
+            }
+        }
+        if (queueAttest &&
+            !queueField(fields, &count, build, maskcpu::kIdentity[3].attestationBuild, 'S', attestValue, true)) return false;
+        for (size_t i = 0; i < count; ++i) {
+            writeField(fields[i], false);
+            if (clearException("write local manufacturer view") || !fieldMatches(fields[i]) ||
+                clearException("verify local manufacturer view")) {
+                for (size_t j = i + 1; j > 0; --j) {
+                    writeField(fields[j - 1], true);
+                    clearException("restore local manufacturer view");
+                }
+                return false;
+            }
+        }
+        MASKCPU_APP_LOG(ANDROID_LOG_INFO, kLogTag,
+                        "local Java view verified fields=%zu manufacturer=%s attest_prop_present=%s",
+                        count, manufacturer, attestPropPresent ? "yes" : "no");
+        return true;
     }
 
     bool replaceBuildIdentity() {

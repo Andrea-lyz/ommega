@@ -27,6 +27,37 @@ values use B's exact partition values rather than inventing a global tuple.
 Properties absent from A's property area remain absent; the identity five and
 ro.soc.model remain mandatory. No property records are inserted.
 
+
+## Local manufacturer mode
+
+In local relay mode the scoped view can use
+`local-device-props.conf` and `local-device-profile.conf` instead of the relay
+CPU/device snapshot. The local profile is published by KeyMint from the keybox
+RKP certificate and carries only a validated manufacturer. This mode changes
+only `ro.product.manufacturer`, the optional host-defined
+`ro.product.manufacturer_for_attestation`, and the corresponding Java Build
+manufacturer fields. All other native and Java identity, SoC, build, SPL and
+partition properties retain the host view. No absent native property is inserted;
+an absent native attestation-manufacturer property with a concrete Java override
+is cleared so Android Keystore falls back to Build.MANUFACTURER.
+
+The companion protocol carries the selected mode (`relay` or `local`). The
+`relay-mode` marker is strict: only exact lowercase `local` or `remote` selects
+a configuration family, and a missing, unreadable or unrecognized marker fails
+closed without fallback. `loadConfiguredView` rejects an active standalone
+module before reading either configuration family, and local startup requires
+the strict version-1 local profile. Tests cover the strict parser, two-property
+planning, Java rollback and optional older-field behavior while leaving the
+relay-full contract unchanged.
+
+The projected manufacturer is a display value only. It is never a source
+of provisioned attestation IDs: a requested manufacturer ID is checked against the
+provisioned ID for every caller, and a mismatch fails with CANNOT_ATTEST_IDS.
+The `companion post-specialize shared status` line only records an injection
+attempt; the final app-side record is the per-app `complete=yes/no` line, which
+requires debug logging and an app restart and is an in-app view self-check, not
+hardware attestation.
+
 ## Native and Java view
 
 The engine uses authenticated pre-specialize companion IPC, private mount

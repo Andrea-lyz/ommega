@@ -166,7 +166,8 @@ body.om-modern.om-dialog-open .floating-btn { opacity:0; pointer-events:none; tr
 .om-detail-actions { display:flex; justify-content:flex-end; padding:8px 17px 16px; }
 .om-modern.om-app-detail-ready .om-hidden-policy-launchers > h2,
 .om-modern.om-app-detail-ready .om-hidden-policy-launchers #ommega-auth-open,
-.om-modern.om-app-detail-ready .om-hidden-policy-launchers #ommega-cpu-open { display:none; }
+.om-modern.om-app-detail-ready .om-hidden-policy-launchers #ommega-cpu-open,
+.om-modern.om-app-detail-ready .om-hidden-policy-launchers #ommega-local-props-open { display:none; }
 .om-modern.om-app-detail-ready .om-hidden-policy-launchers { background:transparent; }
 
 /* Legacy Material dialogs now share the design sheet surface. Their own
@@ -540,3 +541,4 @@ body.om-modern::before { content:""; position:fixed; inset:0; z-index:-1; pointe
   .om-modern #ommega-capability-dialog .ommega-capability-switch:active:not(:disabled)::before, .om-refract .om-modern #ommega-capability-dialog .ommega-capability-switch:active:not(:disabled)::before { background-color:var(--om-surface); -webkit-backdrop-filter:none; backdrop-filter:none; }
   .om-modern .om-nav.om-liquid, .om-modern .om-nav.om-liquid-refract { background:var(--om-surface); -webkit-backdrop-filter:none; backdrop-filter:none; }
 }
+body:not([data-om-property-mode="local"]) .om-props-local, body:not([data-om-property-mode="remote"]) .om-props-remote { display: none; }

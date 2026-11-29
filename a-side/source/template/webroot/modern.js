@@ -5,7 +5,7 @@ import {installGlassLens, installLiquidGlass} from './liquid-glass.js?v=liquid-g
 
 if (typeof document !== 'undefined') {
   const style = document.createElement('link');
-  style.rel = 'stylesheet'; style.href = './auth-signing.css?v=capability-mask-1'; document.head.appendChild(style);
+  style.rel = 'stylesheet'; style.href = './auth-signing.css?v=local-device-props-1'; document.head.appendChild(style);
 }
 
 export function relayVerdict(health, now = Date.now()) {
@@ -288,6 +288,15 @@ export function bOnlineState(raw, deviceId) {
   if (!status.online_b_devices.every(device => device && typeof device.device_id === 'string')) return 'unknown';
   return status.online_b_devices.some(device => device && device.device_id === deviceId) ? 'online' : 'offline';
 }
+// Why a Server status reply cannot determine the B connection, or '' when
+// bOnlineState would not be 'unknown'. Never includes response body content.
+export function bStatusProblem(raw, deviceId) {
+  if (bOnlineState(raw, deviceId) !== 'unknown') return '';
+  const status = typeof raw === 'string' ? parseJson(raw) : raw;
+  if (!status) return text('Server 返回的不是有效 JSON','Server response is not valid JSON');
+  if (status.status !== 'ok') return `${text('Server 状态异常','Server reported a non-ok status')}${text('（',' (')}${String(status.status ?? '—')}${text('）',')')}`;
+  return text('Server 返回的设备列表格式无效','Server device list is malformed');
+}
 export function bBatterySnapshot(raw, deviceId, now = Date.now()) {
   const status = typeof raw === 'string' ? parseJson(raw) : raw;
   if (bOnlineState(status, deviceId) !== 'online') return null;
@@ -327,6 +336,10 @@ function setBadge(id, label, tone) {
  * B-device card for the material this device actually signs with.
  */
 function applyOverviewMode(mode) {
+  if (typeof document !== 'undefined' && document.body) {
+    if (mode === 'local' || mode === 'remote') document.body.dataset.omRelayMode = mode;
+    else delete document.body.dataset.omRelayMode;
+  }
   const local = mode === 'local';
   const deviceCard = document.getElementById('om-b-summary');
   const materialCard = document.getElementById('om-local-summary');
@@ -625,14 +638,27 @@ function renderBConnection() {
   badge.dataset.tone = failed || bOnline === 'offline' ? 'error' : bOnline === 'online' ? 'ok' : 'unknown';
   badge.title = text('根据 Server 最近收到的 B 端轮询判断。','Based on the server’s recent B-device polling.');
 }
+function bStatusError(reason, detail = '') {
+  let extra = String(detail || '').replace(/\s+/g, ' ').trim();
+  if (extra.length > 160) extra = extra.slice(0, 160) + '…';
+  return new Error(`${text('B 端连接','B connection')}${text('：',': ')}${reason}${extra ? `${text('（',' (')}${extra}${text('）',')')}` : ''}`);
+}
 async function readBConnection() {
   const configCommand = `ommega_status_config=/data/adb/ommega/ommegadata/config
-[ -r "$ommega_status_config" ] || exit 1
+[ -r "$ommega_status_config" ] || exit 3
 grep -iE '^[[:space:]]*(url|device_id|remote|tls_insecure|tls_skip_verify|insecure_tls|tls_pin_sha256)[[:space:]]*:' "$ommega_status_config"`;
+  const unreadable = message => {
+    bOnline = 'unknown'; renderBConnection(); renderBBattery(null);
+    throw message;
+  };
   const config = await execBStatus(configCommand);
   if (Number(config.errno) !== 0) {
     // The config could not be read at all: that is a failed read.
-    bOnline = 'unknown'; renderBConnection(); renderBBattery(null); return false;
+    const stderr = String(config.stderr || '').trim(), errno = Number(config.errno);
+    if (stderr) unreadable(bStatusError(text('无法读取中继配置','Could not read relay config'), stderr));
+    if (errno === 3) unreadable(bStatusError(text('中继配置文件不存在或不可读','Relay config file is missing or unreadable'), '/data/adb/ommega/ommegadata/config'));
+    if (errno === 1) unreadable(bStatusError(text('中继配置中没有 url / device_id 等字段','Relay config has no url / device_id fields')));
+    unreadable(bStatusError(text('无法读取中继配置','Could not read relay config'), `errno ${errno}`));
   }
   const settings = parseBStatusConfig(config.stdout);
   if (!settings) {
@@ -641,11 +667,11 @@ grep -iE '^[[:space:]]*(url|device_id|remote|tls_insecure|tls_skip_verify|insecu
     bOnline = 'unknown'; renderBConnection(); renderBBattery(null); return true;
   }
   if (settings.pin === null) {
-    bOnline = 'unknown'; renderBConnection(); renderBBattery(null); return false;
+    unreadable(bStatusError(text('tls_pin_sha256 格式无效','tls_pin_sha256 is invalid')));
   }
   // A pinned (self-signed) relay is checked by its key; busybox wget cannot pin.
   const curlTls = settings.pin ? `--insecure --pinnedpubkey '${settings.pin}'` : settings.insecure ? '--insecure' : '';
-  const wgetFetch = settings.pin ? 'exit 1' : `busybox wget -q -O - -T 5 ${settings.insecure ? '--no-check-certificate' : ''} "$ommega_status_url" | head -c 262145`;
+  const wgetFetch = settings.pin ? `{ echo 'busybox wget cannot verify tls_pin_sha256' >&2; exit 1; }` : `busybox wget -q -O - -T 5 ${settings.insecure ? '--no-check-certificate' : ''} "$ommega_status_url" | head -c 262145`;
   const bytes = new TextEncoder().encode(settings.url + '/api/status/');
   let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
   const encoded = btoa(binary);
@@ -654,14 +680,26 @@ if command -v curl >/dev/null 2>&1; then
   curl --silent --show-error --fail --connect-timeout 3 --max-time 5 ${curlTls} -- "$ommega_status_url" | head -c 262145
 elif command -v busybox >/dev/null 2>&1; then
   ${wgetFetch}
-else exit 1; fi`);
+else { echo 'neither curl nor busybox is available' >&2; exit 1; }; fi`);
   const current = await execBStatus(configCommand);
   const currentSettings = !current.errno && parseBStatusConfig(current.stdout);
-  const valid = !output.errno && output.stdout.length <= 262144 && JSON.stringify(currentSettings) === JSON.stringify(settings);
-  bOnline = valid ? bOnlineState(output.stdout, settings.deviceId) : 'unknown';
+  // curl is piped into head, so a curl failure reports errno 0 with empty
+  // stdout and curl's message in stderr.
+  if (Number(output.errno) !== 0 || !output.stdout) {
+    unreadable(bStatusError(text('无法连接 Server','Could not reach the server'), String(output.stderr || '').trim() || `errno ${Number(output.errno)}`));
+  }
+  if (output.stdout.length > 262144) {
+    unreadable(bStatusError(text('Server 响应过大','Server response is too large')));
+  }
+  if (JSON.stringify(currentSettings) !== JSON.stringify(settings)) {
+    unreadable(bStatusError(text('读取期间中继配置已变更，请重试','Relay config changed during the read; retry')));
+  }
+  const problem = bStatusProblem(output.stdout, settings.deviceId);
+  if (problem) unreadable(bStatusError(problem));
+  bOnline = bOnlineState(output.stdout, settings.deviceId);
   renderBConnection();
-  renderBBattery(valid ? bBatterySnapshot(output.stdout, settings.deviceId) : null);
-  return bOnline !== 'unknown';
+  renderBBattery(bBatterySnapshot(output.stdout, settings.deviceId));
+  return true;
 }
 function action(id, zh, en, detailZh, detailEn, image = 'chevron') {
   return `<button type="button" class="action-row" data-om-action="${id}"><span class="row-icon">${icon(image)}</span><span class="row-text"><strong>${text(zh,en)}</strong><small>${text(detailZh,detailEn)}</small></span>${icon('chevron')}</button>`;
@@ -1163,7 +1201,12 @@ export async function refreshAState(forced = false) {
   const errors = results.flatMap(result => result.status === 'rejected'
     ? [String(result.reason?.message || result.reason)] : result.value === false ? [text('部分状态无法读取，请重试。','Some status could not be read. Retry.')] : []);
   if (errors.length) {
-    setText('om-updated',`${text('刷新不完整','Refresh incomplete')} · ${[...new Set(errors)].join(' · ')}`);
+    const normalize = message => {
+      const flat = String(message).replace(/\s+/g, ' ').trim();
+      return flat.length > 200 ? flat.slice(0, 200) + '…' : flat;
+    };
+    const unique = [...new Set(errors.map(normalize))];
+    setText('om-updated',`${text('刷新不完整','Refresh incomplete')}\n${unique.map(error => '• ' + error).join('\n')}`);
     return false;
   }
   const notes = results.filter(result => result.status === 'fulfilled' && typeof result.value === 'string' && result.value).map(result => result.value);

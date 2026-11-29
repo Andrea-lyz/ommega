@@ -54,6 +54,48 @@ to processes started after it is enabled; restart the target application.
   devices without that partition) stay absent. The readonly area cannot gain
   entries, so they are reported and skipped rather than failing the view.
 
+
+## Local manufacturer mode
+
+When the daemon is in local mode, **Settings → App policies → Device properties**
+configures a separate local view in
+`/data/misc/keystore/ommega/data/local-device-props.conf`, using the same
+version/enabled/package scope format. The KeyMint daemon extracts the
+manufacturer from the RKP provisioning-information extension in the nearest
+keybox certificate to the root, preferring the StrongBox keybox and falling back
+to the TEE keybox only when that keybox is authoritative. It publishes the result
+as `/data/misc/keystore/ommega/data/local-device-profile.conf`.
+
+This local view is deliberately narrow. It projects only
+`ro.product.manufacturer` and, when the host already defines it,
+`ro.product.manufacturer_for_attestation`; Java `Build.MANUFACTURER` follows the
+same value. If the attestation-specific property is absent on the host it stays
+absent; if Java carries a concrete manufacturer override while the native
+property is absent, the Java override is cleared so Android Keystore falls back
+to `Build.MANUFACTURER`. Brand, model, device, product, SoC, SPL, fingerprints,
+partition aliases and unrelated properties are not modified.
+
+The projected manufacturer is a display value only. KeyMint never uses it for
+attestation: every caller, regardless of package, shared UID or keybox, is
+checked against the TA's provisioned manufacturer ID, and a mismatching
+requested ID fails with `CANNOT_ATTEST_IDS`. An unrequested manufacturer is not added to the certificate by this
+feature. A requested manufacturer that cannot be attested fails the request.
+
+Local and remote policy are strictly isolated by the `relay-mode` marker. A
+missing, unreadable or unrecognized marker disables the property view without
+fallback to either config family, and writes for the inactive mode are
+rejected. A missing or invalid keybox manufacturer makes enabling the view
+unavailable. An active standalone MaskCPU module is rejected in both modes.
+The local view applies to newly started scoped app processes; reopen the target
+app after saving.
+
+The `companion post-specialize shared status` line is not a final result: it
+only records that injection was attempted. Diagnostics treats the per-app
+`local device-property view complete=yes/no` / `B identity view complete=yes/no`
+line as the final app self-check, requires **Diagnostics → Enable debug
+logging** plus an app restart for those lines, and reports them as an in-app
+view self-check, never as hardware attestation.
+
 ## Self-check
 
 After the mount the companion compares the native and child tuples with the
@@ -86,8 +128,8 @@ MaskCPU : companion metadata reply: sent=yes areas=<n> patches=<n> reply_fds=0 s
 MaskCPU : companion post-specialize shared status: areas=<n> status=0 uid=<uid> pidfd_bound=yes
 ```
 
-The WebUI **Device property view** diagnostic reports success from the last
-line.
+These lines confirm only the companion stage; the app's final self-check
+is reported separately.
 
 Refusals are explicit. `experiment refused: ...` names the property and reason.
 An optional B property absent on the host is reported as

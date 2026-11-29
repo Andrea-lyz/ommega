@@ -32,6 +32,7 @@ pub mod consts;
 pub mod cpu_mask;
 pub mod crypto;
 pub mod keyblob;
+pub mod local_device_props;
 pub mod rpc;
 pub mod runtime;
 pub mod selinux;

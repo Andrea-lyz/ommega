@@ -13,6 +13,19 @@ impl device::RetrieveKeyMaterial for TestKeys {
     }
 }
 
+struct TestAttestIds;
+impl device::RetrieveAttestationIds for TestAttestIds {
+    fn get(&self) -> Result<crate::AttestationIdInfo, Error> {
+        Ok(crate::AttestationIdInfo {
+            manufacturer: b"OnePlus".to_vec(),
+            ..Default::default()
+        })
+    }
+    fn destroy_all(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 struct TestClock(std::sync::Arc<std::sync::atomic::AtomicI64>);
 impl crypto::MonotonicClock for TestClock {
     fn now(&self) -> crypto::MillisecondsSinceEpoch {
@@ -284,6 +297,46 @@ fn key_params(purpose: KeyPurpose) -> Vec<KeyParam> {
             ms_since_epoch: 2_000_000_000_000,
         }),
     ]
+}
+
+#[test]
+fn local_attestation_checks_provisioned_manufacturer_only() {
+    let mut ta = test_ta();
+    ta.dev.attest_ids = Some(Box::new(TestAttestIds));
+    let root = ta
+        .generate_key_default(&key_params(KeyPurpose::AttestKey), None)
+        .unwrap();
+    let issuer = AttestationKey {
+        key_blob: root.key_blob.clone(),
+        attest_key_params: vec![],
+        issuer_subject_name: cert::extract_subject(&root.certificate_chain[0]).unwrap(),
+    };
+    let mut params = key_params(KeyPurpose::Sign);
+    params.extend([
+        KeyParam::AttestationChallenge(b"challenge".to_vec()),
+        KeyParam::AttestationApplicationId(b"test-app".to_vec()),
+        KeyParam::AttestationIdManufacturer(b"Google".to_vec()),
+    ]);
+    assert!(matches!(
+        ta.generate_key_default(&params, Some(issuer.clone()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Hal(ErrorCode::CannotAttestIds, _)
+    ));
+    params.pop();
+    let omitted = ta
+        .generate_key_default(&params, Some(issuer.clone()))
+        .unwrap();
+    assert_eq!(
+        cert::attestation_manufacturer_for_test(&omitted.certificate_chain[0].encoded_certificate),
+        None
+    );
+    params.push(KeyParam::AttestationIdManufacturer(b"OnePlus".to_vec()));
+    let matched = ta.generate_key_default(&params, Some(issuer)).unwrap();
+    assert_eq!(
+        cert::attestation_manufacturer_for_test(&matched.certificate_chain[0].encoded_certificate),
+        Some(b"OnePlus".to_vec())
+    );
 }
 
 #[test]

@@ -31,7 +31,10 @@ BASELINE = "13b5f3989335c8cd2742c0ba143d180bf55fc7163f0fd36704366c1cda981c97"
 
 
 def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    data = path.read_bytes()
+    if b"\r\n" in data:
+        raise ValueError(f"Use LF line endings before hashing {path.name}")
+    return hashlib.sha256(data).hexdigest()
 
 
 def bundle_path() -> Path:

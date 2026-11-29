@@ -266,6 +266,71 @@ static void sharedRecordArea() {
     assert(!memcmp(&saved, &area[1], sizeof(saved)));
 }
 
+static void localPlanningPolicy() {
+    using namespace maskcpu;
+    mock::profile("2024-02-05", "2026-10-05");
+    memset(&kRuntimeProfile, 0, sizeof(kRuntimeProfile));
+    strcpy(kRuntimeProfile.values[3], "Google");
+    mock::put("ro.product.manufacturer", "OnePlus");
+    mock::put("ro.product.manufacturer_for_attestation", "OPPO");
+    mock::put("ro.product.brand", "OnePlus");
+    mock::put("ro.soc.model", "OnePlusSoc");
+    kViewMode = ViewMode::LocalManufacturer;
+    captureHostIdentity();
+    auto plan = std::make_unique<Plan>();
+    for (const char* name : {"ro.product.brand", "ro.soc.model", "ro.product.vendor.manufacturer"}) {
+        const auto* record = __system_property_find(name);
+        if (!record) continue;
+        PropertyContext context{plan.get(), record};
+        planProperty(&context, record->name, record->value, record->serial);
+    }
+    assert(!plan->error && plan->patches == 0 && plan->count == 0);
+    const auto* record = __system_property_find("ro.product.manufacturer");
+    PropertyContext context{plan.get(), record};
+    planProperty(&context, record->name, record->value, record->serial);
+    assert(plan->identityFound & (1u << 3));
+    const auto* attest = __system_property_find("ro.product.manufacturer_for_attestation");
+    auto attestPlan = std::make_unique<Plan>();
+    PropertyContext attestContext{attestPlan.get(), attest};
+    planProperty(&attestContext, attest->name, attest->value, attest->serial);
+    assert(attestPlan->localAttestManufacturerFound);
+    assert(attestPlan->skippedAliases == 0);
+    assert(attestPlan->error != 0 && attestPlan->error != EPROTO);
+    // Snapshot mapping is intentionally absent in memory-only mocks; selection
+    // itself is proven by identity bits and by non-manufacturer properties no-oping.
+    assert(!strcmp(kIdentity[3].hostValue, "OnePlus"));
+    assert(!strcmp(kIdentity[3].value, "Google"));
+    planProperty(&context, record->name, "UnexpectedHost", record->serial);
+    assert(plan->error == EPROTO);
+    kViewMode = ViewMode::RelayFull;
+}
+
+static void localJavaPolicy(bool attestPropPresent, bool oldAndroid) {
+    using namespace maskcpu;
+    mock::profile("2024-02-05", "2026-10-05");
+    memset(&kRuntimeProfile, 0, sizeof(kRuntimeProfile));
+    strcpy(kRuntimeProfile.values[3], "Google");
+    if (!attestPropPresent) mock::properties.erase("ro.product.manufacturer_for_attestation");
+    kViewMode = ViewMode::LocalManufacturer;
+    mock::java("2024-02-05", oldAndroid);
+    MaskCpuModule module;
+    module.onLoad(nullptr, &mock::env);
+    assert(module.replaceLocalManufacturerIdentity());
+    assert(mock::text("android/os/Build", "MANUFACTURER") == "Google");
+    if (attestPropPresent) {
+        assert(mock::text("android/os/Build", "MANUFACTURER_FOR_ATTESTATION") == "Google");
+    } else if (!oldAndroid) {
+        assert(mock::text("android/os/Build", "MANUFACTURER_FOR_ATTESTATION").empty());
+    }
+    const auto writes = mock::writes;
+    mock::java("2024-02-05", oldAndroid);
+    mock::failWrite = "MANUFACTURER";
+    assert(!module.replaceLocalManufacturerIdentity());
+    assert(mock::text("android/os/Build", "MANUFACTURER") == "A-cache");
+    (void)writes;
+    kViewMode = ViewMode::RelayFull;
+}
+
 int main() {
     nativePolicy("2024-02-05", "2026-10-05");
     nativePolicy("2026-10-05", "2024-02-05");
@@ -276,5 +341,9 @@ int main() {
     javaPolicy("2026-10-05", "2024-02-05", true);
     javaPolicy("", "2026-10-05", false);
     javaPolicy("2024-02-05", "", false);
+    localPlanningPolicy();
+    localJavaPolicy(true, false);
+    localJavaPolicy(false, false);
+    localJavaPolicy(false, true);
     puts("host SPL planning/directFound/native APIs/child-listing policy/Java transaction mocks passed");
 }
