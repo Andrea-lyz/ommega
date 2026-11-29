@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "property_storage.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -304,6 +309,285 @@ int remapSnapshots(const AreaFile* areas, const int* snapshots, size_t count) {
         return -1;
     }
     return remapped;
+}
+
+namespace {
+
+// Whitespace-separated token range inside a mountinfo line: [begin, end).
+struct MountInfoToken {
+    const char* begin;
+    const char* end;
+};
+
+MountInfoToken nextMountInfoToken(const char* cursor, const char* lineEnd) {
+    while (cursor < lineEnd && (*cursor == ' ' || *cursor == '\t')) ++cursor;
+    const char* begin = cursor;
+    while (cursor < lineEnd && *cursor != ' ' && *cursor != '\t') ++cursor;
+    return {begin, cursor};
+}
+
+bool tokenEquals(const MountInfoToken& token, const char* text) {
+    const size_t length = strlen(text);
+    return static_cast<size_t>(token.end - token.begin) == length &&
+           memcmp(token.begin, text, length) == 0;
+}
+
+// A shared peer-group token is exactly "shared:" followed by decimal digits.
+bool isSharedToken(const MountInfoToken& token) {
+    constexpr char prefix[] = "shared:";
+    constexpr size_t prefixLength = sizeof(prefix) - 1;
+    if (static_cast<size_t>(token.end - token.begin) <= prefixLength ||
+        memcmp(token.begin, prefix, prefixLength) != 0) {
+        return false;
+    }
+    for (const char* digit = token.begin + prefixLength; digit < token.end; ++digit) {
+        if (*digit < '0' || *digit > '9') return false;
+    }
+    return true;
+}
+
+bool coversTargetPath(const MountInfoToken& mountPoint, const char* targetPath) {
+    const size_t mountLength = static_cast<size_t>(mountPoint.end - mountPoint.begin);
+    if (mountLength == 1 && mountPoint.begin[0] == '/') return true;
+    if (strncmp(mountPoint.begin, targetPath, mountLength) != 0) return false;
+    return targetPath[mountLength] == '\0' || targetPath[mountLength] == '/';
+}
+
+bool isUnderDevMount(const char* mountPoint) {
+    return strcmp(mountPoint, "/dev") == 0 || strncmp(mountPoint, "/dev/", 5) == 0;
+}
+
+}  // namespace
+
+MountPropagationCheck inspectCoveringMountPropagation(const char* mountInfoText,
+                                                      const char* targetPath,
+                                                      char* coveringMountPoint,
+                                                      size_t capacity) {
+    if (coveringMountPoint != nullptr && capacity > 0) coveringMountPoint[0] = '\0';
+    if (mountInfoText == nullptr || targetPath == nullptr || targetPath[0] != '/' ||
+        coveringMountPoint == nullptr || capacity == 0) {
+        return MountPropagationCheck::MissingOrBad;
+    }
+
+    size_t bestLength = 0;
+    bool bestShared = false;
+    bool found = false;
+    const char* bestBegin = nullptr;
+
+    const char* cursor = mountInfoText;
+    while (*cursor != '\0') {
+        const char* lineEnd = cursor;
+        while (*lineEnd != '\0' && *lineEnd != '\n') ++lineEnd;
+        const char* contentEnd = lineEnd;
+        if (contentEnd > cursor && contentEnd[-1] == '\r') --contentEnd;
+
+        if (contentEnd > cursor) {
+            // Six mandatory fields, then optional propagation tags, then "-"
+            // and at least fs_type, source and super options.
+            MountInfoToken fields[6];
+            const char* position = cursor;
+            bool malformed = false;
+            for (auto& field : fields) {
+                field = nextMountInfoToken(position, contentEnd);
+                position = field.end;
+                if (field.begin == field.end) { malformed = true; break; }
+            }
+            bool shared = false;
+            bool separator = false;
+            size_t trailing = 0;
+            if (!malformed) {
+                while (position < contentEnd) {
+                    const MountInfoToken token = nextMountInfoToken(position, contentEnd);
+                    position = token.end;
+                    if (token.begin == token.end) break;
+                    if (!separator) {
+                        if (tokenEquals(token, "-")) {
+                            separator = true;
+                        } else if (isSharedToken(token)) {
+                            shared = true;
+                        }
+                    } else {
+                        ++trailing;
+                    }
+                }
+                if (!separator || trailing < 3) malformed = true;
+            }
+            if (malformed) return MountPropagationCheck::MissingOrBad;
+
+            const MountInfoToken& mountPoint = fields[4];
+            const size_t mountLength = static_cast<size_t>(mountPoint.end - mountPoint.begin);
+            if (coversTargetPath(mountPoint, targetPath) && mountLength >= bestLength) {
+                found = true;
+                bestLength = mountLength;
+                bestBegin = mountPoint.begin;
+                bestShared = shared;
+            }
+        }
+
+        cursor = *lineEnd == '\n' ? lineEnd + 1 : lineEnd;
+    }
+
+    if (!found || bestLength >= capacity) return MountPropagationCheck::MissingOrBad;
+    memcpy(coveringMountPoint, bestBegin, bestLength);
+    coveringMountPoint[bestLength] = '\0';
+    return bestShared ? MountPropagationCheck::Shared : MountPropagationCheck::Isolated;
+}
+
+namespace {
+
+constexpr size_t kMountInfoLimit = 8u * 1024u * 1024u;
+
+void freeMountInfo(char* buffer) { free(buffer); }
+
+// Reads mountinfo fully into a heap buffer; nullptr on error with errno set.
+char* readMountInfo() {
+    FILE* source = fopen("/proc/self/mountinfo", "re");
+    if (source == nullptr) return nullptr;
+    size_t capacity = 64u * 1024u, length = 0;
+    char* buffer = static_cast<char*>(malloc(capacity));
+    if (buffer == nullptr) {
+        fclose(source);
+        errno = ENOMEM;
+        return nullptr;
+    }
+    int error = 0;
+    for (;;) {
+        if (length + 4096 + 1 > capacity) {
+            if (capacity >= kMountInfoLimit) { error = EFBIG; break; }
+            capacity = capacity * 2 > kMountInfoLimit ? kMountInfoLimit : capacity * 2;
+            char* grown = static_cast<char*>(realloc(buffer, capacity));
+            if (grown == nullptr) { error = ENOMEM; break; }
+            buffer = grown;
+        }
+        const size_t chunk = fread(buffer + length, 1, capacity - length - 1, source);
+        length += chunk;
+        if (chunk == 0) {
+            if (ferror(source)) error = EIO;
+            break;
+        }
+    }
+    fclose(source);
+    if (error != 0 || length + 1 >= kMountInfoLimit) {
+        free(buffer);
+        errno = error != 0 ? error : EFBIG;
+        return nullptr;
+    }
+    buffer[length] = '\0';
+    return buffer;
+}
+
+int detachOneMount(const char* mountInfo, const char* targetPath, char* covering,
+                   size_t coveringCapacity) {
+    const MountPropagationCheck check =
+        inspectCoveringMountPropagation(mountInfo, targetPath, covering, coveringCapacity);
+    if (check == MountPropagationCheck::MissingOrBad || !isUnderDevMount(covering)) {
+        errno = EPERM;
+        return -1;
+    }
+    if (strcmp(covering, "/dev") != 0 &&
+        mount(nullptr, covering, nullptr, MS_SLAVE, nullptr) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+}  // namespace
+
+// Non-recursive MS_SLAVE detaches only the mountpoints the property binds
+// touch: propagation can never reach the host or sibling namespaces, while the
+// master peer-group tags of /dev and unrelated /dev/* submounts survive.
+int detachPropertyMountPropagation(const AreaFile* areas, size_t count) {
+    if (count > kMaxAreas || (count != 0 && areas == nullptr)) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!isPropertyAreaPath(areas[i].path)) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+
+    char* mountInfo = readMountInfo();
+    if (mountInfo == nullptr) return -1;
+
+    int error = 0;
+    char covering[512];
+    char propertiesCovering[512];
+    propertiesCovering[0] = '\0';
+    do {
+        // The /dev mount itself must be the covering mount; a missing or
+        // nested mount means the namespace layout is not what binds expect.
+        const MountPropagationCheck devCheck =
+            inspectCoveringMountPropagation(mountInfo, "/dev", covering, sizeof(covering));
+        if (devCheck == MountPropagationCheck::MissingOrBad || strcmp(covering, "/dev") != 0) {
+            error = ENOENT;
+            break;
+        }
+        if (mount(nullptr, "/dev", nullptr, MS_SLAVE, nullptr) != 0) {
+            error = errno;
+            break;
+        }
+        if (detachOneMount(mountInfo, "/dev/__properties__", propertiesCovering,
+                           sizeof(propertiesCovering)) != 0) {
+            error = errno;
+            break;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            char areaCovering[512];
+            const MountPropagationCheck areaCheck = inspectCoveringMountPropagation(
+                mountInfo, areas[i].path, areaCovering, sizeof(areaCovering));
+            if (areaCheck == MountPropagationCheck::MissingOrBad || !isUnderDevMount(areaCovering)) {
+                error = EPERM;
+                break;
+            }
+            if (strcmp(areaCovering, "/dev") != 0 &&
+                strcmp(areaCovering, propertiesCovering) != 0 &&
+                mount(nullptr, areaCovering, nullptr, MS_SLAVE, nullptr) != 0) {
+                error = errno;
+                break;
+            }
+        }
+        if (error != 0) break;
+    } while (false);
+    freeMountInfo(mountInfo);
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+
+    // Fail closed: re-read the live table and require every covering mount to
+    // be isolated before any bind is attempted.
+    mountInfo = readMountInfo();
+    if (mountInfo == nullptr) return -1;
+    do {
+        if (inspectCoveringMountPropagation(mountInfo, "/dev", covering, sizeof(covering)) !=
+                MountPropagationCheck::Isolated ||
+            strcmp(covering, "/dev") != 0) {
+            error = EPERM;
+            break;
+        }
+        if (inspectCoveringMountPropagation(mountInfo, "/dev/__properties__", covering,
+                                            sizeof(covering)) != MountPropagationCheck::Isolated ||
+            !isUnderDevMount(covering)) {
+            error = EPERM;
+            break;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (inspectCoveringMountPropagation(mountInfo, areas[i].path, covering,
+                                                sizeof(covering)) != MountPropagationCheck::Isolated ||
+                !isUnderDevMount(covering)) {
+                error = EPERM;
+                break;
+            }
+        }
+    } while (false);
+    freeMountInfo(mountInfo);
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+    return 0;
 }
 
 }  // namespace maskcpu

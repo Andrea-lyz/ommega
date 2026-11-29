@@ -603,8 +603,10 @@ void companionWork(int socket) {
         if (reply.error) break;
         if (setns(targetNamespace.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
         entered = true;
-        // /dev is shared on stock ColorOS. Detach propagation before any bind.
-        if (mount(nullptr, "/dev", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+        // Detach propagation on /dev (and any property submount) with
+        // non-recursive MS_SLAVE so bind mounts stay local without stripping
+        // master peer-group tags from /dev or unrelated /dev/* submounts.
+        if (detachPropertyMountPropagation(reply.areas, plan.count) != 0) {
             reply.error = errno; break;
         }
         for (; mounted < plan.count; ++mounted) {
@@ -670,7 +672,7 @@ void companionWork(int socket) {
             if (poll(&lifetime, 1, 0) != 0) { reply.error = ESRCH; break; }
             if (setns(finalNamespace.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
             entered = true;
-            if (mount(nullptr, "/dev", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+            if (detachPropertyMountPropagation(reply.areas, reply.count) != 0) {
                 reply.error = errno; break;
             }
             size_t failed = 0;
