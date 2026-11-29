@@ -88,6 +88,7 @@ rm -f "$STATE_DIR/soterta-watchdog.pid"
 [ "$_restart_keystore" -eq 1 ] && rm -f "$STATE_DIR/strongbox-hal.state"
 rm -f "$STATE_DIR/.strongbox-hal.lock"
 rm -f "$STATE_DIR/capability-prepare.json"
+rm -f "$STATE_DIR/keystore-negotiation.proof"
 
 # ---------------------------------------------------------------------------
 # 4. WebUI temp files

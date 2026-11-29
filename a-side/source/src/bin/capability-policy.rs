@@ -37,6 +37,9 @@ const HAL_STOP_TIMEOUT: Duration = Duration::from_secs(6);
 const HAL_START_TIMEOUT: Duration = Duration::from_secs(8);
 const HAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const LOGCAT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `hal-watch` follows keystore2's log for negotiation evidence.
+const WATCH_TIMEOUT: Duration = Duration::from_secs(120);
+const NEGOTIATION_PROOF_PATH: &str = "/data/adb/ommega/keystore-negotiation.proof";
 const UNLOCK_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const USER0_CE_AVAILABLE_PROP: &str = "sys.user.0.ce_available";
 const STATUS_WAITING_UNLOCK: &str = "waiting_unlock";
@@ -563,6 +566,13 @@ fn clear_stale_runtime_state(boot_id: &str) {
     if !summary_current {
         let _ = fs::remove_file(PREPARE_SUMMARY_PATH);
     }
+    let proof_current = fs::read_to_string(NEGOTIATION_PROOF_PATH)
+        .ok()
+        .and_then(|text| parse_negotiation_proof(&text, boot_id))
+        .is_some();
+    if !proof_current {
+        let _ = fs::remove_file(NEGOTIATION_PROOF_PATH);
+    }
 }
 
 fn prepare(module: &Path) -> Result<()> {
@@ -860,45 +870,198 @@ fn current_keystore_pid() -> Option<u32> {
     pids.next().is_none().then_some(pid)
 }
 
-/// `log` is the main-buffer output of one keystore2 process. Negotiation is
+/// Incremental scan of one keystore2 process's main-buffer log. Negotiation is
 /// complete only after `perform_shared_secret_negotiation()` logged success
 /// and, on Android 16+, `transfer_root_of_trust()` reached a terminal message,
 /// because that step may still call StrongBox.
-fn negotiation_completed_in_log(log: &str, sdk: u32) -> bool {
-    let Some(index) = log.find(NEGOTIATION_DONE_MARKER) else {
-        return false;
-    };
-    if sdk < ROT_TRANSFER_MIN_SDK {
-        return true;
+#[derive(Default)]
+struct NegotiationScanner {
+    negotiated: bool,
+    rot_done: bool,
+}
+
+impl NegotiationScanner {
+    fn feed(&mut self, line: &str) {
+        if !self.negotiated {
+            self.negotiated = line.contains(NEGOTIATION_DONE_MARKER);
+            return;
+        }
+        if ROT_TRANSFER_DONE_MARKERS
+            .iter()
+            .any(|marker| line.contains(marker))
+        {
+            self.rot_done = true;
+        }
     }
-    let after = &log[index..];
-    ROT_TRANSFER_DONE_MARKERS
-        .iter()
-        .any(|marker| after.contains(marker))
+
+    fn complete(&self, sdk: u32) -> bool {
+        self.negotiated && (sdk < ROT_TRANSFER_MIN_SDK || self.rot_done)
+    }
+}
+
+fn negotiation_completed_in_log(log: &str, sdk: u32) -> bool {
+    let mut scanner = NegotiationScanner::default();
+    for line in log.lines() {
+        scanner.feed(line);
+    }
+    scanner.complete(sdk)
+}
+
+fn read_sdk() -> u32 {
+    read_prop("ro.build.version.sdk")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(u32::MAX)
 }
 
 fn keystore_negotiation_done(pid: u32) -> bool {
-    let sdk = read_prop("ro.build.version.sdk")
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(u32::MAX);
     let pid_arg = format!("--pid={pid}");
     run_bounded(
         "/system/bin/logcat",
         &["-d", "-b", "main", "-v", "brief", &pid_arg],
         LOGCAT_TIMEOUT,
     )
-    .is_some_and(|log| negotiation_completed_in_log(&log, sdk))
+    .is_some_and(|log| negotiation_completed_in_log(&log, read_sdk()))
+}
+
+fn format_negotiation_proof(boot_id: &str, pid: u32) -> String {
+    format!("version=1\nboot_id={boot_id}\nkeystore_pid={pid}\n")
+}
+
+/// The keystore2 PID recorded by `hal-watch` for `boot_id`, if any.
+fn parse_negotiation_proof(text: &str, boot_id: &str) -> Option<u32> {
+    if boot_id.is_empty() || text.len() > 256 {
+        return None;
+    }
+    let mut version = false;
+    let mut proof_boot = None;
+    let mut pid = None;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match line.split_once('=')? {
+            ("version", "1") => version = true,
+            ("boot_id", value) => proof_boot = Some(value),
+            ("keystore_pid", value) => pid = value.parse::<u32>().ok().filter(|p| *p > 0),
+            _ => return None,
+        }
+    }
+    (version && proof_boot == Some(boot_id))
+        .then_some(pid)
+        .flatten()
+}
+
+fn read_negotiation_proof() -> Option<u32> {
+    let text = fs::read_to_string(NEGOTIATION_PROOF_PATH).ok()?;
+    parse_negotiation_proof(&text, &read_boot_id())
+}
+
+/// Negotiation evidence for some keystore2 process: the cached PID, the
+/// `hal-watch` record, or a fresh scan of the running keystore2's log.
+fn negotiation_proof_now(cached: Option<u32>) -> Option<u32> {
+    cached
+        .or_else(read_negotiation_proof)
+        .or_else(|| current_keystore_pid().filter(|pid| keystore_negotiation_done(*pid)))
+}
+
+/// Follow one keystore2 process's log as it is written, bounded by `timeout`.
+/// Only the `logcat` client is ever terminated.
+fn watch_negotiation(pid: u32, sdk: u32, timeout: Duration) -> bool {
+    use std::io::BufRead;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let pid_arg = format!("--pid={pid}");
+    let Ok(mut child) = Command::new("/system/bin/logcat")
+        .args(["-b", "main", "-v", "brief", &pid_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let (tx, rx) = channel::<String>();
+    let reader = thread::spawn(move || {
+        let mut input = std::io::BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match input.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut scanner = NegotiationScanner::default();
+    let mut done = false;
+    while !done {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                scanner.feed(&line);
+                done = scanner.complete(sdk);
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    done
+}
+
+/// Launched in the background from `post-fs-data.sh`, seconds after keystore2
+/// started, so negotiation evidence is read before boot-time log volume can
+/// rotate it out of the main buffer.
+fn hal_watch() -> Result<i32> {
+    let boot_id = read_boot_id();
+    if boot_id.is_empty() || !read_prepare_summary_for_current_boot().is_some_and(|s| s.strongbox) {
+        return Ok(EXIT_OK);
+    }
+    let start = Instant::now();
+    let pid = loop {
+        if let Some(pid) = current_keystore_pid() {
+            break pid;
+        }
+        if start.elapsed() >= WATCH_TIMEOUT {
+            return Ok(EXIT_DEFERRED);
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+    if read_negotiation_proof() == Some(pid) {
+        return Ok(EXIT_OK);
+    }
+    let left = WATCH_TIMEOUT.saturating_sub(start.elapsed());
+    if !watch_negotiation(pid, read_sdk(), left) {
+        return Ok(EXIT_DEFERRED);
+    }
+    atomic_replace_preserving_metadata(
+        Path::new(NEGOTIATION_PROOF_PATH),
+        format_negotiation_proof(&boot_id, pid).as_bytes(),
+        0o644,
+        0,
+        0,
+    )
+    .context("record keystore2 negotiation evidence")?;
+    Ok(EXIT_OK)
 }
 
 /// Wait for `sys.boot_completed=1` while capturing negotiation evidence for
 /// the running keystore2 early, before its startup logs can rotate out.
-fn wait_for_boot_completed_with_proof() -> (bool, Option<u32>) {
+fn wait_for_boot_completed_with_proof(mut proven: Option<u32>) -> (bool, Option<u32>) {
     let start = Instant::now();
-    let mut proven = None;
     loop {
-        if proven.is_none() {
-            proven = current_keystore_pid().filter(|pid| keystore_negotiation_done(*pid));
-        }
+        proven = negotiation_proof_now(proven);
         let booted = read_prop("sys.boot_completed").as_deref() == Some("1");
         if booted || start.elapsed() >= BOOT_WAIT_TIMEOUT {
             return (booted, proven);
@@ -918,9 +1081,7 @@ fn user0_unlocked_once() -> bool {
 /// unlock. Keeps collecting negotiation evidence while waiting.
 fn wait_for_first_unlock(mut proven: Option<u32>) -> Option<u32> {
     loop {
-        if proven.is_none() {
-            proven = current_keystore_pid().filter(|pid| keystore_negotiation_done(*pid));
-        }
+        proven = negotiation_proof_now(proven);
         if user0_unlocked_once() {
             return proven;
         }
@@ -967,9 +1128,9 @@ fn hal_apply(mode: ApplyMode) -> Result<i32> {
         }
     }
 
-    let mut proven_keystore = None;
+    let mut proven_keystore = read_negotiation_proof();
     if mode == ApplyMode::Boot {
-        let (booted, proof) = wait_for_boot_completed_with_proof();
+        let (booted, proof) = wait_for_boot_completed_with_proof(proven_keystore);
         if !booted {
             let _lock = acquire_hal_lock()?;
             write_hal_state(&hal_state(
@@ -1024,8 +1185,11 @@ fn hal_apply(mode: ApplyMode) -> Result<i32> {
         .map(|s| s.service.clone())
         .unwrap_or_default();
 
-    let keystore_negotiated = current_keystore_pid()
-        .is_some_and(|pid| proven_keystore == Some(pid) || keystore_negotiation_done(pid));
+    let keystore_negotiated = current_keystore_pid().is_some_and(|pid| {
+        proven_keystore == Some(pid)
+            || read_negotiation_proof() == Some(pid)
+            || keystore_negotiation_done(pid)
+    });
     let env = collect_hal_environment();
     let keystore_published = env
         .registry
@@ -1377,6 +1541,7 @@ fn execute() -> Result<i32> {
             prepare(Path::new(module))?;
             Ok(EXIT_OK)
         }
+        [command] if command == "hal-watch" => hal_watch(),
         [command] if command == "hal-apply" => hal_apply(ApplyMode::Boot),
         [command, flag] if command == "hal-apply" && flag == "--resume" => {
             hal_apply(ApplyMode::Resume)
@@ -1384,7 +1549,7 @@ fn execute() -> Result<i32> {
         [command] if command == "hal-restore" => hal_restore(false),
         [command, flag] if command == "hal-restore" && flag == "--temporary" => hal_restore(true),
         _ => Err(anyhow!(
-            "usage: ommega-capability-policy status | write < request.json | prepare MODULE | hal-apply [--resume] | hal-restore [--temporary]"
+            "usage: ommega-capability-policy status | write < request.json | prepare MODULE | hal-watch | hal-apply [--resume] | hal-restore [--temporary]"
         )),
     }
 }
@@ -1533,6 +1698,38 @@ mod tests {
             format!("I/keystore2( 900): RootOfTrust transfer process complete\n{negotiated}");
         assert!(!negotiation_completed_in_log(&rot_before, 37));
         assert!(!negotiation_completed_in_log(&negotiated, u32::MAX));
+    }
+
+    #[test]
+    fn negotiation_scanner_follows_streamed_lines() {
+        let mut scanner = NegotiationScanner::default();
+        scanner.feed("I/keystore2( 900): RootOfTrust transfer process complete");
+        scanner.feed(&format!("I/keystore2( 900): {NEGOTIATION_DONE_MARKER}"));
+        assert!(scanner.complete(35));
+        assert!(!scanner.complete(37));
+        scanner.feed("I/keystore2( 900): No StrongBox Keymint available, so no RoT transfer");
+        assert!(scanner.complete(37));
+    }
+
+    #[test]
+    fn negotiation_proof_is_bound_to_the_boot() {
+        let boot = "550e8400-e29b-41d4-a716-446655440000";
+        let text = format_negotiation_proof(boot, 1236);
+        assert_eq!(parse_negotiation_proof(&text, boot), Some(1236));
+        assert_eq!(parse_negotiation_proof(&text, "other-boot"), None);
+        assert_eq!(parse_negotiation_proof(&text, ""), None);
+        assert_eq!(
+            parse_negotiation_proof("version=1\nboot_id=x\nkeystore_pid=0\n", "x"),
+            None
+        );
+        assert_eq!(
+            parse_negotiation_proof("version=1\nboot_id=x\nkeystore_pid=7\nextra=1\n", "x"),
+            None
+        );
+        assert_eq!(
+            parse_negotiation_proof("boot_id=x\nkeystore_pid=7\n", "x"),
+            None
+        );
     }
 
     #[test]

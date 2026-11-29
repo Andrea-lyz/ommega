@@ -88,8 +88,14 @@ negotiation intact:
    that first unlock. It
    requires evidence that the running `keystore2` finished shared-secret
    negotiation (and, on Android 16+, the RootOfTrust transfer that follows it and
-   may call StrongBox) in that process's own log; the evidence is captured early
-   so log rotation cannot hide it. Without that evidence the HAL keeps running.
+   may call StrongBox) in that process's own log. Boot-time log volume can rotate
+   those lines out of the main buffer within a minute, so `post-fs-data.sh`
+   starts `ommega-capability-policy hal-watch` in the background, seconds after
+   `keystore2` started: it follows that process's log for up to 120 seconds and
+   records the result for this boot in `/data/adb/ommega/keystore-negotiation.proof`
+   (boot ID and `keystore2` PID). The record only counts while that `keystore2`
+   is still running; otherwise the log is checked again. Without evidence the HAL
+   keeps running.
    The pass then stops the vendor StrongBox init service only when ownership is
    proven from runtime data:
    - the registry comes from `servicemanager`'s `getServiceDebugInfo()` (names

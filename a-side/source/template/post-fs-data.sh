@@ -24,6 +24,10 @@ for capability_writer in "$MODDIR/libs/arm64-v8a/ommega-capability-policy" \
   if ! "$capability_writer" prepare "$MODDIR"; then
     log -t ommega "System capability policy could not be prepared; keeping defaults"
   fi
+  # Follow keystore2's log now, seconds after it started, so its shared-secret
+  # negotiation evidence is recorded before boot-time logging rotates it out.
+  # Bounded inside the tool; it never blocks this stage.
+  "$capability_writer" hal-watch >/dev/null 2>&1 &
   chcon u:object_r:system_file:s0 "$MODDIR/system/etc/permissions/ommega-capability-mask.xml" 2>/dev/null || true
   break
 done
