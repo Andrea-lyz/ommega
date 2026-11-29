@@ -12,6 +12,74 @@ running Server and does not install the optional APKs.
 The README no longer embeds per-version notes: a release only bumps the version
 and appends an entry here. See [RELEASING.md](RELEASING.md) for the steps.
 
+## 2.5.0 — 2026-11-29
+
+This release mainly changes A. B's module only picks up the shared WebUI assets and behaves the same. Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version. The bundled AProbe is unchanged.
+
+- **Auth-state and availability fixes so apps no longer get logged out or lose fingerprint keys.**
+  - When Ommega is unavailable, scoped apps get `SYSTEM_ERROR` instead of silently falling through to the system keystore.
+  - System calls are no longer intercepted or rewritten when the mirror cannot be confirmed. The lock-state event queue grows from 64 to 1024 entries.
+  - After keymint restarts on its own, the injector replays each user's lock state and unlock-derived secret, and the request that triggers the reconnect waits up to 2 s for that replay. Fingerprint keys therefore keep working without re-entering the lock-screen credential.
+  - The `IKeystoreAuthorization` transaction-code mismatch on Android 16 QPR1+ is fixed.
+  - The Boot patch level no longer triggers a "future version" rejection: it is sealed from B in relay mode and from A in local mode. Switching modes no longer turns existing key blobs into `INVALID_KEY_BLOB`.
+  - Waiting for B's profile no longer holds the lifecycle lock. The profile is saved to `data/remote-profile.json`, so keymint can start while B is offline.
+  - On a root-of-trust mismatch the old database is archived to `data/rot-backup/` instead of being deleted.
+  - SOTER no longer allows signing when it fails to read the fingerprint counter.
+  - In the WebUI, the debug-log switch, Clear logs and the rotation size no longer restart any service (previously they killed the system keystore2).
+- **SOTER private keys are encrypted at rest.**
+  - The `state.json` ledger and imported identity key files are sealed with AES-256-GCM, using a key derived from `root_kek_seed` in `config.toml`, instead of being stored as plaintext PEM.
+  - Existing files are rewritten as ciphertext on first load.
+  - If the seed is unavailable or does not match the ciphertext, the SOTER daemon refuses to start rather than falling back to plaintext.
+- **Mask StrongBox now also covers VINTF and the HAL ([#116](https://github.com/Andrea-lyz/ommega/pull/116)).**
+  - When enabled, the next boot generates overlays of the `/vendor` and `/odm` device manifests that drop only the `strongbox` instances, and prunes the StrongBox feature from OEM permissions XMLs. `ro.strongbox.*` properties are left untouched.
+  - A new experimental sub-option, "Also stop StrongBox HAL", is off by default. When enabled, the HAL is stopped only after the first unlock of the boot and only once every fail-closed isolation check passes. Before a keystore2 restart the HAL is restored and its re-registration verified.
+  - Known side effect: rkpd's daily RKP pool refill stops working; on-demand attestation still works.
+- **Per-app device-property view in local mode ([#115](https://github.com/Andrea-lyz/ommega/pull/115), [#117](https://github.com/Andrea-lyz/ommega/pull/117)).**
+  - Local mode extracts the manufacturer from the RKP extension of the keybox certificates, preferring `keybox-strongbox.xml` and falling back to `keybox.xml`. Selected apps see a matching `ro.product.manufacturer` and `Build.MANUFACTURER`.
+  - This manufacturer is not used as a KeyMint attestation ID: an explicit request for a different manufacturer returns `CANNOT_ATTEST_IDS`.
+  - The WebUI shows separate cards for relay and local mode, including a new "Device properties" card for local mode.
+  - Moving or deleting a keybox now reloads and republishes the manufacturer immediately.
+- **The cpu-mask property view is harder to detect ([#118](https://github.com/Andrea-lyz/ommega/pull/118), [#119](https://github.com/Andrea-lyz/ommega/pull/119)).**
+  - The recursive `MS_PRIVATE` on `/dev` is replaced by a non-recursive `MS_SLAVE` on only the mounts that hold property files, so mount group IDs no longer jump.
+  - Readable partition `build.prop` files are rewritten along with the property view, which fixes the OhmyProbe ENV19 "property rewritten" hit. If this projection fails, only the projection is dropped and the property view keeps working.
+  - Temporary snapshot names no longer carry a module-specific name.
+- **Other A-side fixes.**
+  - Key blobs upgraded in local mode are still registered, so switching back to relay no longer deletes B sessions that are still in use.
+  - `ommega-remote-gc` no longer spins.
+  - If B's profile conflicts with the frozen identity, keymint exits and the daemon restarts it.
+  - Keybox import no longer races with keymint reading an unreadable temporary file.
+  - Hot updates no longer inject the injector twice, and the daemon scripts' `pkill` matches only the process itself.
+  - When an A-side refresh is incomplete, the WebUI shows the specific reason B's connection status could not be read.
+- **A-side WebUI redesign ([#112](https://github.com/Andrea-lyz/ommega/pull/112), [#113](https://github.com/Andrea-lyz/ommega/pull/113), [#120](https://github.com/Andrea-lyz/ommega/pull/120)).**
+  - Commands run through async `ksu.spawn`, so the UI no longer stalls: switching back to Overview drops from about 608 ms to about 140 ms.
+  - Liquid-glass dock, cards and dialogs.
+  - Redesigned switches; an upright green/white status emblem; separate icons for Overview and Apps.
+  - The "Recent request errors" card can be cleared, and a bug that kept it from showing is fixed.
+  - Pages no longer stretch-deform on overscroll.
+  - The Boot Hash and Boot Key fields have a fixed size.
+- **Positive key ID compatibility is deprecated.** Its switch no longer appears in the WebUI settings. The code is kept and an existing `target-compat.toml` still applies, but it can only be changed by editing that file.
+
+Upgrade: update A with the full package and reboot. The Mask StrongBox VINTF overlays and the HAL sub-option take effect on the next boot.
+
+The SOTER key migration is one-way:
+- after upgrading, do not downgrade to 2.4.6 or earlier, because older versions cannot read the sealed keys;
+- keep `root_kek_seed` in `config.toml`, because the SOTER identities cannot be recovered without it.
+
+Behavior change: when Ommega is unavailable, scoped apps' keystore calls now fail outright instead of falling back to the system keystore. B and Server do not need updating.
+
+Validation:
+- CI is green.
+- Verified on A (PJZ110):
+  - the WebUI redesign;
+  - fingerprint use without re-entering the credential after a keymint-only restart;
+  - the StrongBox HAL stop and restore (on a build before it became a sub-option).
+- No on-device validation is recorded yet for:
+  - the SOTER key migration;
+  - the rest of the auth-state fixes;
+  - the local device-property view;
+  - the cpu-mask mount and `build.prop` changes;
+  - the HAL stop after it became an opt-in sub-option.
+
 ## 2.4.6 — 2026-11-22
 
 This release changes B and Server. A, B-app and StrongBoxCapabilityMask only receive the synchronized product version. The bundled AProbe is unchanged.

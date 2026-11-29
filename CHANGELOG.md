@@ -10,6 +10,74 @@
 README 不再内嵌逐版本更新要点：发版时只更新版本号，并在这里追加条目。发布步骤见
 [RELEASING.md](RELEASING.md)。
 
+## 2.5.0 — 2026-11-29
+
+本版主要涉及 A。B 的模块只同步了 WebUI 共享资源，行为不变；Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号。随包 AProbe 未更新。
+
+- **认证状态与可用性修复：避免应用掉登录、指纹失效。**
+  - Ommega 不可用时，作用域内应用一律收到 `SYSTEM_ERROR`，不再悄悄落到系统 keystore。
+  - 镜像无法确认时不再拦截或改写系统调用；锁态事件队列上限从 64 提高到 1024。
+  - keymint 单独重启后，注入器会补发每个用户的锁态与解锁口令派生值，并且触发重连的请求会等补发完成（最多 2 秒）再继续。因此重启后指纹密钥不需要重新输入锁屏凭据。
+  - Android 16 QPR1+ 上 `IKeystoreAuthorization` 的事务号错位已修复。
+  - Boot 补丁级别不再触发「未来版本」拒绝：中继模式按 B 封存，本地模式按 A。切换模式后，已有密钥块不会再报 `INVALID_KEY_BLOB`。
+  - 等待 B 画像时不再持有生命周期锁。画像落盘到 `data/remote-profile.json`，B 离线时也能启动。
+  - 根信任不匹配时，旧库归档到 `data/rot-backup/`，不再直接删除。
+  - SOTER 读取指纹计数失败时不再放行签名。
+  - WebUI 里的调试日志开关、清除日志、轮转大小设置不再重启任何服务（此前会杀掉系统 keystore2）。
+- **SOTER 私钥加密落盘。**
+  - `state.json` 账本和导入的身份密钥文件改为用 `config.toml` 的 `root_kek_seed` 派生密钥，以 AES-256-GCM 封装后保存，不再存明文 PEM。
+  - 旧文件首次加载时自动改写为密文。
+  - 种子不可用或与密文不匹配时，SOTER 守护进程拒绝启动，不回退明文。
+- **「屏蔽 StrongBox」扩展到 VINTF 与 HAL（[#116](https://github.com/Andrea-lyz/ommega/pull/116)）。**
+  - 开启后，重启时会生成 `/vendor`、`/odm` 设备清单的覆盖文件，只删除其中的 `strongbox` 实例，并同时剪掉 OEM permissions XML 中的 StrongBox 功能声明。`ro.strongbox.*` 属性不改。
+  - 新增实验性子选项「同时停用 StrongBox HAL」，默认关闭。开启后，HAL 只在本次开机首次解锁之后、且通过全部 fail-closed 隔离检查时才会停止；keystore2 重启时会先恢复 HAL 并验证重新注册。
+  - 已知副作用：rkpd 的每日 RKP 预补充会失效，按需取证明仍正常。
+- **本地模式按应用的设备属性视图（[#115](https://github.com/Andrea-lyz/ommega/pull/115)、[#117](https://github.com/Andrea-lyz/ommega/pull/117)）。**
+  - 本地模式会从 keybox 证书的 RKP 扩展中提取制造商，优先使用 `keybox-strongbox.xml`，没有时回退 `keybox.xml`。所选应用看到的 `ro.product.manufacturer` 与 `Build.MANUFACTURER` 会与之一致。
+  - 该制造商不作为 KeyMint 的证明 ID 使用：显式请求不一致的制造商时返回 `CANNOT_ATTEST_IDS`。
+  - WebUI 区分中继与本地两种卡片，并新增本地模式的「设备属性」卡片。
+  - keybox 被移走或删除时会立即重载并重新发布制造商。
+- **cpu-mask 属性视图更难被识别（[#118](https://github.com/Andrea-lyz/ommega/pull/118)、[#119](https://github.com/Andrea-lyz/ommega/pull/119)）。**
+  - 不再对 `/dev` 做递归 `MS_PRIVATE`，改为只对承载属性文件的挂载做非递归 `MS_SLAVE`，挂载组 ID 不再跳跃。
+  - 可读的分区 `build.prop` 会随属性视图一起改写，修复 OhmyProbe ENV19 的「属性被改写」命中。投影失败时只放弃这一项，属性视图不受影响。
+  - 临时快照的文件名不再带模块特征。
+- **其他 A 端修复。**
+  - 本地模式下升级的密钥块照常登记，切回中继后不会误删 B 端仍在使用的会话。
+  - `ommega-remote-gc` 不再空转。
+  - B 画像与冻结身份冲突时，keymint 退出并由守护进程拉起。
+  - Keybox 导入不再出现 keymint 读到无权限临时文件的竞态。
+  - 热更时注入器不会再被重复注入；守护脚本的 `pkill` 只匹配进程本身。
+  - A 端刷新不完整时会显示 B 端连接状态读取失败的具体原因。
+- **A 端 WebUI 改版（[#112](https://github.com/Andrea-lyz/ommega/pull/112)、[#113](https://github.com/Andrea-lyz/ommega/pull/113)、[#120](https://github.com/Andrea-lyz/ommega/pull/120)）。**
+  - 命令改走异步 `ksu.spawn`，交互不再卡顿：切回概览从约 608 ms 降到约 140 ms。
+  - 采用液态玻璃底栏、卡片和弹窗。
+  - 开关重新设计；状态徽标放正并改为绿/白配色；概览与应用使用不同图标。
+  - 「最近请求异常」卡片可以清除，并修复了它不显示的问题。
+  - 页面不再出现拉伸回弹变形。
+  - Boot Hash / Boot Key 输入框改为固定大小。
+- **「正数密钥 ID 兼容」已废弃。** WebUI 的设置页里不再显示这个开关。代码保留，已有的 `target-compat.toml` 仍按原值生效，但只能手动编辑该文件修改。
+
+升级：A 请整包更新并重启。「屏蔽 StrongBox」的 VINTF 覆盖和 HAL 子选项都在下次开机时生效。
+
+SOTER 私钥迁移是单向的：
+- 升级后不能降级回 2.4.6 及更早版本，旧版读不出封装后的私钥；
+- 请保留 `config.toml` 中的 `root_kek_seed`，丢失后 SOTER 身份无法恢复。
+
+行为变化：Ommega 不可用时，作用域内应用的 keystore 调用会直接失败，不再回落到系统 keystore。B 与 Server 无需更新。
+
+验证：
+- CI 全绿。
+- 在 A 真机（PJZ110）上验证过：
+  - WebUI 改版；
+  - keymint 单独重启后免凭据使用指纹；
+  - StrongBox HAL 停止与恢复（在子选项改为可选之前的构建上）。
+- 尚无实机验证记录：
+  - SOTER 私钥迁移；
+  - 认证状态修复的其余部分；
+  - 本地设备属性视图；
+  - cpu-mask 挂载与 `build.prop` 改写；
+  - 「同时停用 StrongBox HAL」改为子选项之后的行为。
+
 ## 2.4.6 — 2026-11-22
 
 本版涉及 B 和 Server；A、B-app 与 StrongBoxCapabilityMask 仅同步产品版本号。随包 AProbe 未更新。

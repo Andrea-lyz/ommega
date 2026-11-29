@@ -1,3 +1,13 @@
+Ommega 2.5.0
+
+- 修复应用掉登录、指纹失效：keymint 重启后补发锁态，免重输锁屏凭据；Ommega 不可用时作用域应用直接报错，不再落到系统 keystore。
+- SOTER 私钥加密落盘；升级后不能降级回 2.4.6 及更早版本，请保留 config.toml 的 root_kek_seed。
+- 「屏蔽 StrongBox」扩展到 VINTF 清单；新增实验性子选项「同时停用 StrongBox HAL」（默认关闭）。
+- 本地模式支持按应用的设备属性视图（制造商取自 keybox）。
+- cpu-mask 挂载组不再跳跃，可读 build.prop 随属性视图改写。
+- A 端 WebUI 改版：操作不再卡顿，液态玻璃界面，开关重新设计；「正数密钥 ID 兼容」不再在设置中显示。
+- A 请整包更新并重启；B 与 Server 无需更新。
+
 Ommega 2.4.6
 
 - 中继任务限时 25 秒：过期任务不再派发，B 也不会再执行已过期的任务；丢失的 attest 不再重放。
