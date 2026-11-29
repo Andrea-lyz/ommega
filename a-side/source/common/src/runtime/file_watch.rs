@@ -29,6 +29,7 @@ pub enum WatchTrigger {
     ReplaceSave,
     Polling,
     Overflow,
+    Removed,
 }
 
 impl WatchTrigger {
@@ -38,6 +39,7 @@ impl WatchTrigger {
             Self::ReplaceSave => "replace-save",
             Self::Polling => "polling",
             Self::Overflow => "overflow",
+            Self::Removed => "removed",
         }
     }
 
@@ -49,12 +51,13 @@ impl WatchTrigger {
         match self {
             Self::CloseWrite => 0,
             Self::Overflow => 1,
-            Self::ReplaceSave => 2,
-            Self::Polling => 3,
+            Self::Removed => 2,
+            Self::ReplaceSave => 3,
+            Self::Polling => 4,
         }
     }
 
-    fn from_inotify_mask(mask: u32) -> Option<Self> {
+    fn from_inotify_mask(mask: u32, include_removal: bool) -> Option<Self> {
         if (mask & libc::IN_Q_OVERFLOW) != 0 {
             return Some(Self::Overflow);
         }
@@ -64,6 +67,9 @@ impl WatchTrigger {
         if (mask & libc::IN_CLOSE_WRITE) != 0 {
             return Some(Self::CloseWrite);
         }
+        if include_removal && (mask & (libc::IN_DELETE | libc::IN_MOVED_FROM)) != 0 {
+            return Some(Self::Removed);
+        }
         None
     }
 }
@@ -72,10 +78,37 @@ pub fn spawn_path_watcher<F>(thread_name: &str, path: PathBuf, on_change: F) -> 
 where
     F: Fn(WatchTrigger) + Send + Sync + 'static,
 {
+    spawn_path_watcher_inner(thread_name, path, on_change, false)
+}
+
+/// Same as [`spawn_path_watcher`], but the inotify watch also reports the
+/// watched name being deleted or renamed away as [`WatchTrigger::Removed`].
+/// Use this only when removal must reload immediately; the polling fallback
+/// already covers it eventually.
+pub fn spawn_path_watcher_including_removal<F>(
+    thread_name: &str,
+    path: PathBuf,
+    on_change: F,
+) -> Result<()>
+where
+    F: Fn(WatchTrigger) + Send + Sync + 'static,
+{
+    spawn_path_watcher_inner(thread_name, path, on_change, true)
+}
+
+fn spawn_path_watcher_inner<F>(
+    thread_name: &str,
+    path: PathBuf,
+    on_change: F,
+    include_removal: bool,
+) -> Result<()>
+where
+    F: Fn(WatchTrigger) + Send + Sync + 'static,
+{
     thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
-            if let Err(error) = watch_loop_inotify(&path, &on_change) {
+            if let Err(error) = watch_loop_inotify(&path, &on_change, include_removal) {
                 log::error!(
                     "inotify watcher failed for {}: {}; falling back to polling",
                     path.display(),
@@ -110,7 +143,7 @@ where
     }
 }
 
-fn watch_loop_inotify<F>(path: &Path, callback: &F) -> io::Result<()>
+fn watch_loop_inotify<F>(path: &Path, callback: &F, include_removal: bool) -> io::Result<()>
 where
     F: Fn(WatchTrigger) + Send + Sync + 'static,
 {
@@ -135,8 +168,11 @@ where
             format!("watch path contains NUL byte: {}", parent.display()),
         )
     })?;
-    let watch_mask =
+    let mut watch_mask =
         libc::IN_CLOSE_WRITE | libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_Q_OVERFLOW;
+    if include_removal {
+        watch_mask |= libc::IN_DELETE | libc::IN_MOVED_FROM;
+    }
 
     let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     if fd < 0 {
@@ -181,7 +217,9 @@ where
                 .unwrap_or_default();
 
             if (event.mask & libc::IN_Q_OVERFLOW) != 0 || name == watched_name.as_slice() {
-                if let Some(candidate) = WatchTrigger::from_inotify_mask(event.mask) {
+                if let Some(candidate) =
+                    WatchTrigger::from_inotify_mask(event.mask, include_removal)
+                {
                     reload_trigger = Some(reload_trigger.map_or(candidate, |current| {
                         std::cmp::min_by_key(current, candidate, |trigger| trigger.priority())
                     }));
@@ -210,5 +248,40 @@ mod tests {
         );
 
         assert_eq!(selected, WatchTrigger::CloseWrite);
+    }
+
+    #[test]
+    fn inotify_mask_maps_save_and_write_triggers_in_both_modes() {
+        for include_removal in [false, true] {
+            assert_eq!(
+                WatchTrigger::from_inotify_mask(libc::IN_MOVED_TO, include_removal),
+                Some(WatchTrigger::ReplaceSave)
+            );
+            assert_eq!(
+                WatchTrigger::from_inotify_mask(libc::IN_CLOSE_WRITE, include_removal),
+                Some(WatchTrigger::CloseWrite)
+            );
+            assert_eq!(
+                WatchTrigger::from_inotify_mask(libc::IN_Q_OVERFLOW, include_removal),
+                Some(WatchTrigger::Overflow)
+            );
+        }
+    }
+
+    #[test]
+    fn inotify_removal_is_reported_only_when_requested() {
+        for mask in [libc::IN_MOVED_FROM, libc::IN_DELETE] {
+            assert_eq!(
+                WatchTrigger::from_inotify_mask(mask, true),
+                Some(WatchTrigger::Removed)
+            );
+            assert_eq!(WatchTrigger::from_inotify_mask(mask, false), None);
+        }
+    }
+
+    #[test]
+    fn removed_trigger_does_not_retry_reads() {
+        assert!(!WatchTrigger::Removed.should_retry_reads());
+        assert_eq!(WatchTrigger::Removed.label(), "removed");
     }
 }
