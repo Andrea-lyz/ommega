@@ -933,6 +933,73 @@ mod tests {
     }
 
     #[test]
+    fn rewrites_xiaomi_thales_fragments_with_leading_comment_and_meta_version_8() {
+        // Xiaomi 25010PN30G (Android 16): /odm Thales StrongBox fragments start
+        // with a build comment and use meta-version 8.0.
+        let keymint = r#"<!--
+    Input:
+        vendor/st/opensource/keymaster/keymint/3.0/hal/android.hardware.security.keymint-service.strongbox-thales.xml
+-->
+<manifest version="8.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.security.keymint</name>
+        <version>3</version>
+        <fqname>IKeyMintDevice/strongbox</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>android.hardware.security.keymint</name>
+        <version>3</version>
+        <fqname>IRemotelyProvisionedComponent/strongbox</fqname>
+    </hal>
+</manifest>
+"#;
+        let sharedsecret = r#"<!--
+    Input:
+        vendor/st/opensource/keymaster/keymint/3.0/hal/android.hardware.security.sharedsecret-service.strongbox-thales.xml
+-->
+<manifest version="8.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.security.sharedsecret</name>
+        <fqname>ISharedSecret/strongbox</fqname>
+    </hal>
+</manifest>
+"#;
+        for input in [keymint, sharedsecret] {
+            let RewriteOutcome::Rewritten(out) = rewrite_vintf_device_manifest(input).unwrap()
+            else {
+                panic!("expected rewrite");
+            };
+            assert!(out.starts_with("<!--\n    Input:"), "comment kept: {out}");
+            assert!(
+                out.ends_with("<manifest version=\"8.0\" type=\"device\"/>\n"),
+                "{out}"
+            );
+            assert!(!out.contains("<hal"));
+            let reparsed = parse_xml_document(&out).unwrap();
+            assert_eq!(reparsed.root.name, "manifest");
+            assert!(!reparsed.root.has_element_children());
+        }
+
+        let feature = r#"<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.strongbox_keystore" version="300"/>
+</permissions>
+"#;
+        let RewriteOutcome::Rewritten(out) = rewrite_permissions_xml(
+            feature,
+            Config {
+                strongbox: true,
+                device_id_attestation: false,
+            },
+        )
+        .unwrap() else {
+            panic!("expected permissions rewrite");
+        };
+        assert!(!out.contains(STRONGBOX_FEATURE));
+        assert!(out.contains("<permissions"));
+    }
+
+    #[test]
     fn refuses_to_leave_an_instance_less_override_hal() {
         let override_only_strongbox = r#"<manifest version="1.0" type="device">
     <hal format="hidl" override="true">

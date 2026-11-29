@@ -810,6 +810,91 @@ service vendor.keymint-strongbox /odm/bin/hw/android.hardware.security.keymint-s
         );
     }
 
+    /// Xiaomi 25010PN30G (Android 16): Qualcomm TEE KeyMint plus a separate
+    /// Thales StrongBox HAL in /odm, no `interface` lines and no vendor extension.
+    fn xiaomi_thales_env() -> HalEnvironment {
+        const QTI: &str = "/vendor/bin/hw/android.hardware.security.keymint-service-qti";
+        const THALES: &str =
+            "/odm/bin/hw/android.hardware.security.keymint-service.strongbox-thales";
+        let mut services = parse_init_rc(
+            Path::new("/vendor/etc/init/android.hardware.security.keymint-service-qti.rc"),
+            &format!("service vendor.keymint-qti {QTI}\n    class early_hal\n    user system\n    group system drmrpc\n"),
+        );
+        services.extend(parse_init_rc(
+            Path::new("/odm/etc/init/android.hardware.security.keymint-service.strongbox-thales.rc"),
+            &format!(
+                "service vendor.keymint-strongbox {THALES}\n    class early_hal\n    user vendor_thales_strongbox\n    group vendor_thales_strongbox\n"
+            ),
+        ));
+        HalEnvironment {
+            services: merge_service_definitions(services),
+            service_states: BTreeMap::from([
+                ("vendor.keymint-qti".to_string(), "running".to_string()),
+                (
+                    "vendor.keymint-strongbox".to_string(),
+                    "running".to_string(),
+                ),
+            ]),
+            init_pids: BTreeMap::new(),
+            processes: vec![
+                LiveProcess {
+                    pid: 1112,
+                    binary: QTI.to_string(),
+                    cmdline: QTI.to_string(),
+                },
+                LiveProcess {
+                    pid: 1173,
+                    binary: THALES.to_string(),
+                    cmdline: THALES.to_string(),
+                },
+            ],
+            registry: Some(registry(&[
+                (TEE_KEYMINT_SERVICE, Some(1112)),
+                (
+                    "android.hardware.security.keymint.IRemotelyProvisionedComponent/default",
+                    Some(1112),
+                ),
+                (
+                    "android.hardware.security.sharedsecret.ISharedSecret/default",
+                    Some(1112),
+                ),
+                (STRONGBOX_KEYMINT_SERVICE, Some(1173)),
+                (
+                    "android.hardware.security.keymint.IRemotelyProvisionedComponent/strongbox",
+                    Some(1173),
+                ),
+                (
+                    "android.hardware.security.sharedsecret.ISharedSecret/strongbox",
+                    Some(1173),
+                ),
+            ])),
+            strongbox_declared: Some(true),
+        }
+    }
+
+    #[test]
+    fn xiaomi_isolated_thales_strongbox_is_eligible() {
+        assert_eq!(
+            classify_strongbox_hal(&xiaomi_thales_env()),
+            HalDecision::Eligible {
+                service: "vendor.keymint-strongbox".to_string(),
+                binary: "/odm/bin/hw/android.hardware.security.keymint-service.strongbox-thales"
+                    .to_string(),
+                running: true,
+                lazy: false,
+                host_pid: Some(1173),
+            }
+        );
+
+        // Any StrongBox instance served from another process fails closed.
+        let mut split = xiaomi_thales_env();
+        split.registry.as_mut().unwrap().insert(
+            "android.hardware.security.sharedsecret.ISharedSecret/strongbox".to_string(),
+            Some(1112),
+        );
+        assert_unsafe(&split, "more than one process");
+    }
+
     #[test]
     fn refuses_when_host_process_also_hosts_dynamic_registrations() {
         // No rc `interface` line mentions Weaver, but the host PID registers it.
