@@ -66,6 +66,9 @@ function ommegaCapabilityRuntimeText(state) {
       } else if (hal.state === "respawned" || hal.strongbox_registered === true) {
         parts.push(ommegaUiLocalize(
           "StrongBox HAL 仍在运行或已被按需拉起" + svc + " / StrongBox HAL is running or respawned" + svc));
+      } else if (hal.state === "waiting_unlock") {
+        parts.push(ommegaUiLocalize(
+          "等待本次开机首次解锁后再停用 StrongBox HAL / StrongBox HAL stop waits for the first unlock of this boot"));
       } else if (hal.state === "stopping" || hal.state === "restored_temporarily") {
         parts.push(ommegaUiLocalize(
           "StrongBox HAL 状态切换中" + svc + " / StrongBox HAL transition in progress" + svc));

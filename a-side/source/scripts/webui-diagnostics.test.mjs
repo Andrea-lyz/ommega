@@ -555,6 +555,31 @@ test("native diagnostics mark safety-skipped StrongBox HAL as neutral with expla
   assert.match(row.en, /IWeaver/);
 });
 
+test("native diagnostics show a StrongBox stop waiting for first unlock as neutral", async () => {
+  const ctx = load();
+  ctx.ommegaReadOnly = async command => {
+    if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+    if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+    return {errno:0,stdout:[
+      "==module","version=test",
+      "==services","android.security.keymint: found","android.security.keystore: found",
+      "==keybox","1","2",
+      "==mode","remote",
+      "==remote","remote: true",
+      "==health","{}",
+      "==mask","enabled=false",
+      "==zygisk","arm64-v8a.so",
+      "==soter","off",
+      "==cap-status",JSON.stringify({mounted:{strongbox:true,device_id_attestation:false},vintf:{declared_on_disk:false,overlaid_vintf:[]},hal:{state:"waiting_unlock",service:null,strongbox_registered:true,reason:""}}),
+      "==errors","0"
+    ].join("\n")};
+  };
+  const items = await ctx.ommegaDiagNativeProbe();
+  const row = items.find(item => item.en.startsWith("StrongBox HAL stop waits for the first unlock"));
+  assert.ok(row);
+  assert.equal(row.ok, null);
+});
+
 test("native diagnostics never report a respawned or unverifiable StrongBox stop as success", async () => {
   for (const [hal, vintf, expected] of [
     [{"state":"respawned","service":"vendor.keymint-strongbox","strongbox_registered":true,"reason":""}, {"declared_on_disk":false,"overlaid_vintf":[]}, /StrongBox HAL state: respawned/],

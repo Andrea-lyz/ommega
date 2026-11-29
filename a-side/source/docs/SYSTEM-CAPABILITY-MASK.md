@@ -79,7 +79,13 @@ negotiation intact:
    mounted XML and then to the saved config, so the mask still applies inside
    processes that cannot read the module-mounted XML.
 3. **ServiceManager runtime registry**: during `service.sh`, an asynchronous
-   background pass waits for `sys.boot_completed=1` and a brief settle window. It
+   background pass waits for `sys.boot_completed=1`, then without a deadline for
+   the first unlock of user 0 in this boot (`sys.user.0.ce_available=true`,
+   reported as `waiting_unlock`), and then a brief settle window. The StrongBox
+   HAL is therefore never stopped before the first credential unlock, which on
+   devices whose Weaver shares the secure element with StrongBox keeps that unlock
+   independent of the stop. The re-stop after a `keystore2` restart also waits for
+   that first unlock. It
    requires evidence that the running `keystore2` finished shared-secret
    negotiation (and, on Android 16+, the RootOfTrust transfer that follows it and
    may call StrongBox) in that process's own log; the evidence is captured early

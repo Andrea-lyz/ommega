@@ -697,6 +697,11 @@ async function ommegaDiagNativeProbe() {
         "StrongBox 深度隐藏：" + (verifiedStop ? "HAL 已停用" + svcTag : "无 StrongBox HAL") + " · VINTF 覆盖 " + vintfCount + " 项",
         "StrongBox deep mask: " + (verifiedStop ? "HAL stopped" + svcTag : "no StrongBox HAL") + " · " + vintfCount + " VINTF overlay(s)",
         "", "");
+    } else if (halState === "waiting_unlock") {
+      push(null,
+        "StrongBox HAL 等待首次解锁后停用" + svcTag,
+        "StrongBox HAL stop waits for the first unlock" + svcTag,
+        "解锁设备后会自动继续", "Continues automatically after the device is unlocked");
     } else if (halState === "skipped_unsafe" || halState === "unsafe") {
       push(null,
         "StrongBox HAL 未停用（安全闸门跳过" + svcTag + "）" + (reason ? "：" + reason : ""),

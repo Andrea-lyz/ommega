@@ -37,6 +37,9 @@ const HAL_STOP_TIMEOUT: Duration = Duration::from_secs(6);
 const HAL_START_TIMEOUT: Duration = Duration::from_secs(8);
 const HAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const LOGCAT_TIMEOUT: Duration = Duration::from_secs(5);
+const UNLOCK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const USER0_CE_AVAILABLE_PROP: &str = "sys.user.0.ce_available";
+const STATUS_WAITING_UNLOCK: &str = "waiting_unlock";
 const METAMODULE_MNT_BASE: &str = "/data/adb/metamodule/mnt";
 const HAL_LOCK_PATH: &str = "/data/adb/ommega/.strongbox-hal.lock";
 const KEYSTORE2_BINARY: &str = "/system/bin/keystore2";
@@ -904,6 +907,27 @@ fn wait_for_boot_completed_with_proof() -> (bool, Option<u32>) {
     }
 }
 
+/// User 0's credential-encrypted storage has been unlocked in this boot.
+/// Only gates the StrongBox HAL stop; it is never used for key storage.
+fn user0_unlocked_once() -> bool {
+    read_prop(USER0_CE_AVAILABLE_PROP).as_deref() == Some("true")
+}
+
+/// Wait without a deadline for the first unlock of user 0 in this boot, so a
+/// StrongBox stop can never stand between the user and the first credential
+/// unlock. Keeps collecting negotiation evidence while waiting.
+fn wait_for_first_unlock(mut proven: Option<u32>) -> Option<u32> {
+    loop {
+        if proven.is_none() {
+            proven = current_keystore_pid().filter(|pid| keystore_negotiation_done(*pid));
+        }
+        if user0_unlocked_once() {
+            return proven;
+        }
+        thread::sleep(UNLOCK_POLL_INTERVAL);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ApplyMode {
     /// Post-boot apply launched by `service.sh`.
@@ -959,7 +983,25 @@ fn hal_apply(mode: ApplyMode) -> Result<i32> {
             return Ok(EXIT_OK);
         }
         proven_keystore = proof;
+        if !user0_unlocked_once() {
+            {
+                let _lock = acquire_hal_lock()?;
+                if !read_hal_state_for_current_boot().is_some_and(|s| s.stopped_by_ommega) {
+                    write_hal_state(&hal_state(
+                        &boot_id,
+                        "",
+                        false,
+                        STATUS_WAITING_UNLOCK,
+                        false,
+                        "Waiting for the first unlock of this boot before stopping StrongBox HAL",
+                    ))?;
+                }
+            }
+            proven_keystore = wait_for_first_unlock(proven_keystore);
+        }
         thread::sleep(BOOT_SETTLE_DELAY);
+    } else if !user0_unlocked_once() {
+        return Ok(EXIT_DEFERRED);
     }
 
     let _lock = acquire_hal_lock()?;

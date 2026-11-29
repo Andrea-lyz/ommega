@@ -114,8 +114,8 @@ if [ -f "$MODDIR/webui-trust.sh" ]; then
 fi
 # END VB_SYNC
 
-# Stop an isolated vendor StrongBox HAL only after sys.boot_completed=1 so
-# keystore2 early_hal startup and ISharedSecret negotiation finish cleanly.
+# Stop an isolated vendor StrongBox HAL only after sys.boot_completed=1 and the
+# first unlock of this boot, once keystore2 negotiation is confirmed.
 # Runs asynchronously in the background and never restarts keystore2.
 for _cap_bin in "$MODDIR/libs/arm64-v8a/ommega-capability-policy" \
                 "$MODDIR/libs/x86_64/ommega-capability-policy"; do

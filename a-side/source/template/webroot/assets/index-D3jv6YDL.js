@@ -3235,6 +3235,9 @@ function ommegaCapabilityRuntimeText(state) {
       } else if (hal.state === "respawned" || hal.strongbox_registered === true) {
         parts.push(ommegaUiLocalize(
           "StrongBox HAL 仍在运行或已被按需拉起" + svc + " / StrongBox HAL is running or respawned" + svc));
+      } else if (hal.state === "waiting_unlock") {
+        parts.push(ommegaUiLocalize(
+          "等待本次开机首次解锁后再停用 StrongBox HAL / StrongBox HAL stop waits for the first unlock of this boot"));
       } else if (hal.state === "stopping" || hal.state === "restored_temporarily") {
         parts.push(ommegaUiLocalize(
           "StrongBox HAL 状态切换中" + svc + " / StrongBox HAL transition in progress" + svc));
@@ -5328,6 +5331,11 @@ async function ommegaDiagNativeProbe() {
         "StrongBox 深度隐藏：" + (verifiedStop ? "HAL 已停用" + svcTag : "无 StrongBox HAL") + " · VINTF 覆盖 " + vintfCount + " 项",
         "StrongBox deep mask: " + (verifiedStop ? "HAL stopped" + svcTag : "no StrongBox HAL") + " · " + vintfCount + " VINTF overlay(s)",
         "", "");
+    } else if (halState === "waiting_unlock") {
+      push(null,
+        "StrongBox HAL 等待首次解锁后停用" + svcTag,
+        "StrongBox HAL stop waits for the first unlock" + svcTag,
+        "解锁设备后会自动继续", "Continues automatically after the device is unlocked");
     } else if (halState === "skipped_unsafe" || halState === "unsafe") {
       push(null,
         "StrongBox HAL 未停用（安全闸门跳过" + svcTag + "）" + (reason ? "：" + reason : ""),
