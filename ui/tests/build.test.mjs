@@ -67,3 +67,14 @@ test('builder --check rejects stale queries and missing assets without repair',a
   assert.notEqual(result.status,0);
   assert.match(result.stderr,/Missing local WebUI resource/);
 });
+
+test('CRLF shell assets cannot generate a hash that changes on checkout', async t => {
+  const f = await fixture(t), asset = join(f.webroot, 'modern.js'), page = join(f.webroot, 'index.html');
+  const original = await readFile(page);
+  await writeFile(asset, (await readFile(asset, 'utf8')).replaceAll('\n', '\r\n'));
+  await f.check(1);
+  const result = f.run();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /LF line endings.*modern\.js/);
+  assert.deepEqual(await readFile(page), original);
+});

@@ -24,11 +24,14 @@ const original = await readFile(indexPath, 'utf8');
 // Asset versions come from file content so a WebView cache refreshes on every
 // build, matching the values scripts/webui-patch.py writes into the bundle tag.
 const versionOf = async relative => {
+  let bytes;
   try {
-    return createHash('sha256').update(await readFile(new URL(relative, root))).digest('hex').slice(0, 10);
+    bytes = await readFile(new URL(relative, root));
   } catch (cause) {
     throw new Error(`Missing local WebUI resource: ${relative}`, {cause});
   }
+  if (bytes.includes('\r\n')) throw new Error(`Use LF line endings before hashing ${relative}`);
+  return createHash('sha256').update(bytes).digest('hex').slice(0, 10);
 };
 const assetVersion = await versionOf('a-side/source/template/webroot/modern.js');
 const cssVersions = {
