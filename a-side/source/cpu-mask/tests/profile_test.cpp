@@ -145,5 +145,56 @@ int main() {
         assert(maskcpu::parseLocalProfile(text.data(), manufacturer, sizeof(manufacturer), source, sizeof(source)));
         assert(!strcmp(source, "keybox.xml"));
     }
+    assert(maskcpu::isAllowedBuildPropPath("/system/build.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/product/etc/build.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/system_ext/etc/build.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/vendor/build.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/vendor/default.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/odm/etc/build.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/vendor_dlkm/etc/build.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/odm_dlkm/etc/build.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/mi_ext/etc/build.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/my_manifest/build.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/default.prop"));
+    assert(maskcpu::isAllowedBuildPropPath("/prop.default"));
+    assert(maskcpu::isAllowedBuildPropPath("/system/etc/prop.default"));
+    assert(!maskcpu::isAllowedBuildPropPath(nullptr));
+    assert(!maskcpu::isAllowedBuildPropPath(""));
+    assert(!maskcpu::isAllowedBuildPropPath("system/build.prop"));
+    assert(!maskcpu::isAllowedBuildPropPath("/data/local/tmp/build.prop"));
+    assert(!maskcpu::isAllowedBuildPropPath("/dev/__properties__/build.prop"));
+    assert(!maskcpu::isAllowedBuildPropPath("/system/../data/build.prop"));
+    assert(!maskcpu::isAllowedBuildPropPath("/system/./build.prop"));
+    assert(!maskcpu::isAllowedBuildPropPath("/system//build.prop"));
+    assert(!maskcpu::isAllowedBuildPropPath("/system/build.prop/"));
+    assert(!maskcpu::isAllowedBuildPropPath("/system/build.prop "));
+    assert(!maskcpu::isAllowedBuildPropPath("/system/bin/sh"));
+    assert(!maskcpu::isAllowedBuildPropPath("/product/etc/.prop"));
+    assert(!maskcpu::isAllowedBuildPropPath("/product/etc/.default"));
+    {
+        std::string huge = "/product/";
+        huge.append(380, 'a');
+        huge += ".prop";
+        assert(!maskcpu::isAllowedBuildPropPath(huge.c_str()));
+    }
+    {
+        maskcpu::BuildPropAssignment a{};
+        const char* line1 = "ro.build.version.incremental=OS3.0.303.0.WOATWXM";
+        assert(maskcpu::parseBuildPropAssignment(line1, line1 + strlen(line1), &a));
+        assert(a.keyLength == strlen("ro.build.version.incremental") &&
+               memcmp(a.keyBegin, "ro.build.version.incremental", a.keyLength) == 0);
+        assert(a.valueLength == strlen("OS3.0.303.0.WOATWXM") &&
+               memcmp(a.valueBegin, "OS3.0.303.0.WOATWXM", a.valueLength) == 0);
+        const char* line2 = "  ro.product.model ?= moto g06 power  ";
+        assert(maskcpu::parseBuildPropAssignment(line2, line2 + strlen(line2), &a));
+        assert(a.keyLength == strlen("ro.product.model") &&
+               memcmp(a.keyBegin, "ro.product.model", a.keyLength) == 0);
+        assert(a.valueLength == strlen("moto g06 power") &&
+               memcmp(a.valueBegin, "moto g06 power", a.valueLength) == 0);
+        const char* comment = "  # ro.build.version.incremental=foo";
+        assert(!maskcpu::parseBuildPropAssignment(comment, comment + strlen(comment), &a));
+        const char* imp = "import /vendor/etc/build.prop";
+        assert(!maskcpu::parseBuildPropAssignment(imp, imp + strlen(imp), &a));
+    }
     puts("B identity v2 scope/profile and readonly-record contract checks passed");
 }

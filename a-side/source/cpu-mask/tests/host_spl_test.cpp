@@ -429,6 +429,286 @@ static void mountPropagationParsing() {
            MountPropagationCheck::MissingOrBad);
 }
 
+static void buildPropRewritePolicy() {
+    using maskcpu::BuildPropReplacement;
+    using maskcpu::rewriteBuildPropContent;
+
+    const BuildPropReplacement replacements[] = {
+        {"ro.build.version.incremental", "cae3db"},
+        {"ro.product.product.model", "moto g06 power"},
+        {"ro.product.vendor_dlkm.brand", ""},
+        {"ro.build.description", "lagos_gpi-user 15 VVOB35.78-202 cae3db release-keys"},
+    };
+    const size_t replacementCount = sizeof(replacements) / sizeof(replacements[0]);
+
+    // Xiaomi HyperOS /product/etc/build.prop scenario: patched keys follow the
+    // live view while host SPL, comments, imports, prefix-similar keys and
+    // unpatched long fingerprints stay byte-identical. A trailing backslash is
+    // an ordinary value byte: init and Java Properties read one assignment per
+    // line, so the next line is still parsed on its own.
+    const std::string input =
+        "# begin build properties\n"
+        "#ro.build.version.incremental?=commented\n"
+        "import /vendor/etc/build.prop\n"
+        "ro.build.version.incremental=OS3.0.303.0.WOATWXM\n"
+        "ro.build.version.incremental_extra=keep-me\n"
+        "ro.build.version.security_patch=2026-10-01\n"
+        "ro.product.product.model ?= 24117RK2CC\r\n"
+        "ro.product.vendor_dlkm.brand=oplus\n"
+        "ro.build.description=old line 1 \\\n"
+        "  old line 2\n"
+        "ro.unrelated.multiline=keep \\\n"
+        "ro.build.version.incremental=inside-continuation\n"
+        "ro.build.fingerprint=Xiaomi/very_long_unpatched_fingerprint_kept_verbatim\n"
+        "ro.build.version.incremental=duplicate-at-eof";
+
+    char* output = nullptr;
+    size_t outputSize = 0;
+    bool changed = false;
+    assert(rewriteBuildPropContent(input.data(), input.size(), replacements, replacementCount,
+                                   &output, &outputSize, &changed));
+    assert(changed && output != nullptr);
+    const std::string expected =
+        "# begin build properties\n"
+        "#ro.build.version.incremental?=commented\n"
+        "import /vendor/etc/build.prop\n"
+        "ro.build.version.incremental=cae3db\n"
+        "ro.build.version.incremental_extra=keep-me\n"
+        "ro.build.version.security_patch=2026-10-01\n"
+        "ro.product.product.model ?=moto g06 power\r\n"
+        "ro.product.vendor_dlkm.brand=\n"
+        "ro.build.description=lagos_gpi-user 15 VVOB35.78-202 cae3db release-keys\n"
+        "  old line 2\n"
+        "ro.unrelated.multiline=keep \\\n"
+        "ro.build.version.incremental=cae3db\n"
+        "ro.build.fingerprint=Xiaomi/very_long_unpatched_fingerprint_kept_verbatim\n"
+        "ro.build.version.incremental=cae3db";
+    assert(outputSize == expected.size());
+    assert(memcmp(output, expected.data(), outputSize) == 0);
+    free(output);
+
+    // Already-consistent content produces changed=false so no mount is installed.
+    output = nullptr;
+    outputSize = 0;
+    changed = true;
+    assert(rewriteBuildPropContent(expected.data(), expected.size(), replacements, replacementCount,
+                                   &output, &outputSize, &changed));
+    assert(!changed && output == nullptr && outputSize == 0);
+
+    // Content with no patched keys also stays unchanged.
+    const std::string untouched = "ro.build.version.security_patch=2026-10-01\n";
+    assert(rewriteBuildPropContent(untouched.data(), untouched.size(), replacements, replacementCount,
+                                   &output, &outputSize, &changed));
+    assert(!changed && output == nullptr && outputSize == 0);
+
+    // A backslash at end of line never swallows the next assignment.
+    const std::string trailing =
+        "ro.build.version.incremental=abc \\\n"
+        "ro.build.version.incremental=def\n";
+    const std::string trailingExpected =
+        "ro.build.version.incremental=cae3db\n"
+        "ro.build.version.incremental=cae3db\n";
+    assert(rewriteBuildPropContent(trailing.data(), trailing.size(), replacements, replacementCount,
+                                   &output, &outputSize, &changed));
+    assert(changed && outputSize == trailingExpected.size() &&
+           memcmp(output, trailingExpected.data(), outputSize) == 0);
+    free(output);
+
+    // Only the first '=' separates key from value; later '=' stay in the value.
+    const std::string equals = "ro.build.description=a=b=c\n";
+    const std::string equalsExpected = "ro.build.description=lagos_gpi-user 15 VVOB35.78-202 cae3db release-keys\n";
+    assert(rewriteBuildPropContent(equals.data(), equals.size(), replacements, replacementCount,
+                                   &output, &outputSize, &changed));
+    assert(changed && outputSize == equalsExpected.size() &&
+           memcmp(output, equalsExpected.data(), outputSize) == 0);
+    free(output);
+
+    // Empty input and comment-only input are no-ops.
+    assert(rewriteBuildPropContent("", 0, replacements, replacementCount, &output, &outputSize, &changed));
+    assert(!changed && output == nullptr);
+    const std::string comments = "# nothing here\n\n";
+    assert(rewriteBuildPropContent(comments.data(), comments.size(), replacements, replacementCount,
+                                   &output, &outputSize, &changed));
+    assert(!changed && output == nullptr);
+
+    // Reject embedded NUL bytes and malformed replacements.
+    const char withNul[] = "ro.build.version.incremental=a\0b\n";
+    assert(!rewriteBuildPropContent(withNul, sizeof(withNul) - 1, replacements, replacementCount,
+                                    &output, &outputSize, &changed));
+    const BuildPropReplacement badNewline[] = {{"ro.build.version.incremental", "a\nb"}};
+    assert(!rewriteBuildPropContent(input.data(), input.size(), badNewline, 1,
+                                    &output, &outputSize, &changed));
+    const BuildPropReplacement nonRo[] = {{"persist.sys.foo", "bar"}};
+    assert(!rewriteBuildPropContent(input.data(), input.size(), nonRo, 1,
+                                    &output, &outputSize, &changed));
+}
+
+static void buildPropReadability() {
+    using namespace maskcpu;
+    struct stat info{};
+    info.st_mode = S_IFREG | 0644;
+    info.st_gid = 0;
+    assert(isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0444;
+    assert(isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0600;
+    assert(!isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0640;
+    info.st_gid = 0;
+    assert(!isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0640;
+    info.st_gid = 1000;
+    assert(isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0040;
+    info.st_gid = 0;
+    assert(!isNonRootReadable(info));
+}
+
+static void buildPropMountPropagation() {
+    using maskcpu::AreaFile;
+    using maskcpu::MountDetachPlan;
+    using maskcpu::planBuildPropMountDetaches;
+    using maskcpu::verifyBuildPropMountIsolation;
+
+    auto makeFile = [](const char* path) {
+        AreaFile f{};
+        strcpy(f.path, path);
+        return f;
+    };
+
+    // Stock Android post-specialize namespace: all mounts already carry
+    // contiguous master:N tags with no shared propagation. Planning produces
+    // zero detach targets (no unnecessary mount syscalls) and passes isolation.
+    const char* stockApp =
+        "7011 7010 254:19 / / ro,nodev,relatime master:1 - erofs /dev/block/dm-19 ro,seclabel\n"
+        "7012 7011 0:18 / /dev rw,nosuid,relatime master:2 - tmpfs tmpfs rw,seclabel,mode=755\n"
+        "7013 7012 0:19 / /dev/pts rw,relatime master:3 - devpts devpts rw,seclabel,mode=600\n"
+        "7063 7011 254:21 / /product ro,relatime master:11 - erofs /dev/block/dm-21 ro,seclabel\n"
+        "7064 7063 0:25 / /product/overlay ro,noatime master:12 - overlay overlay ro,seclabel\n"
+        "7071 7011 254:22 / /vendor ro,relatime master:13 - erofs /dev/block/dm-22 ro,seclabel\n"
+        "7078 7011 254:23 / /vendor_dlkm ro,relatime master:14 - ext4 /dev/block/dm-23 ro,seclabel\n";
+    const AreaFile stockTargets[] = {
+        makeFile("/system/build.prop"),
+        makeFile("/product/etc/build.prop"),
+        makeFile("/vendor_dlkm/etc/build.prop"),
+    };
+    MountDetachPlan plan{};
+    assert(planBuildPropMountDetaches(stockApp, stockTargets, 3, &plan) == 0);
+    assert(plan.count == 0);
+    assert(verifyBuildPropMountIsolation(stockApp, stockTargets, 3));
+
+    // Shared /dev and /product: only those two unique covering mountpoints are
+    // scheduled for non-recursive MS_SLAVE, never child mounts like /product/overlay.
+    const char* sharedLayout =
+        "7011 7010 254:19 / / ro,nodev,relatime master:1 - erofs /dev/block/dm-19 ro,seclabel\n"
+        "7012 7011 0:18 / /dev rw,nosuid,relatime shared:2 - tmpfs tmpfs rw,seclabel,mode=755\n"
+        "7063 7011 254:21 / /product ro,relatime master:11 shared:99 - erofs /dev/block/dm-21 ro,seclabel\n"
+        "7064 7063 0:25 / /product/overlay ro,noatime shared:12 - overlay overlay ro,seclabel\n";
+    const AreaFile dupProductTargets[] = {
+        makeFile("/product/etc/build.prop"),
+        makeFile("/product/build.prop"),
+        makeFile("/system/build.prop"),
+    };
+    assert(planBuildPropMountDetaches(sharedLayout, dupProductTargets, 3, &plan) == 0);
+    assert(plan.count == 2);
+    assert(!strcmp(plan.targets[0], "/dev"));
+    assert(!strcmp(plan.targets[1], "/product"));
+    assert(!verifyBuildPropMountIsolation(sharedLayout, dupProductTargets, 3));
+
+    // Shared root covering /system/build.prop schedules only "/" (non-recursive).
+    const char* sharedRoot =
+        "7011 7010 254:19 / / ro,nodev,relatime shared:1 - erofs /dev/block/dm-19 ro,seclabel\n"
+        "7012 7011 0:18 / /dev rw,nosuid,relatime master:2 - tmpfs tmpfs rw,seclabel,mode=755\n"
+        "7063 7011 254:21 / /product ro,relatime master:11 - erofs /dev/block/dm-21 ro,seclabel\n";
+    const AreaFile rootAndProduct[] = {
+        makeFile("/system/build.prop"),
+        makeFile("/product/etc/build.prop"),
+    };
+    assert(planBuildPropMountDetaches(sharedRoot, rootAndProduct, 2, &plan) == 0);
+    assert(plan.count == 1 && !strcmp(plan.targets[0], "/"));
+    assert(!verifyBuildPropMountIsolation(sharedRoot, rootAndProduct, 2));
+
+    // Stacked mounts on a build.prop target: topmost mount decides isolation.
+    const char* stackedSharedLast =
+        "7011 7010 254:19 / / ro,nodev,relatime master:1 - erofs /dev/block/dm-19 ro\n"
+        "7012 7011 0:18 / /dev rw,nosuid,relatime master:2 - tmpfs tmpfs rw\n"
+        "7063 7011 254:21 / /product ro,relatime master:11 - erofs /dev/block/dm-21 ro\n"
+        "7090 7063 0:50 / /product/etc/build.prop ro,relatime master:30 - tmpfs tmpfs ro\n"
+        "7091 7063 0:51 / /product/etc/build.prop ro,relatime shared:40 - tmpfs tmpfs ro\n";
+    const AreaFile oneProduct[] = {makeFile("/product/etc/build.prop")};
+    assert(planBuildPropMountDetaches(stackedSharedLast, oneProduct, 1, &plan) == 0);
+    assert(plan.count == 1 && !strcmp(plan.targets[0], "/product/etc/build.prop"));
+    assert(!verifyBuildPropMountIsolation(stackedSharedLast, oneProduct, 1));
+
+    // Disallowed paths and malformed mountinfo fail closed.
+    const AreaFile badTarget[] = {makeFile("/data/local/tmp/build.prop")};
+    assert(planBuildPropMountDetaches(stockApp, badTarget, 1, &plan) != 0);
+    assert(!verifyBuildPropMountIsolation(stockApp, badTarget, 1));
+    const AreaFile devTarget[] = {makeFile("/dev/__properties__/u:object_r:build_prop:s0")};
+    assert(planBuildPropMountDetaches(stockApp, devTarget, 1, &plan) != 0);
+    const char* malformed = "7011 7010 254:19 / / ro master:1 erofs /dev/block/dm-19 ro\n";
+    assert(planBuildPropMountDetaches(malformed, oneProduct, 1, &plan) != 0);
+    assert(!verifyBuildPropMountIsolation(malformed, oneProduct, 1));
+}
+
+static void buildPropInAppVerification() {
+    using namespace maskcpu;
+    mock::profile("2024-02-05", "2026-10-05");
+    // Simulate RelayFull after property patching: incremental changed A->B,
+    // host SPL stayed A, ro.build.type stayed identical, fingerprint stayed long.
+    strcpy(kHostValues[11], "OS3.0.303.0.WOATWXM");
+    strcpy(kRuntimeProfile.values[16], "cae3db");
+    mock::put("ro.build.version.incremental", "cae3db");
+    strcpy(kHostValues[12], "user");
+    strcpy(kRuntimeProfile.values[17], "user");
+    mock::put("ro.build.type", "user");
+    mock::put("ro.build.fingerprint", "long-host-fp");
+    mock::properties["ro.build.fingerprint"].serial |= kLongPropertyFlag;
+    kViewMode = ViewMode::RelayFull;
+
+    unsigned checked = 0, mismatches = 0;
+    const std::string consistent =
+        "ro.build.version.incremental=cae3db\n"
+        "ro.build.version.security_patch=2024-02-05\n"
+        "ro.build.type=userdebug\n"
+        "ro.build.fingerprint=Xiaomi/long-host-fp-on-disk\n";
+    assert(verifyBuildPropText("/product/etc/build.prop", consistent.data(), consistent.size(),
+                               &checked, &mismatches));
+    assert(checked == 1 && mismatches == 0);
+
+    checked = mismatches = 0;
+    const std::string stale =
+        "ro.build.version.incremental=OS3.0.303.0.WOATWXM\n"
+        "ro.build.version.security_patch=2024-02-05\n";
+    assert(!verifyBuildPropText("/product/etc/build.prop", stale.data(), stale.size(),
+                                &checked, &mismatches));
+    assert(checked == 1 && mismatches == 1);
+
+    // LocalManufacturer verifies only manufacturer keys rewritten by local mode.
+    memset(&kRuntimeProfile, 0, sizeof(kRuntimeProfile));
+    strcpy(kRuntimeProfile.values[3], "Google");
+    mock::put("ro.product.manufacturer", "OnePlus");
+    mock::put("ro.product.manufacturer_for_attestation", "OPPO");
+    kViewMode = ViewMode::LocalManufacturer;
+    captureHostIdentity();
+    mock::put("ro.product.manufacturer", "Google");
+    mock::put("ro.product.manufacturer_for_attestation", "Google");
+    checked = mismatches = 0;
+    const std::string localOk =
+        "ro.product.manufacturer=Google\n"
+        "ro.product.manufacturer_for_attestation=Google\n"
+        "ro.build.version.incremental=OS3.0.303.0.WOATWXM\n";
+    assert(verifyBuildPropText("/product/etc/build.prop", localOk.data(), localOk.size(),
+                               &checked, &mismatches));
+    assert(checked == 2 && mismatches == 0);
+    checked = mismatches = 0;
+    const std::string localBad = "ro.product.manufacturer=OnePlus\n";
+    assert(!verifyBuildPropText("/product/etc/build.prop", localBad.data(), localBad.size(),
+                                &checked, &mismatches));
+    assert(checked == 1 && mismatches == 1);
+    kViewMode = ViewMode::RelayFull;
+}
+
 int main() {
     nativePolicy("2024-02-05", "2026-10-05");
     nativePolicy("2026-10-05", "2024-02-05");
@@ -444,5 +724,9 @@ int main() {
     localJavaPolicy(false, false);
     localJavaPolicy(false, true);
     mountPropagationParsing();
-    puts("host SPL planning/directFound/native APIs/child-listing policy/Java transaction mocks passed");
+    buildPropRewritePolicy();
+    buildPropReadability();
+    buildPropMountPropagation();
+    buildPropInAppVerification();
+    puts("host SPL planning/directFound/native APIs/child-listing policy/Java transaction/build.prop mocks passed");
 }

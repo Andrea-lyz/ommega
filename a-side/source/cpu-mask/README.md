@@ -63,9 +63,18 @@ hardware attestation.
 The engine uses authenticated pre-specialize companion IPC, private mount
 namespaces, read-only snapshots and inherited mapping replacement. Completion
 uses a shared status page and a pidfd lifetime check, not post-specialize socket
-IPC. Host and unselected-process properties remain unchanged. Readonly short
-prop_info records support at most 91 value bytes. Longer host records are retained;
-the engine never writes them using the short layout.
+IPC. In post-specialize, readable partition build.prop files that contain
+properties rewritten by the active view are projected once with read-only bind
+mounts after verifying non-recursive MS_SLAVE isolation on their covering mounts,
+preserving mount peer-group continuity. The projection is best effort: a file
+that cannot be read, rewritten, labelled, written or bound is skipped and logged,
+the property-area view stays installed, and a `build_props` count reports what
+was mounted. Snapshots use neutral `.tmp-<pid>-*` names, keep the original
+SELinux context, owner, mode and timestamps, and are unlinked once mounted.
+Root-only or unchanged build.prop files and unpatched properties remain
+untouched. Host and unselected-process properties and files remain unchanged. Readonly short prop_info records support at most 91
+value bytes. Longer host records are retained; the engine never writes them using
+the short layout.
 
 After the property view completes, the Java cache update resolves and allocates
 all replacements before writing any field. It covers product identity, SoC,
@@ -85,8 +94,10 @@ The module does not generate a key or run a TEE self-test at app startup.
 
 This is a process-local identity projection, not an Android downgrade, hardware
 virtualization or a hardware attestation of A. Framework APIs, VM behavior,
-resource Configuration, kernel/proc/sysfs, build-property files and actual 32-bit
-execution support remain A's. A failed Java phase must not be interpreted as a
+resource Configuration, kernel/proc/sysfs and actual 32-bit execution support
+remain A's; a projected file still reports the tmpfs device, filesystem type
+and inode through stat/statfs, and its mountinfo entry names the deleted
+snapshot. A failed Java phase must not be interpreted as a
 complete view even when native installation succeeded. Existing global verified-
 boot/SPL overrides are separate and are not changed by this feature.
 

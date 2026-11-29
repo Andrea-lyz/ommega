@@ -590,4 +590,268 @@ int detachPropertyMountPropagation(const AreaFile* areas, size_t count) {
     return 0;
 }
 
+namespace {
+
+constexpr size_t kMaxRewrittenBuildPropBytes = kMaxBuildPropBytes * 2;
+
+bool appendBytes(char** buffer, size_t* length, size_t* capacity,
+                 const char* data, size_t count) {
+    if (count == 0) return true;
+    if (count > kMaxRewrittenBuildPropBytes || *length > kMaxRewrittenBuildPropBytes - count) {
+        errno = EFBIG;
+        return false;
+    }
+    const size_t needed = *length + count + 1;
+    if (needed > *capacity) {
+        size_t nextCapacity = *capacity ? *capacity : 4096;
+        while (nextCapacity < needed) {
+            if (nextCapacity >= kMaxRewrittenBuildPropBytes + 1) {
+                nextCapacity = kMaxRewrittenBuildPropBytes + 1;
+                break;
+            }
+            nextCapacity = nextCapacity > (kMaxRewrittenBuildPropBytes + 1) / 2
+                ? kMaxRewrittenBuildPropBytes + 1
+                : nextCapacity * 2;
+        }
+        char* grown = static_cast<char*>(realloc(*buffer, nextCapacity));
+        if (grown == nullptr) {
+            errno = ENOMEM;
+            return false;
+        }
+        *buffer = grown;
+        *capacity = nextCapacity;
+    }
+    memcpy(*buffer + *length, data, count);
+    *length += count;
+    return true;
+}
+
+const BuildPropReplacement* findBuildPropReplacement(const BuildPropReplacement* replacements,
+                                                     size_t replacementCount,
+                                                     const char* keyBegin, size_t keyLength) {
+    for (size_t i = 0; i < replacementCount; ++i) {
+        const size_t candidateLength = strlen(replacements[i].name);
+        if (candidateLength == keyLength && memcmp(replacements[i].name, keyBegin, keyLength) == 0) {
+            return &replacements[i];
+        }
+    }
+    return nullptr;
+}
+
+bool addUniqueDetachTarget(MountDetachPlan* plan, const char* target) {
+    for (size_t i = 0; i < plan->count; ++i) {
+        if (strcmp(plan->targets[i], target) == 0) return true;
+    }
+    const size_t length = strlen(target);
+    if (plan->count >= kMaxBuildPropFiles + 1 || length >= sizeof(plan->targets[0])) {
+        return false;
+    }
+    memcpy(plan->targets[plan->count], target, length + 1);
+    ++plan->count;
+    return true;
+}
+
+}  // namespace
+
+bool rewriteBuildPropContent(const char* input, size_t inputSize,
+                             const BuildPropReplacement* replacements, size_t replacementCount,
+                             char** output, size_t* outputSize, bool* changed) {
+    if (output == nullptr || outputSize == nullptr || changed == nullptr) {
+        errno = EINVAL;
+        return false;
+    }
+    *output = nullptr;
+    *outputSize = 0;
+    *changed = false;
+    if ((inputSize > 0 && input == nullptr) || inputSize > kMaxBuildPropBytes ||
+        (replacementCount > 0 && replacements == nullptr)) {
+        errno = EINVAL;
+        return false;
+    }
+    for (size_t i = 0; i < replacementCount; ++i) {
+        if (replacements[i].name == nullptr || strncmp(replacements[i].name, "ro.", 3) != 0 ||
+            replacements[i].name[3] == '\0' || replacements[i].value == nullptr ||
+            strchr(replacements[i].value, '\n') != nullptr ||
+            strchr(replacements[i].value, '\r') != nullptr) {
+            errno = EINVAL;
+            return false;
+        }
+    }
+    if (inputSize == 0 || replacementCount == 0) return true;
+    if (memchr(input, '\0', inputSize) != nullptr) {
+        errno = EINVAL;
+        return false;
+    }
+
+    size_t capacity = inputSize + 256;
+    if (capacity > kMaxRewrittenBuildPropBytes + 1) capacity = kMaxRewrittenBuildPropBytes + 1;
+    char* buffer = static_cast<char*>(malloc(capacity));
+    if (buffer == nullptr) {
+        errno = ENOMEM;
+        return false;
+    }
+    size_t length = 0;
+    bool anyChanged = false;
+
+    // One assignment per line, matching init and Java Properties: a trailing
+    // backslash never continues the value into the next line.
+    const char* cursor = input;
+    const char* const end = input + inputSize;
+    while (cursor < end) {
+        const char* lineEnd = static_cast<const char*>(
+            memchr(cursor, '\n', static_cast<size_t>(end - cursor)));
+        const char* nextCursor = lineEnd ? lineEnd + 1 : end;
+        const char* contentEnd = lineEnd ? lineEnd : end;
+        if (contentEnd > cursor && contentEnd[-1] == '\r') --contentEnd;
+
+        BuildPropAssignment assignment{};
+        const BuildPropReplacement* replacement = nullptr;
+        if (parseBuildPropAssignment(cursor, contentEnd, &assignment)) {
+            replacement = findBuildPropReplacement(replacements, replacementCount,
+                                                   assignment.keyBegin, assignment.keyLength);
+        }
+
+        bool copied = false;
+        const size_t valueLength = replacement ? strlen(replacement->value) : 0;
+        const bool alreadyMatches = replacement != nullptr &&
+            assignment.valueLength == valueLength &&
+            memcmp(assignment.valueBegin, replacement->value, valueLength) == 0;
+        if (replacement != nullptr && !alreadyMatches) {
+            copied = appendBytes(&buffer, &length, &capacity, cursor,
+                                 static_cast<size_t>(assignment.eqPos - cursor) + 1) &&
+                     appendBytes(&buffer, &length, &capacity, replacement->value, valueLength) &&
+                     appendBytes(&buffer, &length, &capacity, contentEnd,
+                                 static_cast<size_t>(nextCursor - contentEnd));
+            anyChanged = true;
+        } else {
+            copied = appendBytes(&buffer, &length, &capacity, cursor,
+                                 static_cast<size_t>(nextCursor - cursor));
+        }
+
+        if (!copied) {
+            const int error = errno;
+            free(buffer);
+            errno = error;
+            return false;
+        }
+        cursor = nextCursor;
+    }
+
+    if (!anyChanged) {
+        free(buffer);
+        return true;
+    }
+    buffer[length] = '\0';
+    *output = buffer;
+    *outputSize = length;
+    *changed = true;
+    return true;
+}
+
+int planBuildPropMountDetaches(const char* mountInfoText, const AreaFile* files, size_t count,
+                               MountDetachPlan* plan) {
+    if (plan == nullptr) {
+        errno = EINVAL;
+        return -1;
+    }
+    plan->count = 0;
+    if (count == 0) return 0;
+    if (mountInfoText == nullptr || files == nullptr || count > kMaxBuildPropFiles) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!isAllowedBuildPropPath(files[i].path)) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+
+    char covering[512];
+    const MountPropagationCheck devCheck =
+        inspectCoveringMountPropagation(mountInfoText, "/dev", covering, sizeof(covering));
+    if (devCheck == MountPropagationCheck::MissingOrBad || strcmp(covering, "/dev") != 0) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (devCheck == MountPropagationCheck::Shared && !addUniqueDetachTarget(plan, "/dev")) {
+        errno = E2BIG;
+        return -1;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        const MountPropagationCheck check =
+            inspectCoveringMountPropagation(mountInfoText, files[i].path, covering, sizeof(covering));
+        if (check == MountPropagationCheck::MissingOrBad || isUnderDevMount(covering)) {
+            errno = EPERM;
+            return -1;
+        }
+        if (check == MountPropagationCheck::Shared && !addUniqueDetachTarget(plan, covering)) {
+            errno = E2BIG;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+bool verifyBuildPropMountIsolation(const char* mountInfoText, const AreaFile* files, size_t count) {
+    if (count == 0) return true;
+    if (mountInfoText == nullptr || files == nullptr || count > kMaxBuildPropFiles) return false;
+    char covering[512];
+    if (inspectCoveringMountPropagation(mountInfoText, "/dev", covering, sizeof(covering)) !=
+            MountPropagationCheck::Isolated ||
+        strcmp(covering, "/dev") != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!isAllowedBuildPropPath(files[i].path)) return false;
+        if (inspectCoveringMountPropagation(mountInfoText, files[i].path, covering,
+                                            sizeof(covering)) != MountPropagationCheck::Isolated ||
+            isUnderDevMount(covering)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Detaches only shared covering mounts for build.prop bind targets using
+// non-recursive MS_SLAVE, leaving already-isolated mounts and all unrelated
+// child mounts untouched so peer-group continuity is preserved.
+int detachBuildPropMountPropagation(const AreaFile* files, size_t count) {
+    if (count == 0) return 0;
+    if (files == nullptr || count > kMaxBuildPropFiles) {
+        errno = EINVAL;
+        return -1;
+    }
+    char* mountInfo = readMountInfo();
+    if (mountInfo == nullptr) return -1;
+
+    MountDetachPlan plan{};
+    const int planned = planBuildPropMountDetaches(mountInfo, files, count, &plan);
+    const int planError = errno;
+    freeMountInfo(mountInfo);
+    if (planned != 0) {
+        errno = planError;
+        return -1;
+    }
+
+    for (size_t i = 0; i < plan.count; ++i) {
+        if (mount(nullptr, plan.targets[i], nullptr, MS_SLAVE, nullptr) != 0) {
+            return -1;
+        }
+    }
+
+    // Fail closed: re-read mountinfo and verify /dev and every build.prop
+    // covering mount are isolated before attempting any bind mount.
+    mountInfo = readMountInfo();
+    if (mountInfo == nullptr) return -1;
+    const bool isolated = verifyBuildPropMountIsolation(mountInfo, files, count);
+    freeMountInfo(mountInfo);
+    if (!isolated) {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
 }  // namespace maskcpu

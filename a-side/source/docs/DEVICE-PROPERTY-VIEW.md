@@ -131,7 +131,8 @@ A successful view logs, from the companion:
 ```
 MaskCPU : host original readonly values unchanged=yes checked=<n> uncovered_partition_aliases=<n>
 MaskCPU : companion metadata reply: sent=yes areas=<n> patches=<n> reply_fds=0 status=0
-MaskCPU : companion post-specialize shared status: areas=<n> status=0 uid=<uid> pidfd_bound=yes
+MaskCPU : companion post-specialize shared status: areas=<n> build_props=<n> status=0 uid=<uid> pidfd_bound=yes mode=<relay|local>
+MaskCPU : build.prop view: readable=<n> projected=<n> checked=<n> mismatches=<n> verified=<yes|no>
 ```
 
 These lines confirm only the companion stage; the app's final self-check
@@ -144,9 +145,29 @@ An optional B property absent on the host is reported as
 ## Limits
 
 The view does not change A's global properties, does not affect unselected
-applications, and does not add properties the host does not define. Build-property
-files, kernel and hardware behavior remain A's; a long unpatchable fingerprint
-stays a host value. This view neither changes native firmware version sources
+applications, and does not add properties the host does not define. Readable
+partition build-property files that assign properties rewritten by the active
+view are projected once in the application's final mount namespace with
+read-only bind mounts so they agree with live property values; root-only or
+unchanged files and unpatched properties (such as retained host SPL or long
+unpatchable fingerprints) stay untouched, and covering mounts are detached only
+with non-recursive `MS_SLAVE` so mount peer-group continuity is preserved.
+
+This projection is best effort and never decides whether the view succeeded: a
+file that cannot be read, rewritten, labelled, written or bound is skipped and
+reported, the property-area view stays installed, and `build_props` in the
+companion status line reports how many files were actually mounted. Snapshots
+use neutral `.tmp-<pid>-*` names so no module name reaches mountinfo, keep the
+original SELinux context, owner, mode and timestamps, and are unlinked after the
+mounts are installed.
+
+Projected files are still distinguishable from the partition files they cover:
+mountinfo carries a file-level tmpfs mount whose root names the deleted
+snapshot, and `stat`/`statfs` on the path report the tmpfs device, filesystem
+type and inode, with a `ctime` from when the snapshot was created. The in-app
+self-check reads only files that report the `/dev` device, so unprojected files
+are counted as unprojected instead of as mismatches.
+Kernel and hardware behavior remain A's. This view neither changes native firmware version sources
 nor bypasses the remote `a-native-v1` admission contract. B must independently
 match A's native four-tag target and revision; a product-identity view is not
 proof of hardware acceptance, Wallet compatibility or payment/card support.

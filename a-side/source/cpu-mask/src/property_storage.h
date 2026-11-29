@@ -59,10 +59,26 @@ enum class MountPropagationCheck {
     MissingOrBad,
 };
 
+static_assert(kMaxBuildPropFiles <= kMaxAreas);
+
+bool rewriteBuildPropContent(const char* input, size_t inputSize,
+                             const BuildPropReplacement* replacements, size_t replacementCount,
+                             char** output, size_t* outputSize, bool* changed);
+
 MountPropagationCheck inspectCoveringMountPropagation(const char* mountInfoText,
                                                       const char* targetPath,
                                                       char* coveringMountPoint,
                                                       size_t capacity);
 int detachPropertyMountPropagation(const AreaFile* areas, size_t count);
+
+struct MountDetachPlan {
+    char targets[kMaxBuildPropFiles + 1][512];
+    size_t count;
+};
+
+int planBuildPropMountDetaches(const char* mountInfoText, const AreaFile* files, size_t count,
+                               MountDetachPlan* plan);
+bool verifyBuildPropMountIsolation(const char* mountInfoText, const AreaFile* files, size_t count);
+int detachBuildPropMountPropagation(const AreaFile* files, size_t count);
 
 }  // namespace maskcpu
