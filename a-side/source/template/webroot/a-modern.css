@@ -235,7 +235,7 @@ body.om-modern.om-dialog-open .floating-btn { opacity:0; pointer-events:none; tr
 
 /* Legacy sheet form content follows the same field and type scale. */
 .om-modern md-dialog .field textarea {
-  width: 100%; min-height: 120px; padding: 12px; resize: vertical;
+  width: 100%; height: 120px; min-height: 120px; padding: 12px; resize: none;
   border: 1px solid var(--om-line); border-radius: 13px;
   background: var(--om-bg); color: var(--om-ink); font: inherit;
 }
@@ -481,34 +481,19 @@ body.om-modern::before { content:""; position:fixed; inset:0; z-index:-1; pointe
 /* Typing lifts the pane a little further and lights it with the accent.
    The legacy focus rule above loses its ring to the glass shadow otherwise. */
 .om-modern #om-app-search:focus { outline:0; background-color:var(--om-glass-dialog); transform:translateY(-1px); box-shadow:inset 1.5px 1.5px 0 -.5px var(--om-glass-rim), inset 0 0 0 1.5px color-mix(in srgb, var(--om-accent) 55%, transparent), inset 0 0 18px color-mix(in srgb, var(--om-accent) 10%, transparent), 0 0 0 4px color-mix(in srgb, var(--om-accent) 18%, transparent), 0 4px 8px var(--om-glass-drop), 0 18px 38px color-mix(in srgb, var(--om-accent) 20%, transparent); }
+/* The shared design tilts the emblem by -5deg and counter-rotates its icon;
+   A keeps the glass bead upright. Its tones read green (healthy), red
+   (failed) and white (unknown or no record) instead of the blue accent;
+   warn keeps its amber. */
+.om-modern .status-emblem, .om-modern .status-emblem .icon { transform:none; }
+.om-modern .status-emblem:not(.error):not(.warn):not(.unknown):not(.muted) { background-color:#c8f2da; color:#1f9a5a; }
+@media(prefers-color-scheme:dark){ :root:not([data-theme=light]) .om-modern .status-emblem:not(.error):not(.warn):not(.unknown):not(.muted) { background-color:var(--success); color:var(--success-soft); } }
+:root[data-theme=dark] .om-modern .status-emblem:not(.error):not(.warn):not(.unknown):not(.muted) { background-color:var(--success); color:var(--success-soft); }
+.om-modern .status-emblem:is(.unknown, .muted) { background-color:#fff; color:var(--muted); }
+@media(prefers-color-scheme:dark){ :root:not([data-theme=light]) .om-modern .status-emblem:is(.unknown, .muted) { background-color:rgb(255 255 255 / 16%); color:#e6e7f0; } }
+:root[data-theme=dark] .om-modern .status-emblem:is(.unknown, .muted) { background-color:rgb(255 255 255 / 16%); color:#e6e7f0; }
 .om-modern .status-emblem { background-image:radial-gradient(110% 80% at 30% 0%, rgb(255 255 255 / 30%), transparent 62%); box-shadow:inset 0 1px 0 rgb(255 255 255 / 40%), inset 0 -2px 3px rgb(0 0 0 / 14%), 0 6px 16px var(--om-glass-drop); }
 .om-modern :is(.badge, .om-cert-count, .om-soter-count) { background-image:linear-gradient(180deg, var(--om-glass-sheen), transparent 75%); box-shadow:inset 0 1px 0 var(--om-glass-rim), inset 0 -1px 0 var(--om-glass-shade), 0 1px 3px var(--om-glass-drop); }
-/* Switch tracks are recessed glass: shaded upper inner rim, lit lower rim. */
-.om-modern :is(.switch span, .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #ommega-global-scope input) { background-image:linear-gradient(180deg, var(--om-glass-well), transparent 60%); box-shadow:inset 0 1.5px 3px var(--om-glass-well), 0 1px 0 var(--om-glass-rim); }
-/* On, the track becomes raised tinted glass: a glossy top and a soft accent
-   glow. A recessed rim on the coloured track read as a stray light edge. */
-.om-modern :is(.switch input:checked + span, .om-compat-settings input[type="checkbox"]:checked, #ommega-capability-dialog .ommega-capability-switch:checked, #ommega-global-scope input:checked) { background-image:linear-gradient(180deg, rgb(255 255 255 / 34%), rgb(255 255 255 / 0%) 58%); box-shadow:inset 0 1px 0 rgb(255 255 255 / 40%), inset 0 -1.5px 2px rgb(0 0 0 / 16%), 0 3px 10px color-mix(in srgb, var(--om-accent) 34%, transparent); }
-/* Switch thumb: a glossy bead at rest; pressed, it widens into a clear lens
-   that bends the track colour at its rim. Position and size are separate
-   variables so the checked offset and the press scale compose. */
-.om-modern .switch span::after { --om-thumb-x:0px; transform:translateX(var(--om-thumb-x)) scale(var(--om-thumb-s, 1)); background-image:radial-gradient(85% 65% at 35% 22%, rgb(255 255 255 / 85%), rgb(255 255 255 / 0%) 68%); box-shadow:inset 0 1px 0 rgb(255 255 255 / 70%), inset 0 -1.5px 2px rgb(0 0 0 / 16%), 0 2px 5px rgb(0 0 0 / 24%); transition:transform .32s cubic-bezier(.34, 1.56, .64, 1), background-color .18s, box-shadow .18s; }
-.om-modern .switch input:checked + span::after { --om-thumb-x:20px; transform:translateX(var(--om-thumb-x)) scale(var(--om-thumb-s, 1)); }
-.om-modern .switch input:active:not(:disabled) + span::after { --om-thumb-s:1.35; background-color:rgb(255 255 255 / 22%); background-image:none; box-shadow:inset 1px 1px 0 -.5px rgb(255 255 255 / 85%), inset -1px -1px 0 -.5px rgb(255 255 255 / 40%), 0 2px 8px rgb(0 0 0 / 18%); -webkit-backdrop-filter:blur(.5px) saturate(1.6) brightness(1.08); backdrop-filter:blur(.5px) saturate(1.6) brightness(1.08); }
-.om-refract .om-modern .switch input:active:not(:disabled) + span::after { -webkit-backdrop-filter:url(#om-liquid-lens-20); backdrop-filter:url(#om-liquid-lens-20); }
-/* The settings, capability and global scope switches draw their 18 px thumb
-   on ::before. */
-.om-modern .om-compat-settings input[type="checkbox"]::before,
-.om-modern #ommega-capability-dialog .ommega-capability-switch::before,
-.om-modern #ommega-global-scope input::before { --om-thumb-x:0px; transform:translateX(var(--om-thumb-x)) scale(var(--om-thumb-s, 1)); background-image:radial-gradient(85% 65% at 35% 22%, rgb(255 255 255 / 85%), rgb(255 255 255 / 0%) 68%); box-shadow:inset 0 1px 0 rgb(255 255 255 / 70%), inset 0 -1.5px 2px rgb(0 0 0 / 16%), 0 2px 5px rgb(0 0 0 / 24%); transition:transform .32s cubic-bezier(.34, 1.56, .64, 1), background-color .18s, box-shadow .18s; }
-.om-modern .om-compat-settings input[type="checkbox"]:checked::before,
-.om-modern #ommega-global-scope input:checked::before { --om-thumb-x:20px; transform:translateX(var(--om-thumb-x)) scale(var(--om-thumb-s, 1)); }
-.om-modern #ommega-capability-dialog .ommega-capability-switch:checked::before { --om-thumb-x:16px; transform:translateX(var(--om-thumb-x)) scale(var(--om-thumb-s, 1)); }
-.om-modern .om-compat-settings input[type="checkbox"]:active:not(:disabled)::before,
-.om-modern #ommega-capability-dialog .ommega-capability-switch:active:not(:disabled)::before,
-.om-modern #ommega-global-scope input:active:not(:disabled)::before { --om-thumb-s:1.35; background-color:rgb(255 255 255 / 22%); background-image:none; box-shadow:inset 1px 1px 0 -.5px rgb(255 255 255 / 85%), inset -1px -1px 0 -.5px rgb(255 255 255 / 40%), 0 2px 8px rgb(0 0 0 / 18%); -webkit-backdrop-filter:blur(.5px) saturate(1.6) brightness(1.08); backdrop-filter:blur(.5px) saturate(1.6) brightness(1.08); }
-.om-refract .om-modern .om-compat-settings input[type="checkbox"]:active:not(:disabled)::before,
-.om-refract .om-modern #ommega-capability-dialog .ommega-capability-switch:active:not(:disabled)::before,
-.om-refract .om-modern #ommega-global-scope input:active:not(:disabled)::before { -webkit-backdrop-filter:url(#om-liquid-lens-18); backdrop-filter:url(#om-liquid-lens-18); }
 /* Buttons are static glass. Primary ones stay tinted with a glossy top and a
    shaded base; secondary buttons and choice cards are clear glass. */
 .om-modern :is(.primary-button, .om-button:not(.secondary), .unit-btn.selected) { background-image:linear-gradient(180deg, rgb(255 255 255 / 26%), rgb(255 255 255 / 0%) 55%); box-shadow:inset 0 1px 0 rgb(255 255 255 / 38%), inset 0 -1.5px 2px rgb(0 0 0 / 18%), 0 3px 10px color-mix(in srgb, var(--om-accent) 28%, transparent); }
@@ -521,9 +506,6 @@ body.om-modern::before { content:""; position:fixed; inset:0; z-index:-1; pointe
    (adaptLegacyDialogs in modern.js). */
 .om-modern :is(.om-preference-dialog, .ommega-auth-modal)::backdrop { background:var(--om-glass-scrim); }
 .om-modern :is(.om-preference-dialog, .ommega-auth-modal) { background-color:var(--om-glass-dialog); background-image:linear-gradient(180deg, var(--om-glass-sheen), transparent 140px); border-color:transparent; -webkit-backdrop-filter:blur(18px) saturate(1.9) brightness(1.04); backdrop-filter:blur(18px) saturate(1.9) brightness(1.04); box-shadow:inset 1.5px 1.5px 0 -.5px var(--om-glass-rim), inset 0 0 0 1px var(--om-glass-glow), 0 18px 50px rgb(0 0 0 / 24%); }
-/* The global scope switch is off-white with a dark thumb in the injected
-   glue style; match the other switches' muted off state. */
-.om-modern #ommega-global-scope input:not(:checked) { border-color:var(--om-muted); color:var(--om-muted); background-color:var(--om-raised); }
 /* Reduce transparency: solid surfaces, no ambient layer, no lens. */
 @media (prefers-reduced-transparency: reduce) {
   body.om-modern::before { display:none; }
@@ -535,10 +517,33 @@ body.om-modern::before { content:""; position:fixed; inset:0; z-index:-1; pointe
   .om-modern .om-icon-button, .om-modern #om-app-search, .om-modern :is(.om-button.secondary, .secondary-button, .interval-chip, .source-card) { background-color:var(--om-raised); }
   .om-modern :is(.om-preference-dialog, .ommega-auth-modal) { background-color:var(--om-surface); -webkit-backdrop-filter:none; backdrop-filter:none; }
   .om-modern :is(.om-preference-dialog, .ommega-auth-modal)::backdrop { background:rgb(24 25 35 / 48%); }
-  .om-modern #ommega-global-scope input:active:not(:disabled)::before, .om-refract .om-modern #ommega-global-scope input:active:not(:disabled)::before { background-color:var(--om-surface); -webkit-backdrop-filter:none; backdrop-filter:none; }
-  .om-modern .switch input:active:not(:disabled) + span::after, .om-refract .om-modern .switch input:active:not(:disabled) + span::after,
-  .om-modern .om-compat-settings input[type="checkbox"]:active:not(:disabled)::before, .om-refract .om-modern .om-compat-settings input[type="checkbox"]:active:not(:disabled)::before,
-  .om-modern #ommega-capability-dialog .ommega-capability-switch:active:not(:disabled)::before, .om-refract .om-modern #ommega-capability-dialog .ommega-capability-switch:active:not(:disabled)::before { background-color:var(--om-surface); -webkit-backdrop-filter:none; backdrop-filter:none; }
+  .om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input):active:not(:disabled)::before,
+  .om-modern .switch input:active:not(:disabled) + span::after { background-color:var(--om-switch-thumb); -webkit-backdrop-filter:none; backdrop-filter:none; }
   .om-modern .om-nav.om-liquid, .om-modern .om-nav.om-liquid-refract { background:var(--om-surface); -webkit-backdrop-filter:none; backdrop-filter:none; }
 }
 body:not([data-om-property-mode="local"]) .om-props-local, body:not([data-om-property-mode="remote"]) .om-props-remote { display: none; }
+
+/* Switches: one clean design for every switch in A - the vendor .switch span,
+   the glue's role="switch" inputs, app detail policy rows and the diagnostics
+   toggle (inputs inside a .switch are its hidden hit area and are drawn by
+   its span). A pale track that turns fresh green when on and a white thumb with
+   a soft shadow. Pressed, the thumb stretches towards its travel and becomes a
+   clear lens that refracts the track (om-liquid-lens-26, Chromium only). */
+.om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input) { appearance:none; -webkit-appearance:none; position:relative; flex:none; box-sizing:border-box; width:42px; height:24px; min-height:24px; padding:0; border:0; border-radius:999px; background:var(--om-switch-off); box-shadow:inset 0 0 0 .5px rgb(0 0 0 / 6%); color:var(--om-switch-thumb); cursor:pointer; transition:background-color .25s ease, box-shadow .25s ease; }
+.om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input):checked { background:var(--om-switch-on); box-shadow:inset 0 0 0 .5px rgb(0 0 0 / 4%), 0 2px 8px color-mix(in srgb, var(--om-switch-on) 20%, transparent); }
+.om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input)::before { content:""; display:block; position:absolute; top:2px; left:2px; width:20px; height:20px; border-radius:50%; background:var(--om-switch-thumb); box-shadow:0 1px 3px rgb(0 0 0 / 16%), 0 0 0 .5px rgb(0 0 0 / 5%); transform:translateX(var(--om-thumb-x, 0px)) scaleX(var(--om-thumb-sx, 1)); transform-origin:left center; transition:transform .32s cubic-bezier(.34, 1.4, .64, 1), background-color .2s, box-shadow .2s; }
+.om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input)::after { content:none; }
+.om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input):checked::before { --om-thumb-x:18px; transform-origin:right center; }
+.om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input):disabled { opacity:.45; cursor:not-allowed; }
+.om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input):focus-visible { outline:3px solid color-mix(in srgb, var(--om-switch-on) 45%, transparent); outline-offset:2px; }
+.om-modern .switch { width:42px; }
+.om-modern .switch span { box-sizing:border-box; width:42px; height:24px; border:0; border-radius:999px; background:var(--om-switch-off); box-shadow:inset 0 0 0 .5px rgb(0 0 0 / 6%); transition:background-color .25s ease, box-shadow .25s ease; }
+.om-modern .switch input:checked + span { background:var(--om-switch-on); border:0; box-shadow:inset 0 0 0 .5px rgb(0 0 0 / 4%), 0 2px 8px color-mix(in srgb, var(--om-switch-on) 20%, transparent); }
+.om-modern .switch span::after { top:14px; left:2px; width:20px; height:20px; border-radius:50%; background:var(--om-switch-thumb); box-shadow:0 1px 3px rgb(0 0 0 / 16%), 0 0 0 .5px rgb(0 0 0 / 5%); transform:translateX(var(--om-thumb-x, 0px)) scaleX(var(--om-thumb-sx, 1)); transform-origin:left center; transition:transform .32s cubic-bezier(.34, 1.4, .64, 1), background-color .2s, box-shadow .2s; }
+.om-modern .switch input:checked + span::after { --om-thumb-x:18px; background:var(--om-switch-thumb); transform:translateX(var(--om-thumb-x, 0px)) scaleX(var(--om-thumb-sx, 1)); transform-origin:right center; }
+.om-modern .switch input:disabled + span { opacity:.45; }
+.om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input):active:not(:disabled)::before,
+.om-modern .switch input:active:not(:disabled) + span::after { --om-thumb-sx:1.22; background-color:rgb(255 255 255 / 30%); box-shadow:inset 1px 1px 0 -.5px rgb(255 255 255 / 90%), inset -1px -1px 0 -.5px rgb(255 255 255 / 45%), 0 2px 8px rgb(0 0 0 / 16%); -webkit-backdrop-filter:blur(.5px) saturate(1.6) brightness(1.08); backdrop-filter:blur(.5px) saturate(1.6) brightness(1.08); }
+.om-refract .om-modern :is(input[type="checkbox"][role="switch"], .om-compat-settings input[type="checkbox"], #ommega-capability-dialog .ommega-capability-switch, #om-app-detail .om-app-policy-row input, .om-diag-switch input[type="checkbox"]):not(.switch input):active:not(:disabled)::before,
+.om-refract .om-modern .switch input:active:not(:disabled) + span::after { -webkit-backdrop-filter:url(#om-liquid-lens-20); backdrop-filter:url(#om-liquid-lens-20); }
+

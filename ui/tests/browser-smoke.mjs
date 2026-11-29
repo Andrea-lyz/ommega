@@ -64,15 +64,10 @@ try {
     } else {
       assert.equal(await page.locator('#om-b-relay-id').textContent(),'dedicated-b');
       await page.locator('[data-om-view=settings]').click();
-      const compat = page.locator('#ommega-global-compat');
-      await page.waitForFunction(()=>document.getElementById('ommega-global-compat')?.disabled===false);
-      await compat.check();
-      await page.locator('#ommega-global-compat-status').filter({hasText:/已保存|Saved/}).waitFor();
-      assert.equal(await compat.isChecked(),true);
+      // Positive key ID compatibility is deprecated and no longer shown.
+      await page.waitForSelector('#om-capability-mask-slot');
+      assert.equal(await page.locator('#ommega-global-compat').count(),0);
       assert.equal(await page.locator('#mode-compat').count(),0);
-      await compat.uncheck();
-      await page.locator('#ommega-global-compat-status').filter({hasText:/已保存|Saved/}).waitFor();
-      assert.equal(await compat.isChecked(),false);
       assert.deepEqual(await page.locator('#om-language option').evaluateAll(options=>options.map(option=>option.value)),['auto','zh-CN','en']);
       assert.deepEqual(await page.evaluate(async()=>Object.keys(await(await fetch('./locales/languages.json')).json()).sort()),['en','zh-CN']);
       assert.equal(await page.locator('#om-legacy-settings').isVisible(),false);

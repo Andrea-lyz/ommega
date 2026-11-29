@@ -305,11 +305,9 @@ try {
       assert.equal(await page.locator('[id="checkbox-com.example.wallet"]').evaluate(el=>el.checked),true);
       await page.keyboard.press('Escape');
       await page.locator('[data-om-view=settings]').click();
-      await page.waitForFunction(()=>document.getElementById('ommega-global-compat')?.disabled===false);
-      await page.evaluate(()=>{targetCompat='version = 1\n[positive_key_id]\nenabled = true\n';document.getElementById('ommega-global-compat').disabled=true;});
+      // The deprecated positive key ID switch is not mounted; refresh skips it.
+      assert.equal(await page.locator('#ommega-global-compat').count(),0);
       await button.click();await page.waitForFunction(selector=>document.querySelector(selector).getAttribute('aria-busy')==='false',selector);
-      assert.equal(await page.locator('#ommega-global-compat').isChecked(),true);
-      assert.equal(await page.locator('#ommega-global-compat').isEnabled(),true);
       assert.match(await page.locator('#om-updated').textContent(),/状态读取于|Status read at/);
     } else {
       assert.match(await page.locator('#server-state').textContent(),/服务器已连接|Server connected/);

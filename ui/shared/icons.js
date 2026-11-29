@@ -7,6 +7,7 @@ const paths = {
   "shield-error": "<path d=\"M12 2.8 19 5.5v5.7c0 4.4-2.6 7.8-7 10-4.4-2.2-7-5.6-7-10V5.5L12 2.8Z\"/><path d=\"m9.5 9.5 5 5m0-5-5 5\"/>",
   "shield-alert": "<path d=\"M12 2.8 19 5.5v5.7c0 4.4-2.6 7.8-7 10-4.4-2.2-7-5.6-7-10V5.5L12 2.8Z\"/><path d=\"M12 8v4.5m0 3h.01\"/>",
   "grid": "<rect x=\"3.5\" y=\"3.5\" width=\"7\" height=\"7\" rx=\"2\"/><rect x=\"13.5\" y=\"3.5\" width=\"7\" height=\"7\" rx=\"2\"/><rect x=\"3.5\" y=\"13.5\" width=\"7\" height=\"7\" rx=\"2\"/><rect x=\"13.5\" y=\"13.5\" width=\"7\" height=\"7\" rx=\"2\"/>",
+  "dashboard": "<rect x=\"3.5\" y=\"3.5\" width=\"7\" height=\"9\" rx=\"2\"/><rect x=\"13.5\" y=\"3.5\" width=\"7\" height=\"5\" rx=\"2\"/><rect x=\"13.5\" y=\"11.5\" width=\"7\" height=\"9\" rx=\"2\"/><rect x=\"3.5\" y=\"15.5\" width=\"7\" height=\"5\" rx=\"2\"/>",
   "apps": "<rect x=\"3\" y=\"3\" width=\"8\" height=\"8\" rx=\"2.5\"/><rect x=\"13\" y=\"3\" width=\"8\" height=\"8\" rx=\"2.5\"/><rect x=\"3\" y=\"13\" width=\"8\" height=\"8\" rx=\"2.5\"/><rect x=\"13\" y=\"13\" width=\"8\" height=\"8\" rx=\"2.5\"/>",
   "settings": "<path d=\"M4 7h16M4 17h16\"/><circle cx=\"9\" cy=\"7\" r=\"2.5\"/><circle cx=\"15\" cy=\"17\" r=\"2.5\"/>",
   "link": "<path d=\"m9.5 14.5 5-5M7 16.8l-1 .9a3.7 3.7 0 0 1-5.2-5.2l3-3a3.7 3.7 0 0 1 5.2 0M17 7.2l1-.9a3.7 3.7 0 1 1 5.2 5.2l-3 3a3.7 3.7 0 0 1-5.2 0\" transform=\"translate(0 .2) scale(.92)\"/>",
@@ -36,8 +37,9 @@ const paths = {
   "help": "<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1.1-1.5 2.3M12 17h.01\"/>",
 };
 
-// The packaged pages use a few shorter names for the same glyphs.
-const aliases = {overview: 'grid'};
+// The packaged pages use a few shorter names for the same glyphs. Overview
+// uses the staggered dashboard panes so it never reads like the Apps grid.
+const aliases = {overview: 'dashboard'};
 
 export const iconNames = Object.freeze(Object.keys(paths));
 

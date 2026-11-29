@@ -46,7 +46,7 @@ export function formatTime(seconds) {
 }
 export function setText(id, value) { const element = document.getElementById(id); if (element) element.textContent = String(value ?? '—'); }
 // The icon set is shared with the design prototype; see icons.js.
-export {icon} from './icons.js';
+export {icon} from './icons.js?v=icons-2';
 
 // `spawn: true` starts commands through ksu.spawn when the manager offers it.
 // ksu.exec runs the whole command inside the JavaScript call, so a 400 ms read

@@ -1,4 +1,4 @@
-import {text} from './ui-kit.js?v=material-ui-6';
+import {text} from './ui-kit.js?v=material-ui-7';
 const en = {
   '查看设备端的本机状态与连接配置。':'View local status and connection settings on the device.',
   '配置 B 端与转发服务器的连接。':'Configure the B device connection to the relay server.',
