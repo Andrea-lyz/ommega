@@ -225,15 +225,14 @@ impl KeyMintTa {
                     .compute_hmac_sha256(&*self.imp.hmac, &*self.imp.hkdf, data)
             })?;
 
-        let key_result = self.finish_keyblob_creation(crate::keys::KeyblobCreation {
-            params: &RPC_P256_KEYGEN_PARAMS,
-            attestation_key: None,
+        let key_result = self.finish_keyblob_creation(
+            &RPC_P256_KEYGEN_PARAMS,
+            None,
             chars,
             key_material,
-            purpose: keyblob::SlotPurpose::KeyGeneration,
-            auth_signing_chain: None,
-            manufacturer_override: None,
-        })?;
+            keyblob::SlotPurpose::KeyGeneration,
+            None,
+        )?;
 
         Ok((
             MacedPublicKey {

@@ -634,13 +634,7 @@ impl IKeyMintDevice for KeyMintWrapper {
     > {
         let decision =
             self.resolve_auth_signing(keyParams, attestation_key.is_some(), None, &[])?;
-        let manufacturer_override = self.resolve_local_manufacturer_override(keyParams, &[]);
-        self.generate_key_with_policy(
-            keyParams,
-            attestation_key,
-            decision,
-            manufacturer_override.as_deref(),
-        )
+        self.generate_key_with_policy(keyParams, attestation_key, decision)
     }
 
     fn importKey(
@@ -925,32 +919,6 @@ impl KeyMintWrapper {
             })
     }
 
-    pub fn resolve_local_manufacturer_override(
-        &self,
-        params: &[crate::android::hardware::security::keymint::KeyParameter::KeyParameter],
-        caller_packages: &[String],
-    ) -> Option<Vec<u8>> {
-        let mut has_manufacturer_tag = false;
-        let mut aaid_der = None;
-        for param in params {
-            if param.tag == Tag::ATTESTATION_ID_MANUFACTURER
-                && matches!(&param.value, KeyParameterValue::Blob(_))
-            {
-                has_manufacturer_tag = true;
-            }
-            if param.tag == Tag::ATTESTATION_APPLICATION_ID {
-                if let KeyParameterValue::Blob(value) = &param.value {
-                    aaid_der = Some(value.as_slice());
-                }
-            }
-        }
-        crate::local_device_props::manufacturer_override_for_caller(
-            has_manufacturer_tag,
-            aaid_der,
-            caller_packages,
-        )
-    }
-
     pub fn generate_key_with_policy(
         &self,
         key_params: &[crate::android::hardware::security::keymint::KeyParameter::KeyParameter],
@@ -958,7 +926,6 @@ impl KeyMintWrapper {
             &crate::android::hardware::security::keymint::AttestationKey::AttestationKey,
         >,
         authorize_on_a: bool,
-        manufacturer_override: Option<&[u8]>,
     ) -> rsbinder::status::Result<
         crate::android::hardware::security::keymint::KeyCreationResult::KeyCreationResult,
     > {
@@ -981,7 +948,6 @@ impl KeyMintWrapper {
             key_params: key_parameters,
             attestation_key,
             authorize_on_a,
-            manufacturer_override: manufacturer_override.map(ToOwned::to_owned),
         };
         charge(TaOp::KeyGen);
         let result = {
@@ -1895,7 +1861,6 @@ mod tests {
         );
 
         let generated = ta.process_req(PerformOpReq::DeviceGenerateKey(GenerateKeyRequest {
-            manufacturer_override: None,
             key_params: vec![
                 KeyParam::Purpose(kmr_wire::keymint::KeyPurpose::Sign),
                 KeyParam::Algorithm(kmr_wire::keymint::Algorithm::Hmac),

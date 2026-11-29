@@ -926,12 +926,7 @@ impl KeyMintTa {
     /// Start a generateKey request; finish a returned remote step with
     /// [`Self::finish_remote_generate_key`] after [`RemoteKeyGeneration::attest`].
     pub fn begin_generate_key(&mut self, req: GenerateKeyRequest) -> GenerateKeyStep {
-        match self.start_generate_key(
-            &req.key_params,
-            req.attestation_key,
-            req.authorize_on_a,
-            req.manufacturer_override.as_deref(),
-        ) {
+        match self.start_generate_key(&req.key_params, req.attestation_key, req.authorize_on_a) {
             Ok(KeyGeneration::Remote(remote)) => GenerateKeyStep::Remote(remote),
             Ok(KeyGeneration::Done(ret)) => GenerateKeyStep::Done(generate_key_response(Ok(ret))),
             Err(error) => GenerateKeyStep::Done(generate_key_response(Err(error))),
@@ -1032,14 +1027,11 @@ impl KeyMintTa {
                 Ok(_ret) => op_ok_rsp(PerformOpRsp::DeviceAddRngEntropy(AddRngEntropyResponse {})),
                 Err(e) => op_error_rsp(AddRngEntropyRequest::CODE, e),
             },
-            PerformOpReq::DeviceGenerateKey(req) => {
-                generate_key_response(self.generate_key_with_manufacturer_override(
-                    &req.key_params,
-                    req.attestation_key,
-                    req.authorize_on_a,
-                    req.manufacturer_override.as_deref(),
-                ))
-            }
+            PerformOpReq::DeviceGenerateKey(req) => generate_key_response(self.generate_key(
+                &req.key_params,
+                req.attestation_key,
+                req.authorize_on_a,
+            )),
             PerformOpReq::DeviceImportKey(req) => {
                 match self.import_key(
                     &req.key_params,

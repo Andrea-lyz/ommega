@@ -15,14 +15,14 @@ const MAX_CONFIG: usize = 512 * 1024;
 /// Written by the daemon whenever it resolves the relay configuration.
 const RELAY_MODE_PATH: &str = "/data/misc/keystore/ommega/data/relay-mode";
 
-/// Which counter table the status output reports. A missing or unreadable file
-/// keeps the historical relay behaviour, so an older module still shows counts.
-fn read_relay_source() -> attestation_counts::Source {
-    match std::fs::read_to_string(RELAY_MODE_PATH) {
-        Ok(contents) if contents.trim().eq_ignore_ascii_case("local") => {
-            attestation_counts::Source::Local
-        }
-        _ => attestation_counts::Source::Remote,
+/// The daemon-published device property mode. A missing, unreadable or
+/// unrecognized marker is an error: no config family may be selected by
+/// fallback, because local and remote policy files are strictly isolated.
+fn read_relay_source() -> Result<attestation_counts::Source> {
+    match std::fs::read_to_string(RELAY_MODE_PATH)?.trim() {
+        "local" => Ok(attestation_counts::Source::Local),
+        "remote" => Ok(attestation_counts::Source::Remote),
+        _ => Err(anyhow!("invalid device property mode")),
     }
 }
 
@@ -83,22 +83,30 @@ fn read_write_request() -> Result<WriteRequest> {
 fn execute() -> Result<()> {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [command] if command == "status" => {
-            let original = read_config()?;
-            let config = original
-                .as_deref()
-                .map(Config::parse)
-                .transpose()
-                .map_err(|error| anyhow!(error))?
-                .unwrap_or_default();
-            let profile = std::fs::read_to_string(PROFILE_PATH)
-                .ok()
-                .filter(|contents| contents.len() <= MAX_PROFILE_BYTES)
-                .and_then(|contents| Profile::parse(&contents).ok());
-            let standalone_active = standalone_active();
             // The counters follow the mode the daemon published, so the same
             // tablet shows relay counts in remote mode and local counts in local
-            // mode without the reader having to know the rule.
-            let source = read_relay_source();
+            // mode without the reader having to know the rule. The mode is
+            // resolved before any config read: an unknown marker is an error
+            // and neither config family is read for the wrong mode.
+            let source = read_relay_source()?;
+            let (original, config, profile) = match source {
+                attestation_counts::Source::Remote => {
+                    let original = read_config()?;
+                    let config = original
+                        .as_deref()
+                        .map(Config::parse)
+                        .transpose()
+                        .map_err(|error| anyhow!(error))?
+                        .unwrap_or_default();
+                    let profile = std::fs::read_to_string(PROFILE_PATH)
+                        .ok()
+                        .filter(|contents| contents.len() <= MAX_PROFILE_BYTES)
+                        .and_then(|contents| Profile::parse(&contents).ok());
+                    (original, config, profile)
+                }
+                attestation_counts::Source::Local => (None, Config::default(), None),
+            };
+            let standalone_active = standalone_active();
             let stats =
                 attestation_counts::read_at(source, Path::new(attestation_counts::DATABASE_PATH))
                     .ok();
@@ -115,6 +123,9 @@ fn execute() -> Result<()> {
         [command] if command == "write" => {
             let request = read_write_request()?;
             Config::parse(&request.replacement).map_err(|error| anyhow!(error))?;
+            if read_relay_source()? != attestation_counts::Source::Remote {
+                return Err(anyhow!("relay CPU scope writes require remote mode"));
+            }
             atomic_compare_replace_preserving_metadata(
                 Path::new(CONFIG_PATH),
                 request.expected.as_deref().map(str::as_bytes),
@@ -127,6 +138,9 @@ fn execute() -> Result<()> {
             println!("saved");
         }
         [command] if command == "local-status" => {
+            if read_relay_source()? != attestation_counts::Source::Local {
+                return Err(anyhow!("local device-property status requires local mode"));
+            }
             let original = read_optional(
                 local_device_props::CONFIG_PATH,
                 MAX_CONFIG,
@@ -144,17 +158,19 @@ fn execute() -> Result<()> {
                 "local device profile",
             )?
             .and_then(|contents| local_device_props::LocalDeviceProfile::parse(&contents).ok());
-            let source = read_relay_source();
             println!(
                 "{}",
                 json!({"original": original, "config": config, "profile": profile,
                 "engine": "exp6", "standalone_active": standalone_active(),
-                "relay_mode": attestation_source_name(source)})
+                "relay_mode": attestation_source_name(attestation_counts::Source::Local)})
             );
         }
         [command] if command == "local-write" => {
             let request = read_write_request()?;
             Config::parse(&request.replacement).map_err(|error| anyhow!(error))?;
+            if read_relay_source()? != attestation_counts::Source::Local {
+                return Err(anyhow!("local device-property writes require local mode"));
+            }
             atomic_compare_replace_preserving_metadata(
                 Path::new(local_device_props::CONFIG_PATH),
                 request.expected.as_deref().map(str::as_bytes),

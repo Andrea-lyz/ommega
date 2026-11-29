@@ -49,7 +49,9 @@ function loadGlue({language = "en", preference = null, scopeConfig} = {}) {
     clearTimeout,
     ksu: strictKsu(),
     Mi: async () => undefined,
-    _: async () => ({ stdout: "" }),
+    // Detail-loading fixtures run in remote mode unless they override the
+    // bridge: the strict marker never falls back to a config family.
+    _: async command => String(command).includes("relay-mode") ? {errno: 0, stdout: "remote\n"} : { stdout: "" },
     se: { querySelectorAll: () => [] },
     Dl: new Set(),
     Qe: [],
@@ -58,7 +60,7 @@ function loadGlue({language = "en", preference = null, scopeConfig} = {}) {
     navigator: {language},
     localStorage: {getItem: () => preference},
     document: {
-      getElementById: () => element,
+      getElementById: id => id === "om-cpu-mask-slot" || id === "ommega-cpu-mask" ? null : element,
       querySelector: () => null,
       createElement: () => ({
         style: {},
@@ -397,7 +399,9 @@ function detailRefreshFixture() {
   ctx.ommegaReadAppFile = async path => path.endsWith('target-security.toml') ? f.security : f.target;
   ctx.ommegaAuthRead = async () => ({contents:'auth-original', config:structuredClone(f.authConfig)});
   ctx.ommegaCpuRead = async () => ({original:'cpu-original', config:structuredClone(f.cpuConfig)});
-  ctx.ommegaReadOnly = async () => ({errno:0, stdout:Buffer.from(f.scope).toString('base64')});
+  ctx.ommegaReadOnly = async command => String(command).includes('relay-mode')
+    ? {errno:0, stdout:(f.marker === undefined ? 'remote' : f.marker) + '\n'}
+    : {errno:0, stdout:Buffer.from(f.scope).toString('base64')};
   ctx.ommegaAuthCommit = async (_, config) => {f.writes++; f.authConfig=structuredClone(config); if(f.gate) await f.gate;};
   ctx._ = async command => {
     f.writes++;
@@ -437,17 +441,73 @@ test('global scope allows pinning either inherited signing mode and removing onl
   }
 });
 
-test('probe setup only updates property view and leaves authentication policy alone', async () => {
+test('probe setup uses the mode-guarded CAS writer for the active family only', async () => {
+  for (const mode of ['remote', 'local']) {
+    const ctx = loadGlue();
+    const commands = [], reads = {cpu:0, local:0};
+    ctx.ommegaReadOnly = async command => String(command).includes('relay-mode')
+      ? {errno:0, stdout:mode + '\n'} : {errno:0, stdout:'', stderr:''};
+    ctx.ommegaCpuRead = async () => { reads.cpu++; return {original:'cpu-original', config:{enabled:false, packages:['com.example.app']}}; };
+    ctx.ommegaLocalPropsRead = async () => { reads.local++; return {original:'local-original', config:{enabled:false, packages:['com.example.app']}}; };
+    ctx._ = async command => { commands.push(command); return {errno:0, stdout:'saved'}; };
+    const result = await ctx.ommegaDiagConfigureProbePolicy();
+    assert.equal(result, mode);
+    assert.equal(reads.cpu, mode === 'remote' ? 1 : 0);
+    assert.equal(reads.local, mode === 'local' ? 1 : 0);
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].includes('local-write'), mode === 'local');
+    const request = JSON.parse(Buffer.from(commands[0].match(/printf '%s' '([^']+)'/)[1], 'base64').toString());
+    assert.equal(request.expected, mode === 'local' ? 'local-original' : 'cpu-original');
+    assert.match(request.replacement, /enabled=true/);
+    assert.match(request.replacement, /package=aprobes[.]agap/);
+    assert.match(request.replacement, /package=com[.]example[.]app/);
+  }
+});
+
+test('probe setup is a no-op when the device property mode is unknown or unreadable', async () => {
+  for (const marker of ['garbage', 'local' + String.fromCharCode(10) + 'remote', '']) {
+    const ctx = loadGlue();
+    let writes = 0;
+    ctx.ommegaReadOnly = async () => ({errno:0, stdout:marker});
+    ctx.ommegaCpuRead = async () => { throw new Error('dormant relay config must not be read'); };
+    ctx.ommegaLocalPropsRead = async () => { throw new Error('dormant local config must not be read'); };
+    ctx._ = async () => { writes++; return {errno:0, stdout:''}; };
+    await assert.rejects(ctx.ommegaDiagConfigureProbePolicy(), /mode unavailable/i);
+    assert.equal(writes, 0);
+  }
   const ctx = loadGlue();
-  const readPaths = [], writes = [];
-  ctx.ommegaDiagRead = async path => { readPaths.push(path); return ''; };
-  ctx.ommegaDiagWrite = async (path, contents) => { writes.push({path, contents}); };
-  await ctx.ommegaDiagConfigureProbePolicy();
-  assert.equal(readPaths.length, 1);
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0].path, readPaths[0]);
-  assert.match(writes[0].path, /cpu-mask[.]conf$/);
-  assert.match(writes[0].contents, /package=aprobes[.]agap/);
+  ctx.ommegaReadOnly = async () => { throw new Error('marker unreadable'); };
+  ctx._ = async () => { throw new Error('no write may be attempted'); };
+  await assert.rejects(ctx.ommegaDiagConfigureProbePolicy());
+});
+
+test('detail load reads only the active property config family', async () => {
+  for (const [marker, active] of [['remote', 'cpu'], ['local', 'localProps']]) {
+    const f = detailRefreshFixture(), {ctx} = f;
+    f.marker = marker;
+    const calls = {cpu:0, local:0};
+    ctx.ommegaCpuRead = async () => { calls.cpu++; return {original:'cpu-original', config:{enabled:true, packages:['com.example.app']}}; };
+    ctx.ommegaLocalPropsRead = async () => { calls.local++; return {original:'local-original', config:{enabled:true, packages:['com.example.app']}, profile:{manufacturer:'Google', source:'keybox.xml'}, standalone_active:false}; };
+    f.elements['om-detail-local-props'] = {checked:false, disabled:true};
+    f.elements['om-detail-local-props-settings'] = {};
+    f.elements['om-detail-local-props-status'] = f.elements['om-detail-cpu-status'];
+    // Let the glue-startup relay-mode refresh settle so the fixture-controlled
+    // refresh inside the load is the only one in flight.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(await ctx.ommegaDetailLoad(7), true);
+    assert.equal(calls.cpu, active === 'cpu' ? 1 : 0, marker + ' cpu reads');
+    assert.equal(calls.local, active === 'localProps' ? 1 : 0, marker + ' local reads');
+  }
+});
+
+test('detail load with an unknown marker reads neither property config family', async () => {
+  const f = detailRefreshFixture(), {ctx} = f;
+  f.marker = 'garbage';
+  ctx.ommegaCpuRead = async () => { throw new Error('dormant relay config read'); };
+  ctx.ommegaLocalPropsRead = async () => { throw new Error('dormant local config read'); };
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(await ctx.ommegaDetailLoad(7), true);
+  assert.equal(f.elements['om-detail-cpu-status'].error, false);
 });
 
 for (const kind of ['mode','auth','cpu']) test(`detail ${kind} read failures return false and recover without false-success feedback`, async () => {
@@ -473,10 +533,13 @@ for (const kind of ['mode','scope','auth','cpu']) for (const completeBeforeRead 
   test(`detail refresh cannot overwrite ${kind} save ${completeBeforeRead ? 'completed' : 'still active'} during its await`, async () => {
     const f = detailRefreshFixture(), {ctx} = f;
     const original = ctx.ommegaCpuRead;
-    let releaseRead, first = true;
+    let releaseRead, calls = 0;
+    // The mode resolution inside ommegaDetailLoad yields before issuing reads,
+    // so a cpu save reads first; the load's blocked read is its second call.
+    const blockCall = kind === 'cpu' ? 2 : 1;
     ctx.ommegaCpuRead = () => {
-      if (!first) return original();
-      first = false; const old = {original:'cpu-old',config:{enabled:true,packages:['com.example.app']}};
+      if (++calls !== blockCall) return original();
+      const old = {original:'cpu-old',config:{enabled:true,packages:['com.example.app']}};
       return new Promise(resolve => {releaseRead=()=>resolve(old);});
     };
     const read = ctx.ommegaDetailLoad(7);
@@ -504,6 +567,9 @@ test('a newer same-session detail read supersedes an older refresh', async () =>
   let release; const original = ctx.ommegaAuthRead;
   ctx.ommegaAuthRead = () => new Promise(resolve => {release=resolve;});
   const old = ctx.ommegaDetailLoad(7);
+  // The mode resolution inside the load yields before issuing reads, so give it
+  // one tick to capture the blocked auth read.
+  await new Promise(resolve => setImmediate(resolve));
   ctx.ommegaAuthRead = original; f.authConfig.apps['com.example.app']='preserve';
   assert.equal(await ctx.ommegaDetailLoad(7), true);
   release({config:{version:1,default:'auto',apps:{}}}); assert.equal(await old, false);
@@ -528,6 +594,7 @@ test('explicit detail scope refresh reads saved/global state without rebasing li
 test('detail scope read failure returns false without changing its list baseline', async () => {
   const f=detailRefreshFixture(), {ctx}=f;
   ctx.ommegaReadOnly=async()=>({errno:1,stderr:'global scope read denied'});
+  await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(await ctx.ommegaDetailLoad(7,true),false);
   assert.match(f.elements['om-detail-scope-status'].textContent,/read denied/); assert.equal(f.elements['om-detail-scope'].disabled,true);
   assert.deepEqual(ctx.Qe,['com.example.app']); assert.equal(f.writes,0);
@@ -1444,19 +1511,25 @@ test("relay-only policy cards hide themselves in local mode", async () => {
   for (const marker of [
     /ommegaRelayOnly\(ommegaDetailCard\('lock', ommegaDetailText\("认证签名策略"/,
     /ommegaRelayOnly\(ommegaDetailCard\('cpu', ommegaDetailText\("本地 keygen 时序整形（EWMA）"/,
-    /ommegaRelayOnly\(ommegaDetailCard\('cpu', 'CPU '/,
   ]) assert.match(adapter, marker, "the card must carry .om-relay-only: " + marker);
+  assert.match(adapter, /ommegaPropsRemote\(ommegaDetailCard\('cpu', 'CPU '/,
+    "the relay property card must carry the dedicated .om-props-remote class");
+  assert.match(adapter, /ommegaPropsLocal\(ommegaDetailCard\('cpu', ommegaDetailText\("设备属性"/,
+    "the local property card must carry the dedicated .om-props-local class");
   const css = readFileSync(join(here, "../../../ui/shared/material-you.css"), "utf8");
   assert.match(css, /body\[data-om-relay-mode="local"\] \.om-relay-only \{ display: none; \}/);
+  const amodern = readFileSync(join(here, "../template/webroot/a-modern.css"), "utf8");
+  assert.match(amodern, /body:not\(\[data-om-property-mode="local"\]\) \.om-props-local, body:not\(\[data-om-property-mode="remote"\]\) \.om-props-remote \{ display: none; \}/);
 });
 
 test("the relay mode is read from the daemon file and drives the body flag", async () => {
-  for (const [payload, expected] of [["local\n", "local"], ["remote\n", "remote"], ["", null], ["garbage", null]]) {
+  for (const [payload, expected] of [["local\n", "local"], ["remote\n", "remote"], ["", null], ["garbage", null], ["LOCAL", null], ["Remote\n", null]]) {
     const ctx = loadGlue();
     ctx.document.body = {dataset:{}};
     ctx._ = async () => ({errno:0, stdout:payload});
     assert.equal(await ctx.ommegaRefreshRelayMode(), expected);
     assert.equal(ctx.document.body.dataset.omRelayMode, expected || undefined);
+    assert.equal(ctx.document.body.dataset.omPropertyMode, expected || undefined);
   }
   const ctx = loadGlue();
   ctx.document.body = {dataset:{omRelayMode:"local"}};
@@ -1464,6 +1537,26 @@ test("the relay mode is read from the daemon file and drives the body flag", asy
   assert.equal(await ctx.ommegaRefreshRelayMode(), null);
   assert.equal(ctx.document.body.dataset.omRelayMode, undefined,
     "an unreadable mode must not keep the relay-only cards hidden");
+});
+
+test("a delayed older relay-mode read cannot overwrite a newer mode", async () => {
+  const ctx = loadGlue();
+  ctx.document.body = {dataset:{}};
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const reads = [];
+  ctx._ = () => new Promise(resolve => { reads.push(resolve); });
+  const first = ctx.ommegaRefreshRelayMode();
+  const second = ctx.ommegaRefreshRelayMode();
+  assert.equal(reads.length, 2);
+  reads[1]({errno:0, stdout:"local\n"});
+  assert.equal(await second, "local");
+  assert.equal(ctx.document.body.dataset.omRelayMode, "local");
+  assert.equal(ctx.document.body.dataset.omPropertyMode, "local");
+  reads[0]({errno:0, stdout:"remote\n"});
+  assert.equal(await first, null, "the stale read fails closed instead of publishing remote");
+  assert.equal(ctx.document.body.dataset.omRelayMode, "local",
+    "the delayed older read must not overwrite the newer mode in the dataset");
+  assert.equal(ctx.document.body.dataset.omPropertyMode, "local");
 });
 
 test("app names recover from a failed label batch instead of showing package ids", async () => {
@@ -1560,7 +1653,7 @@ test("Soter relay settings are separate from the Integrity config", async () => 
 
 test("local device property controls and mode CSS are bundled", () => {
   assert.match(source, /ommega-local-props-open/);
-  assert.match(source, /om-action om-local-only/);
+  assert.match(source, /om-action om-props-local/);
   assert.match(source, /ommegaLocalPropsOpenPolicy/);
   assert.match(source, /om-detail-local-props/);
   const css = readFileSync(join(here, "../../../ui/shared/material-you.css"), "utf8");

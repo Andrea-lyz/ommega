@@ -42,7 +42,7 @@ const OMMEGA_DIAG_PAGES = [
       'grep -a -c "certificate_policy=local" "$T" 2>/dev/null',
       'grep -a -c "failing Device" "$T" 2>/dev/null',
       'echo "==recent"',
-      'grep -a -E "certificate_policy|failing Device|ErrorCode|remote_attest_identity|local_device_props" "$T" 2>/dev/null | tail -n 30',
+      'grep -a -E "certificate_policy|failing Device|ErrorCode|remote_attest_identity" "$T" 2>/dev/null | tail -n 30',
       'echo "==tail"', 'tail -n 40 "$L" 2>/dev/null'].join("\n") },
   { id: "diag-injector", zh: "注入器 Injector", en: "Injector",
     zhNote: "按应用的路由决策与改写失败", enNote: "Per-app routing decisions and rewrite failures",
@@ -69,12 +69,17 @@ const OMMEGA_DIAG_PAGES = [
     enNote: "Whether the relay CPU/device properties or local device properties reached the app; enable Debug logging in Diagnostics and restart the target app for app-side details",
     command: ["set +e",
       'D=/data/misc/keystore/ommega/data',
-      'echo "==mode"', 'cat "$D/relay-mode" 2>/dev/null; echo',
+      'mode=$(cat "$D/relay-mode" 2>/dev/null) || mode=',
+      'echo "==mode"', 'printf "%s\\n" "$mode"',
+      'case "$mode" in',
+      'local)',
+      'echo "==config"', 'cat "$D/local-device-props.conf" 2>/dev/null; echo',
+      'echo "==profile"', 'cat "$D/local-device-profile.conf" 2>/dev/null; echo ;;',
+      'remote)',
       'echo "==config"', 'cat "$D/cpu-mask.conf" 2>/dev/null; echo',
-      'echo "==profile"', 'test -f "$D/cpu-mask-profile.conf" && echo present || echo missing',
-      'echo "==local-config"', 'cat "$D/local-device-props.conf" 2>/dev/null; echo',
-      'echo "==local-profile"', 'cat "$D/local-device-profile.conf" 2>/dev/null; echo',
-      'echo "==log"', 'logcat -d -s MaskCPU 2>/dev/null | tail -n 30'].join("\n") },
+      'echo "==profile"', 'test -f "$D/cpu-mask-profile.conf" && echo present || echo missing ;;',
+      'esac',
+      'echo "==log"', 'logcat -d -v raw -s MaskCPU 2>/dev/null | tail -n 30'].join("\n") },
   { id: "diag-soter", zh: "SOTER 软件 TA", en: "SOTER software TA",
     zhNote: "接管状态、设备标识与最近错误；详细叙述由调试总阀控制并写入 soterta.debug",
     enNote: "Takeover state, device id and recent errors; narration follows the master switch and lands in soterta.debug",
@@ -242,40 +247,68 @@ function ommegaDiagPageItems(page, output) {
       "检查 token 是否与 B 端一致、B 端是否在线，以及服务器端口是否可达",
       "Check that the token matches B, that B is online and the server port is reachable"));
   } else if (page.id === "diag-cpu") {
-    const mode = (pick("mode")[0] || "").trim().toLowerCase();
-    const logLines = pick("log");
-    const applied = logLines.some(line => /companion post-specialize shared status:.* status=0 /.test(line));
-    if (mode === "local") {
-      const localConfig = pick("local-config").join(" ");
-      const localProfile = pick("local-profile");
-      const enabled = /enabled=true/.test(localConfig);
-      const manufacturer = (localProfile.find(line => line.startsWith("manufacturer=")) || "").slice(13);
-      const source = (localProfile.find(line => line.startsWith("source=")) || "").slice(7);
+    // Exact marker, never lowercased: an unknown or concatenated value is not a
+    // mode, and neither config family is trusted.
+    const mode = pick("mode").join("\n").trim();
+    if (mode !== "local" && mode !== "remote") {
+      items.push(ommegaDiagItem(null, "设备属性模式：未发布或无法识别",
+        "Device property mode: unpublished or unrecognized",
+        "在设置中重新确认一次中继/本机模式，让守护进程发布 relay-mode；模式未知时不会读取任何配置",
+        "Confirm the relay/local mode in settings so the daemon publishes relay-mode; no config is read while the mode is unknown"));
+      return items;
+    }
+    const local = mode === "local";
+    const configLines = pick("config");
+    const enabled = configLines.includes("enabled=true");
+    const scopePackages = configLines.filter(line => line.startsWith("package=")).map(line => line.slice(8));
+    const profileLines = pick("profile");
+    let profileReady, profileItem;
+    if (local) {
+      const manufacturer = (profileLines.find(line => line.startsWith("manufacturer=")) || "").slice(13);
+      const source = (profileLines.find(line => line.startsWith("source=")) || "").slice(7);
+      profileReady = !!manufacturer;
       items.push(ommegaDiagItem(enabled, "本机设备属性：" + (enabled ? "已启用" : "未启用"),
         "Local device properties: " + (enabled ? "enabled" : "disabled"),
         "在「设备属性」中启用并选择目标应用", "Enable them under Device properties and pick the target apps"));
-      items.push(ommegaDiagItem(!!manufacturer, manufacturer ? "Keybox 制造商：" + manufacturer + "（" + source + "）" : "Keybox 制造商：缺失",
+      profileItem = ommegaDiagItem(profileReady, manufacturer ? "Keybox 制造商：" + manufacturer + "（" + source + "）" : "Keybox 制造商：缺失",
         manufacturer ? "Keybox manufacturer: " + manufacturer + " (" + source + ")" : "Keybox manufacturer: missing",
-        "导入包含 RKP 制造商信息的 keybox 后重试", "Import a keybox whose RKP certificate carries manufacturer information"));
-      items.push(ommegaDiagItem(applied, applied ? "MaskCPU 注入结果：成功" : "MaskCPU 注入结果：未见成功记录",
-        "MaskCPU injection: " + (applied ? "applied" : "no success yet"),
-        "确认 Zygisk 已启用、应用已被强停重开，并检查 MaskCPU 日志中的 companion 状态行",
-        "Confirm Zygisk is enabled, restart the app, then check the companion status line in the MaskCPU log"));
+        "导入包含 RKP 制造商信息的 keybox 后重试", "Import a keybox whose RKP certificate carries manufacturer information");
     } else {
-      const config = pick("config").join(" ");
-      const profilePresent = (pick("profile")[0] || "") === "present";
-      const enabled = /enabled=true/.test(config);
+      const profilePresent = (profileLines[0] || "") === "present";
+      profileReady = profilePresent;
       items.push(ommegaDiagItem(enabled, "属性视图：" + (enabled ? "已启用" : "未启用"),
         "Property view: " + (enabled ? "enabled" : "disabled"),
         "在「CPU 与设备属性」中启用并选择目标应用", "Enable it under CPU and device properties and pick the target apps"));
-      items.push(ommegaDiagItem(profilePresent, "设备快照：" + (profilePresent ? "已存在" : "缺失"),
+      profileItem = ommegaDiagItem(profilePresent, "设备快照：" + (profilePresent ? "已存在" : "缺失"),
         "Device snapshot: " + (profilePresent ? "present" : "missing"),
-        "先在中继端拉取一次设备快照，再启用属性视图", "Pull a device snapshot from the relay before enabling the view"));
-      items.push(ommegaDiagItem(applied, applied ? "注入结果：成功" : "注入结果：未见成功记录",
-        "Injection: " + (applied ? "applied" : "no success yet"),
-        "确认 Zygisk 已启用、应用已被强停重开，并检查 MaskCPU 日志中的 companion 状态行",
-        "Confirm Zygisk is enabled, restart the app, then check the companion status line in the MaskCPU log"));
+        "先在中继端拉取一次设备快照，再启用属性视图", "Pull a device snapshot from the relay before enabling the view");
     }
+    items.push(profileItem);
+    // Final app self-check lines only. A companion status line is never a
+    // success: a newer same-mode companion without a final yes/no verdict means
+    // unverified, and other-mode records cannot affect this mode's result.
+    const finalPattern = local
+      ? /^package=([a-zA-Z0-9_.]+) local device-property view complete=(yes|no)(?: |$)/
+      : /^package=([a-zA-Z0-9_.]+) B identity view complete=(yes|no)(?: |$)/;
+    const modeTag = local ? "mode=local" : "mode=relay";
+    let verdict = null;
+    for (const line of pick("log")) {
+      const match = finalPattern.exec(line);
+      if (match) { verdict = { pkg: match[1], yes: match[2] === "yes" }; continue; }
+      if (line.indexOf("companion post-specialize shared status:") === 0 && line.endsWith(" " + modeTag)) verdict = null;
+    }
+    // A stale success for an app that left the active scope, or recorded while
+    // the view was disabled or the profile missing, must not be shown.
+    if (verdict && (!enabled || !profileReady || !scopePackages.includes(verdict.pkg))) verdict = null;
+    const verdictOk = verdict ? verdict.yes : null;
+    const verdictText = verdict
+      ? (verdict.yes ? "完成" : "未完成") + "（" + verdict.pkg + "）"
+      : "无最终记录";
+    items.push(ommegaDiagItem(verdictOk,
+      "应用自检：" + verdictText + "（应用内视图自检，非硬件证明）",
+      "App self-check: " + (verdict ? (verdict.yes ? "complete" : "incomplete") + " (" + verdict.pkg + ")" : "no final record") + " (in-app view self-check, not hardware attestation)",
+      "启用诊断中的调试日志并重新打开目标应用；companion 状态不是最终结果，请以 complete=yes/no 行为准",
+      "Enable debug logging in Diagnostics and reopen the target app; the companion status is not final - only complete=yes/no lines count"));
   } else if (page.id === "diag-soter") {
     const enabled = (pick("enabled")[0] || "off") === "on";
     const status = pick("status").join(" ");
@@ -303,7 +336,7 @@ async function ommegaDiagLoad(page) {
   output.textContent = ommegaDiagT("读取中…", "Reading…");
   // Let the route change paint before the shell work starts.
   await new Promise(resolve => setTimeout(resolve, 0));
-  const response = await ommegaDiagCached(page.id, page.command);
+  const response = page.id === "diag-cpu" ? await ommegaReadOnly(page.command) : await ommegaDiagCached(page.id, page.command);
   const text = String((response && response.stdout) || "");
   output.textContent = text.trim() || ommegaDiagT("(无输出)", "(no output)");
   if (summary) ommegaDiagRenderItems(summary, ommegaDiagPageItems(page, text));
@@ -546,7 +579,7 @@ function ommegaDiagEnsureErrorsPage() {
 // Runs entirely inside the WebUI through the root bridge: no APK launch, no
 // external app required. Each row is a problem, a result and an advice.
 async function ommegaDiagNativeProbe() {
-  const response = await ommegaDiagCached("errors", ["set +e",
+  const response = await ommegaReadOnly(["set +e",
     'M=/data/adb/modules/ommega', 'D=/data/adb/ommega/ommegadata',
     'echo "==module"', 'grep -E "^(version|versionCode)=" "$M/module.prop" 2>/dev/null',
     'echo "==services"', 'service check android.security.keymint 2>/dev/null', 'service check android.security.keystore 2>/dev/null',
@@ -554,9 +587,13 @@ async function ommegaDiagNativeProbe() {
     'grep -c "<Certificate" /data/misc/keystore/ommega/keybox.xml 2>/dev/null',
     'echo "==remote"', 'grep -E "^(url|device_id|remote|tls_insecure):" "$D/config" 2>/dev/null',
     'echo "==health"', 'cat "$D/remote-health.json" 2>/dev/null; echo',
-    'echo "==mask"', 'cat /data/misc/keystore/ommega/data/cpu-mask.conf 2>/dev/null; echo',
-    'echo "==local-mask"', 'cat /data/misc/keystore/ommega/data/local-device-props.conf 2>/dev/null; echo',
-    'echo "==local-profile"', 'cat /data/misc/keystore/ommega/data/local-device-profile.conf 2>/dev/null; echo',
+    'P=/data/misc/keystore/ommega/data',
+    'mode=$(cat "$P/relay-mode" 2>/dev/null) || mode=',
+    'printf "==mode\\n%s\\n" "$mode"',
+    'case "$mode" in',
+    'remote) echo "==mask"; cat "$P/cpu-mask.conf" 2>/dev/null; echo ;;',
+    'local) echo "==local-mask"; cat "$P/local-device-props.conf" 2>/dev/null; echo; echo "==local-profile"; cat "$P/local-device-profile.conf" 2>/dev/null; echo ;;',
+    'esac',
     'echo "==zygisk"', 'ls "$M/zygisk" 2>/dev/null | head -n 3',
     'echo "==soter"', '[ -f /data/adb/ommega/soterta/enabled ] && echo on || echo off',
     'echo "==errors"',
@@ -601,7 +638,11 @@ async function ommegaDiagNativeProbe() {
 
   items.push(...ommegaDiagSplItems(await ommegaDiagRead(OMMEGA_DIAG_SPL_FILE)));
 
-  if (relayOn) {
+  const propertyMode = pick("mode").join("\n").trim();
+  if (propertyMode !== "remote" && propertyMode !== "local") {
+    push(null, "设备属性模式：未发布或无法识别", "Device property mode: unpublished or unrecognized",
+      "模式未知时不读取任何属性配置", "No property config is trusted while the mode is unknown");
+  } else if (propertyMode === "remote") {
     const mask = pick("mask").join(" ");
     const maskOn = /enabled=true/.test(mask);
     push(true, maskOn ? "设备属性视图已启用" : "设备属性视图未启用",
@@ -671,8 +712,6 @@ async function ommegaDiagRunNativeProbe() {
 // Optional AProbe app: install on demand and enable its property view.
 // Authentication signing uses the normal default or the user's app override.
 const OMMEGA_DIAG_PROBE_APK = "/data/adb/modules/ommega/probe/a-probe.apk";
-const OMMEGA_DIAG_MASK_CONF = "/data/misc/keystore/ommega/data/cpu-mask.conf";
-const OMMEGA_DIAG_LOCAL_PROPS_CONF = "/data/misc/keystore/ommega/data/local-device-props.conf";
 const OMMEGA_DIAG_ROTATION = "/data/adb/ommega/ommegadata/data/log-rotation.conf";
 const OMMEGA_DIAG_SOTER_DEBUG = "/data/adb/ommega/soterta/debug";
 
@@ -682,18 +721,15 @@ async function ommegaDiagProbeInstalled() {
 }
 
 async function ommegaDiagConfigureProbePolicy() {
-  const relayModeResult = await ommegaReadOnly('cat /data/misc/keystore/ommega/data/relay-mode 2>/dev/null');
-  const relayMode = String((relayModeResult && relayModeResult.stdout) || "").trim().toLowerCase();
-  const path = relayMode === "local" ? OMMEGA_DIAG_LOCAL_PROPS_CONF : OMMEGA_DIAG_MASK_CONF;
-  const mask = await ommegaDiagRead(path);
-  let nextMask = (mask || "version=1\nenabled=false\n");
-  if (!/^version=/m.test(nextMask)) nextMask = "version=1\n" + nextMask;
-  nextMask = /^enabled=/m.test(nextMask)
-    ? nextMask.replace(/^enabled=.*/m, "enabled=true")
-    : nextMask + "enabled=true\n";
-  if (!/^package=aprobes\.agap$/m.test(nextMask)) nextMask += "package=" + OMMEGA_DIAG_PROBE_PKG + "\n";
-  await ommegaDiagWrite(path, nextMask);
-  return relayMode === "local" ? "local" : "remote";
+  const mode = await ommegaRefreshRelayMode();
+  if (mode !== "remote" && mode !== "local") throw new Error("Device property mode unavailable");
+  const local = mode === "local";
+  const state = await (local ? ommegaLocalPropsRead() : ommegaCpuRead());
+  const config = {enabled:true, packages:[...new Set([...state.config.packages, OMMEGA_DIAG_PROBE_PKG])]};
+  const payload = {expected:state.original, replacement:ommegaCpuText(config)};
+  const response = await _(local ? ommegaLocalPropsCommand("local-write", payload) : ommegaCpuCommand("write", payload));
+  if (Number(response?.errno) !== 0) throw new Error(response?.stderr || "Could not save property scope");
+  return mode;
 }
 
 async function ommegaDiagInstallProbe() {

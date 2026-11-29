@@ -103,11 +103,18 @@ int main() {
         assert(!maskcpu::patchProperties(bytes, sizeof(bytes), &patch, 1));
         assert(bytes[132] == first);
     }
-    assert(maskcpu::parseRelayModeIsLocal("local"));
-    assert(maskcpu::parseRelayModeIsLocal("  local\r\n"));
-    assert(!maskcpu::parseRelayModeIsLocal("remote"));
-    assert(!maskcpu::parseRelayModeIsLocal("localx"));
-    assert(!maskcpu::parseRelayModeIsLocal(nullptr));
+    assert(maskcpu::parseViewMode("local") == maskcpu::ViewMode::LocalManufacturer);
+    assert(maskcpu::parseViewMode("  local\r\n") == maskcpu::ViewMode::LocalManufacturer);
+    assert(maskcpu::parseViewMode("remote") == maskcpu::ViewMode::RelayFull);
+    assert(maskcpu::parseViewMode("\tremote\n") == maskcpu::ViewMode::RelayFull);
+    assert(maskcpu::parseViewMode(nullptr) == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("loca") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("localx") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("unknown") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("LOCAL") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("Remote") == maskcpu::ViewMode::None);
+    assert(maskcpu::parseViewMode("local\nremote") == maskcpu::ViewMode::None);
     auto localText = [](const char* manufacturer) {
         return std::string("version=1\nsource=keybox-strongbox.xml\nmanufacturer=") + manufacturer + "\n";
     };

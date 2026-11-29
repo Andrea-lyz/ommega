@@ -375,6 +375,15 @@ async function ommegaLocalPropsToggleSystem() {
   }
 }
 
+// The active settings summary follows the published mode, not whichever mode
+// was current when the panel was installed: refresh it again after a switch.
+async function ommegaRefreshPropertySummary() {
+  const mode = await ommegaRefreshRelayMode();
+  if (!document.getElementById("ommega-cpu-mask")) return;
+  if (mode === "remote" && !document.getElementById("ommega-cpu-policy-dialog")?.open) await ommegaCpuRefresh();
+  if (mode === "local" && !document.getElementById("ommega-local-props-policy-dialog")?.open) await ommegaLocalPropsRefresh();
+}
+
 function ommegaInstallCpuMask() {
   const slot = document.getElementById("om-cpu-mask-slot");
   if (!slot || document.getElementById("ommega-cpu-mask")) return false;
@@ -382,8 +391,8 @@ function ommegaInstallCpuMask() {
   const back = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m14 5-7 7 7 7"/></svg>';
   const forward = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>';
   panel.innerHTML = ommegaUiLocalizeHtml(
-    '<button type="button" id="ommega-cpu-open" class="om-action om-relay-only"><span>CPU 与设备属性 / CPU and device properties<small id="ommega-cpu-summary">正在读取… / Loading…</small></span>' + forward + '</button>' +
-    '<button type="button" id="ommega-local-props-open" class="om-action om-local-only"><span>设备属性 / Device properties<small id="ommega-local-props-summary">正在读取… / Loading…</small></span>' + forward + '</button>' +
+    '<button type="button" id="ommega-cpu-open" class="om-action om-props-remote"><span>CPU 与设备属性 / CPU and device properties<small id="ommega-cpu-summary">正在读取… / Loading…</small></span>' + forward + '</button>' +
+    '<button type="button" id="ommega-local-props-open" class="om-action om-props-local"><span>设备属性 / Device properties<small id="ommega-local-props-summary">正在读取… / Loading…</small></span>' + forward + '</button>' +
     '<dialog id="ommega-cpu-policy-dialog" class="ommega-auth-modal" aria-labelledby="ommega-cpu-heading" data-om-return-focus="ommega-cpu-open">' +
     '<header class="ommega-auth-toolbar"><button type="button" id="ommega-cpu-policy-back" class="om-button secondary">' + back + '<span>返回 / Back</span></button><h2 id="ommega-cpu-heading">CPU 与设备属性 / CPU and device properties</h2></header>' +
     '<div class="ommega-auth-policy-content"><label class="ommega-cpu-enable"><input type="checkbox" role="switch" id="ommega-cpu-enabled"><span><strong>启用应用属性视图 / Enable app property view</strong><small>仅对下方选定的应用生效。 / Applies only to the apps selected below.</small></span></label>' +
@@ -407,7 +416,7 @@ function ommegaInstallCpuMask() {
     '<div class="ommega-auth-policy-content"><label class="ommega-cpu-enable"><input type="checkbox" role="switch" id="ommega-local-props-enabled"><span><strong>启用设备属性视图 / Enable device property view</strong><small>仅对下方选定的应用生效。 / Applies only to the apps selected below.</small></span></label>' +
     '<button type="button" id="ommega-local-props-apps" class="om-action"><span>选择作用域 / Choose scope<small id="ommega-local-props-scope-count"></small></span>' + forward + '</button>' +
     '<h3>Keybox</h3><dl class="ommega-cpu-properties"><dt>制造商 / Manufacturer</dt><dd id="ommega-local-props-manufacturer">—</dd><dt>来源 / Source</dt><dd id="ommega-local-props-source">—</dd></dl>' +
-    '<p class="ommega-auth-note" id="ommega-local-props-profile-note"></p><p class="ommega-auth-note">本机模式仅替换制造商及专用于证明的制造商属性。保存后重新打开目标应用生效。 / Local mode replaces only the manufacturer and its attestation-specific property. Reopen target apps after saving.</p>' +
+    '<p class="ommega-auth-note" id="ommega-local-props-profile-note"></p><p class="ommega-auth-note">本机模式仅替换制造商及专用于证明的制造商属性的显示值，不影响 KeyMint 证明：请求的证明 ID 仍按预置值校验，不匹配返回 CANNOT_ATTEST_IDS。保存后重新打开目标应用生效。 / Local mode replaces only the display value of the manufacturer and its attestation-specific property; KeyMint attestation is unaffected: requested IDs are still checked against the provisioned values and a mismatch returns CANNOT_ATTEST_IDS. Reopen target apps after saving.</p>' +
     '<div id="ommega-local-props-status" role="status" aria-live="polite"></div><div class="ommega-auth-actions"><button type="button" id="ommega-local-props-reload" class="om-button secondary">重新读取 / Reload</button><button type="button" id="ommega-local-props-save" class="om-button">保存设置 / Save settings</button></div></div></dialog>'));
   panel.insertAdjacentHTML('beforeend', ommegaUiLocalizeHtml(
     '<dialog id="ommega-local-props-app-dialog" class="ommega-auth-modal" aria-labelledby="ommega-local-props-app-heading" data-om-return-focus="ommega-local-props-apps">' +
@@ -462,9 +471,17 @@ function ommegaInstallCpuMask() {
   get("ommega-local-props-search").addEventListener("input", () => { ommegaLocalPropsLimit = 40; ommegaLocalPropsRenderApps(); });
   get("ommega-local-props-system").addEventListener("change", ommegaLocalPropsToggleSystem);
   get("ommega-local-props-more").addEventListener("click", () => { ommegaLocalPropsLimit += 40; ommegaLocalPropsRenderApps(); });
-  ommegaLocalPropsRefresh();
-  ommegaCpuRefresh(); return true;
+  return true;
 }
 
 ommegaInstallCpuMask();
 if (typeof window !== "undefined") window.addEventListener("ommega-settings-ready", ommegaInstallCpuMask);
+// The relay/local switch lives in the remote configuration dialog; closing it
+// or returning to the settings page re-resolves the mode and refreshes only the
+// active summary.
+if (typeof document !== "undefined") document.addEventListener("close", event => {
+  if (event.target?.id === "remote-config-dialog") void ommegaRefreshPropertySummary();
+}, true);
+if (typeof window !== "undefined") window.addEventListener("hashchange", () => {
+  if (typeof location !== "undefined" && location.hash === "#om-settings") void ommegaRefreshPropertySummary();
+});

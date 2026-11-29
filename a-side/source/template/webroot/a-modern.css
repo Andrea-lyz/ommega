@@ -541,3 +541,4 @@ body.om-modern::before { content:""; position:fixed; inset:0; z-index:-1; pointe
   .om-modern #ommega-capability-dialog .ommega-capability-switch:active:not(:disabled)::before, .om-refract .om-modern #ommega-capability-dialog .ommega-capability-switch:active:not(:disabled)::before { background-color:var(--om-surface); -webkit-backdrop-filter:none; backdrop-filter:none; }
   .om-modern .om-nav.om-liquid, .om-modern .om-nav.om-liquid-refract { background:var(--om-surface); -webkit-backdrop-filter:none; backdrop-filter:none; }
 }
+body:not([data-om-property-mode="local"]) .om-props-local, body:not([data-om-property-mode="remote"]) .om-props-remote { display: none; }

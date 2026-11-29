@@ -216,16 +216,6 @@ pub(crate) struct SigningInfo<'a> {
     pub chain: Vec<keymint::Certificate>,
 }
 
-pub struct KeyblobCreation<'a> {
-    pub params: &'a [KeyParam],
-    pub attestation_key: Option<AttestationKey>,
-    pub chars: Vec<KeyCharacteristics>,
-    pub key_material: KeyMaterial,
-    pub purpose: keyblob::SlotPurpose,
-    pub auth_signing_chain: Option<device::AuthSigningChain>,
-    pub manufacturer_override: Option<&'a [u8]>,
-}
-
 /// Chain selection for locally certified authentication-bound keys.
 ///
 /// The canonical mount point is used first: the friendly /data/adb path is a
@@ -348,7 +338,6 @@ impl crate::KeyMintTa {
         spki_der: &[u8],
         params: &[KeyParam],
         chars: &[KeyCharacteristics],
-        manufacturer_override: Option<&[u8]>,
     ) -> Result<keymint::Certificate, Error> {
         // Build and encode key usage extension value
         let key_usage_ext_bits = cert::key_usage_extension_bits(params);
@@ -380,15 +369,7 @@ impl crate::KeyMintTa {
         // Build and encode attestation extension if present
         let id_info = needs_attestation_ids(params)
             .then(|| self.get_attestation_ids())
-            .flatten()
-            .map(|ids| match manufacturer_override {
-                Some(manufacturer) => {
-                    let mut overridden = (*ids).clone();
-                    overridden.manufacturer = manufacturer.to_vec();
-                    Arc::new(overridden)
-                }
-                None => ids,
-            });
+            .flatten();
         let attest_ext_val = if let Some(SigningInfo {
             attestation_info: Some((challenge, app_id)),
             ..
@@ -565,29 +546,13 @@ impl crate::KeyMintTa {
         self.generate_key(params, attestation_key, false)
     }
 
-    #[cfg(test)]
     pub(crate) fn generate_key(
         &mut self,
         params: &[KeyParam],
         attestation_key: Option<AttestationKey>,
         authorize_on_a: bool,
     ) -> Result<KeyCreationResult, Error> {
-        self.generate_key_with_manufacturer_override(params, attestation_key, authorize_on_a, None)
-    }
-
-    pub(crate) fn generate_key_with_manufacturer_override(
-        &mut self,
-        params: &[KeyParam],
-        attestation_key: Option<AttestationKey>,
-        authorize_on_a: bool,
-        manufacturer_override: Option<&[u8]>,
-    ) -> Result<KeyCreationResult, Error> {
-        match self.start_generate_key(
-            params,
-            attestation_key,
-            authorize_on_a,
-            manufacturer_override,
-        )? {
+        match self.start_generate_key(params, attestation_key, authorize_on_a)? {
             KeyGeneration::Done(result) => Ok(result),
             KeyGeneration::Remote(mut remote) => {
                 let attestation = remote.attest();
@@ -603,7 +568,6 @@ impl crate::KeyMintTa {
         params: &[KeyParam],
         attestation_key: Option<AttestationKey>,
         authorize_on_a: bool,
-        manufacturer_override: Option<&[u8]>,
     ) -> Result<KeyGeneration, Error> {
         let generate_timer = GenerateTimer::new();
         // Remote mode: if a remote backend is enabled and attestation is
@@ -676,13 +640,8 @@ impl crate::KeyMintTa {
                 )
                 .map(|remote| KeyGeneration::Remote(Box::new(remote)));
         }
-        self.generate_local_key(
-            params,
-            attestation_key,
-            a_authorized_signing,
-            manufacturer_override,
-        )
-        .map(KeyGeneration::Done)
+        self.generate_local_key(params, attestation_key, a_authorized_signing)
+            .map(KeyGeneration::Done)
     }
 
     /// Complete remote key generation with the result of
@@ -724,7 +683,7 @@ impl crate::KeyMintTa {
                 ));
             }
         }
-        self.generate_local_key(params, attestation_key, a_authorized_signing, None)
+        self.generate_local_key(params, attestation_key, a_authorized_signing)
     }
 
     fn generate_local_key(
@@ -732,18 +691,16 @@ impl crate::KeyMintTa {
         params: &[KeyParam],
         attestation_key: Option<AttestationKey>,
         a_authorized_signing: bool,
-        manufacturer_override: Option<&[u8]>,
     ) -> Result<KeyCreationResult, Error> {
         let (key_material, chars) = self.generate_key_material(params)?;
-        self.finish_keyblob_creation(KeyblobCreation {
+        self.finish_keyblob_creation(
             params,
             attestation_key,
             chars,
             key_material,
-            purpose: keyblob::SlotPurpose::KeyGeneration,
-            auth_signing_chain: a_authorized_signing.then(read_auth_signing_chain),
-            manufacturer_override,
-        })
+            keyblob::SlotPurpose::KeyGeneration,
+            a_authorized_signing.then(read_auth_signing_chain),
+        )
     }
 
     /// Remote-mode key generation: the B-side TEE mints the attestation chain.
@@ -1180,31 +1137,26 @@ impl crate::KeyMintTa {
             }
         }
 
-        self.finish_keyblob_creation(KeyblobCreation {
+        self.finish_keyblob_creation(
             params,
             attestation_key,
             chars,
             key_material,
-            purpose: keyblob::SlotPurpose::KeyImport,
-            auth_signing_chain: None,
-            manufacturer_override: None,
-        })
+            keyblob::SlotPurpose::KeyImport,
+            None,
+        )
     }
 
     /// Perform common processing for keyblob creation (for both generation and import).
     pub fn finish_keyblob_creation(
         &mut self,
-        creation: KeyblobCreation<'_>,
+        params: &[KeyParam],
+        attestation_key: Option<AttestationKey>,
+        chars: Vec<KeyCharacteristics>,
+        key_material: KeyMaterial,
+        purpose: keyblob::SlotPurpose,
+        auth_signing_chain: Option<device::AuthSigningChain>,
     ) -> Result<KeyCreationResult, Error> {
-        let KeyblobCreation {
-            params,
-            attestation_key,
-            chars,
-            key_material,
-            purpose,
-            auth_signing_chain,
-            manufacturer_override,
-        } = creation;
         let keyblob = keyblob::PlaintextKeyBlob {
             // Don't include any `SecurityLevel::Keystore` characteristics in the set that is bound
             // to the key.
@@ -1330,13 +1282,7 @@ impl crate::KeyMintTa {
             // Build the X.509 leaf certificate.
             let spki_der = cert::asn1_der_encode(&spki)
                 .map_err(|e| der_err!(e, "failed to encode SubjectPublicKeyInfo"))?;
-            let leaf_cert = self.generate_cert(
-                signing_info.clone(),
-                &spki_der,
-                params,
-                &chars,
-                manufacturer_override,
-            )?;
+            let leaf_cert = self.generate_cert(signing_info.clone(), &spki_der, params, &chars)?;
             if signing_info
                 .as_ref()
                 .is_some_and(|info| info.attestation_info.is_some())

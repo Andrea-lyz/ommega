@@ -212,7 +212,7 @@ test("native diagnostics ignore old properties/config keys and report missing SP
     commands.push(command);
     if (command.includes("spl-status.json")) return {errno:1,stdout:""};
     if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
-    return {errno:0,stdout:'==module\nversion=test\n==spl\n2026-11-01\nsecurity_patch = "auto"\nos_patchlevel = 202611\nvendor_patchlevel = 20261101\n==mask\nenabled=false\n'};
+    return {errno:0,stdout:'==module\nversion=test\n==spl\n2026-11-01\nsecurity_patch = "auto"\nos_patchlevel = 202611\nvendor_patchlevel = 20261101\n==mode\nremote\n==mask\nenabled=false\n'};
   };
   ctx._ = async () => {throw new Error("unexpected write");};
   const items = await ctx.ommegaDiagNativeProbe();
@@ -328,28 +328,112 @@ test("a parsed page opened on the overview initialises the glue and routes after
 });
 
 
-test("diag-cpu local mode evaluates local config profile and injection", () => {
+test("diag-cpu local mode uses the final app self-check, never the companion status", () => {
   const output = [
     "==mode", "local",
-    "==config", "version=1", "enabled=false",
-    "==profile", "missing",
-    "==local-config", "version=1", "enabled=true", "package=com.example.app",
-    "==local-profile", "version=1", "source=keybox-strongbox.xml", "manufacturer=Google",
-    "==log", "companion post-specialize shared status: areas=1 status=0 uid=10123 pidfd_bound=yes mode=local"
+    "==config", "version=1", "enabled=true", "package=com.example.app",
+    "==profile", "version=1", "source=keybox-strongbox.xml", "manufacturer=Google",
+    "==log",
+    "companion post-specialize shared status: areas=1 status=0 uid=10123 pidfd_bound=yes mode=local",
+    "package=com.example.app local device-property view complete=yes manufacturer=Google (no keygen/KeyMint self-test)"
   ].join("\n");
   const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
   assert.equal(items.length, 3);
-  assert.equal(items.every(item => item.ok === true), true);
-  assert.match(items[0].zh, /已启用/);
-  assert.match(items[1].zh, /Google/);
-  assert.match(items[2].zh, /成功/);
+  assert.equal(items[0].ok, true);
+  assert.equal(items[1].ok, true);
+  assert.equal(items[2].ok, true);
+  assert.match(items[2].zh, /com\.example\.app/);
+  assert.match(items[2].zh, /非硬件证明/);
+});
+
+test("diag-cpu remote mode accepts the B identity final line", () => {
+  const output = [
+    "==mode", "remote",
+    "==config", "version=1", "enabled=true", "package=com.example.app",
+    "==profile", "present",
+    "==log",
+    "package=com.example.app B identity view complete=yes (no keygen/KeyMint self-test)"
+  ].join("\n");
+  const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
+  assert.equal(items[2].ok, true);
+});
+
+test("diag-cpu ignores a wrong-mode final line", () => {
+  const output = [
+    "==mode", "local",
+    "==config", "version=1", "enabled=true", "package=com.example.app",
+    "==profile", "version=1", "source=keybox.xml", "manufacturer=Google",
+    "==log",
+    "package=com.example.app B identity view complete=yes (no keygen/KeyMint self-test)"
+  ].join("\n");
+  const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
+  assert.equal(items[2].ok, null);
+});
+
+test("diag-cpu companion alone is never a success", () => {
+  const output = [
+    "==mode", "local",
+    "==config", "version=1", "enabled=true", "package=com.example.app",
+    "==profile", "version=1", "source=keybox.xml", "manufacturer=Google",
+    "==log",
+    "companion post-specialize shared status: areas=1 status=0 uid=10123 pidfd_bound=yes mode=local"
+  ].join("\n");
+  const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
+  assert.equal(items[2].ok, null);
+});
+
+test("diag-cpu keeps the last same-mode final result", () => {
+  const output = [
+    "==mode", "local",
+    "==config", "version=1", "enabled=true", "package=com.example.app",
+    "==profile", "version=1", "source=keybox.xml", "manufacturer=Google",
+    "==log",
+    "package=com.example.app local device-property view complete=yes manufacturer=Google ",
+    "package=com.example.app local device-property view complete=no manufacturer=Google "
+  ].join("\n");
+  const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
+  assert.equal(items[2].ok, false);
+});
+
+test("diag-cpu newer unfinished companion resets a prior success to unverified", () => {
+  const output = [
+    "==mode", "local",
+    "==config", "version=1", "enabled=true", "package=com.example.app",
+    "==profile", "version=1", "source=keybox.xml", "manufacturer=Google",
+    "==log",
+    "package=com.example.app local device-property view complete=yes manufacturer=Google ",
+    "companion post-specialize shared status: areas=1 status=0 uid=10123 pidfd_bound=yes mode=local"
+  ].join("\n");
+  const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
+  assert.equal(items[2].ok, null);
+});
+
+test("diag-cpu stale success outside the active scope is hidden", () => {
+  const output = [
+    "==mode", "local",
+    "==config", "version=1", "enabled=true", "package=com.other.app",
+    "==profile", "version=1", "source=keybox.xml", "manufacturer=Google",
+    "==log",
+    "package=com.example.app local device-property view complete=yes manufacturer=Google "
+  ].join("\n");
+  const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
+  assert.equal(items[2].ok, null);
+});
+
+test("diag-cpu invalid marker returns one neutral unverified item", () => {
+  for (const marker of ["local\nremote", "LOCAL", "unknown", ""]) {
+    const output = ["==mode", marker, "==log", ""].join("\n");
+    const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].ok, null);
+  }
 });
 
 test("diag-cpu local mode warns when keybox manufacturer is missing", () => {
   const output = [
     "==mode", "local",
-    "==local-config", "version=1", "enabled=true",
-    "==local-profile", "",
+    "==config", "version=1", "enabled=true",
+    "==profile", "",
     "==log", ""
   ].join("\n");
   const items = diag.ommegaDiagPageItems({id:"diag-cpu"}, output);
@@ -366,6 +450,7 @@ test("native diagnostics report local device properties when relay is off", asyn
       "==module","version=test",
       "==services","android.security.keymint: found","android.security.keystore: found",
       "==keybox","1","2",
+      "==mode","local",
       "==remote","remote: false",
       "==health","{}",
       "==mask","enabled=true",
@@ -384,4 +469,36 @@ test("native diagnostics report local device properties when relay is off", asyn
   assert.equal(manufacturer.ok, true);
   assert.match(manufacturer.en, /Google/);
   assert.equal(items.some(item => item.en === "Device property view enabled"), false);
+});
+
+test("native diagnostics reject a multiline relay-mode marker", async () => {
+  const ctx = load();
+  ctx.ommegaReadOnly = async command => {
+    if (command.startsWith("ls ")) return {errno:0,stdout:"arm64-v8a.so"};
+    if (command.includes("spl-status.json")) return {errno:1,stdout:""};
+    return {errno:0,stdout:[
+      "==module","version=test",
+      "==services","android.security.keymint: found","android.security.keystore: found",
+      "==keybox","1","2",
+      "==mode","local","remote",
+      "==remote","remote: false",
+      "==health","{}",
+      "==mask","enabled=true",
+      "==local-mask","version=1","enabled=true","package=com.example.app",
+      "==local-profile","version=1","source=keybox.xml","manufacturer=Google",
+      "==zygisk","arm64-v8a.so",
+      "==soter","off",
+      "==errors","0"
+    ].join("\n")};
+  };
+  const items = await ctx.ommegaDiagNativeProbe();
+  const mode = items.find(item => item.en.startsWith("Device property mode:"));
+  assert.equal(mode.ok, null);
+  assert.match(mode.en, /unpublished or unrecognized/);
+  assert.equal(items.some(item => /^Local device property view/.test(item.en)), false,
+    "a concatenated marker must not activate the local property block");
+  assert.equal(items.some(item => /^Device property view/.test(item.en)), false,
+    "a concatenated marker must not activate the relay property block");
+  assert.equal(items.some(item => item.en.startsWith("Keybox manufacturer")), false,
+    "the local profile is not trusted while the mode is unknown");
 });

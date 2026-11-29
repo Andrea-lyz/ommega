@@ -300,7 +300,7 @@ fn key_params(purpose: KeyPurpose) -> Vec<KeyParam> {
 }
 
 #[test]
-fn local_manufacturer_override_is_leaf_scoped_and_never_mutates_ids() {
+fn local_attestation_checks_provisioned_manufacturer_only() {
     let mut ta = test_ta();
     ta.dev.attest_ids = Some(Box::new(TestAttestIds));
     let root = ta
@@ -317,33 +317,25 @@ fn local_manufacturer_override_is_leaf_scoped_and_never_mutates_ids() {
         KeyParam::AttestationApplicationId(b"test-app".to_vec()),
         KeyParam::AttestationIdManufacturer(b"Google".to_vec()),
     ]);
-    let key = ta
-        .generate_key_with_manufacturer_override(
-            &params,
-            Some(issuer.clone()),
-            false,
-            Some(b"Google"),
-        )
+    assert!(matches!(
+        ta.generate_key_default(&params, Some(issuer.clone()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Hal(ErrorCode::CannotAttestIds, _)
+    ));
+    params.pop();
+    let omitted = ta
+        .generate_key_default(&params, Some(issuer.clone()))
         .unwrap();
     assert_eq!(
-        cert::attestation_manufacturer_for_test(&key.certificate_chain[0].encoded_certificate),
-        Some(b"Google".to_vec())
-    );
-
-    let without_override =
-        ta.generate_key_with_manufacturer_override(&params, Some(issuer.clone()), false, None);
-    assert!(
-        without_override.is_err(),
-        "TA attestation IDs must remain OnePlus"
-    );
-
-    params.retain(|param| !matches!(param, KeyParam::AttestationIdManufacturer(_)));
-    let key = ta
-        .generate_key_with_manufacturer_override(&params, Some(issuer), false, Some(b"Google"))
-        .unwrap();
-    assert_eq!(
-        cert::attestation_manufacturer_for_test(&key.certificate_chain[0].encoded_certificate),
+        cert::attestation_manufacturer_for_test(&omitted.certificate_chain[0].encoded_certificate),
         None
+    );
+    params.push(KeyParam::AttestationIdManufacturer(b"OnePlus".to_vec()));
+    let matched = ta.generate_key_default(&params, Some(issuer)).unwrap();
+    assert_eq!(
+        cert::attestation_manufacturer_for_test(&matched.certificate_chain[0].encoded_certificate),
+        Some(b"OnePlus".to_vec())
     );
 }
 
@@ -1007,15 +999,14 @@ fn check_child_versions(auth_bound: bool) {
     let parent_params = key_params(KeyPurpose::AttestKey);
     let (material, chars) = ta.generate_key_material(&parent_params).unwrap();
     let parent = ta
-        .finish_keyblob_creation(KeyblobCreation {
-            params: &parent_params,
-            attestation_key: None,
+        .finish_keyblob_creation(
+            &parent_params,
+            None,
             chars,
-            key_material: material,
-            purpose: keyblob::SlotPurpose::KeyGeneration,
-            auth_signing_chain: None,
-            manufacturer_override: None,
-        })
+            material,
+            keyblob::SlotPurpose::KeyGeneration,
+            None,
+        )
         .unwrap();
     let mut child_params = ordinary_params;
     if auth_bound {

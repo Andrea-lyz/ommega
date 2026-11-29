@@ -124,12 +124,15 @@ bool parseRuntimeProfile(char* contents, RuntimeProfile* profile) {
     return true;
 }
 
-bool parseRelayModeIsLocal(const char* contents) {
-    if (!contents) return false;
+ViewMode parseViewMode(const char* contents) {
+    if (!contents) return ViewMode::None;
     while (*contents == ' ' || *contents == '\t' || *contents == '\r' || *contents == '\n') ++contents;
     const char* end = contents + strlen(contents);
     while (end > contents && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
-    return static_cast<size_t>(end - contents) == 5 && memcmp(contents, "local", 5) == 0;
+    const size_t length = static_cast<size_t>(end - contents);
+    if (length == 5 && memcmp(contents, "local", 5) == 0) return ViewMode::LocalManufacturer;
+    if (length == 6 && memcmp(contents, "remote", 6) == 0) return ViewMode::RelayFull;
+    return ViewMode::None;
 }
 
 bool parseLocalProfile(char* contents, char* manufacturer, size_t manufacturerCapacity,
@@ -207,7 +210,10 @@ int loadConfiguredView(const char* package, RuntimeProfile* profile, ViewMode* m
         access("/data/adb/modules/zygisk_maskcpu/remove", F_OK) != 0) return EBUSY;
     char relayMode[256];
     const int relayError = readFile("/data/misc/keystore/ommega/data/relay-mode", relayMode, sizeof(relayMode));
-    if (!relayError && parseRelayModeIsLocal(relayMode)) {
+    if (relayError) return relayError;
+    const ViewMode selected = parseViewMode(relayMode);
+    if (selected == ViewMode::None) return EINVAL;
+    if (selected == ViewMode::LocalManufacturer) {
         char config[512 * 1024 + 1];
         int error = readFile("/data/misc/keystore/ommega/data/local-device-props.conf", config, sizeof(config));
         if (error) return error;
