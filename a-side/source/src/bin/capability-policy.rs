@@ -36,6 +36,8 @@ const BOOT_SETTLE_DELAY: Duration = Duration::from_secs(4);
 const HAL_STOP_TIMEOUT: Duration = Duration::from_secs(6);
 const HAL_START_TIMEOUT: Duration = Duration::from_secs(8);
 const HAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// keystore2 runs as a system UID, so liblog routes its own messages to the
+/// `system` buffer; injected components may log to `main`. Both are read.
 const LOGCAT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `hal-watch` follows keystore2's log for negotiation evidence.
 const WATCH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -870,7 +872,7 @@ fn current_keystore_pid() -> Option<u32> {
     pids.next().is_none().then_some(pid)
 }
 
-/// Incremental scan of one keystore2 process's main-buffer log. Negotiation is
+/// Incremental scan of one keystore2 process's log. Negotiation is
 /// complete only after `perform_shared_secret_negotiation()` logged success
 /// and, on Android 16+, `transfer_root_of_trust()` reached a terminal message,
 /// because that step may still call StrongBox.
@@ -917,7 +919,7 @@ fn keystore_negotiation_done(pid: u32) -> bool {
     let pid_arg = format!("--pid={pid}");
     run_bounded(
         "/system/bin/logcat",
-        &["-d", "-b", "main", "-v", "brief", &pid_arg],
+        &["-d", "-b", "main", "-b", "system", "-v", "brief", &pid_arg],
         LOGCAT_TIMEOUT,
     )
     .is_some_and(|log| negotiation_completed_in_log(&log, read_sdk()))
@@ -969,7 +971,7 @@ fn watch_negotiation(pid: u32, sdk: u32, timeout: Duration) -> bool {
 
     let pid_arg = format!("--pid={pid}");
     let Ok(mut child) = Command::new("/system/bin/logcat")
-        .args(["-b", "main", "-v", "brief", &pid_arg])
+        .args(["-b", "main", "-b", "system", "-v", "brief", &pid_arg])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1022,7 +1024,7 @@ fn watch_negotiation(pid: u32, sdk: u32, timeout: Duration) -> bool {
 
 /// Launched in the background from `post-fs-data.sh`, seconds after keystore2
 /// started, so negotiation evidence is read before boot-time log volume can
-/// rotate it out of the main buffer.
+/// rotate it out of the log buffers.
 fn hal_watch() -> Result<i32> {
     let boot_id = read_boot_id();
     if boot_id.is_empty() || !read_prepare_summary_for_current_boot().is_some_and(|s| s.strongbox) {

@@ -88,8 +88,10 @@ negotiation intact:
    that first unlock. It
    requires evidence that the running `keystore2` finished shared-secret
    negotiation (and, on Android 16+, the RootOfTrust transfer that follows it and
-   may call StrongBox) in that process's own log. Boot-time log volume can rotate
-   those lines out of the main buffer within a minute, so `post-fs-data.sh`
+   may call StrongBox) in that process's own log, read from the `main` and
+   `system` buffers (`keystore2` runs as a system UID, so its own messages land
+   in `system`). Boot-time log volume can rotate those lines out within a
+   minute, so `post-fs-data.sh`
    starts `ommega-capability-policy hal-watch` in the background, seconds after
    `keystore2` started: it follows that process's log for up to 120 seconds and
    records the result for this boot in `/data/adb/ommega/keystore-negotiation.proof`
