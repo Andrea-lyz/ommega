@@ -677,12 +677,11 @@ bool rewriteBuildPropContent(const char* input, size_t inputSize,
             return false;
         }
     }
-    if (inputSize == 0) return true;
+    if (inputSize == 0 || replacementCount == 0) return true;
     if (memchr(input, '\0', inputSize) != nullptr) {
         errno = EINVAL;
         return false;
     }
-    if (replacementCount == 0) return true;
 
     size_t capacity = inputSize + 256;
     if (capacity > kMaxRewrittenBuildPropBytes + 1) capacity = kMaxRewrittenBuildPropBytes + 1;
@@ -694,6 +693,8 @@ bool rewriteBuildPropContent(const char* input, size_t inputSize,
     size_t length = 0;
     bool anyChanged = false;
 
+    // One assignment per line, matching init and Java Properties: a trailing
+    // backslash never continues the value into the next line.
     const char* cursor = input;
     const char* const end = input + inputSize;
     while (cursor < end) {
@@ -703,53 +704,28 @@ bool rewriteBuildPropContent(const char* input, size_t inputSize,
         const char* contentEnd = lineEnd ? lineEnd : end;
         if (contentEnd > cursor && contentEnd[-1] == '\r') --contentEnd;
 
-        const bool commentOrEmpty = buildPropLineIsCommentOrEmpty(cursor, contentEnd);
-        const char* blockEnd = nextCursor;
-        const char* lastContentEnd = contentEnd;
-        bool hadContinuation = false;
-        if (!commentOrEmpty && buildPropLineHasContinuation(cursor, contentEnd)) {
-            hadContinuation = true;
-            while (blockEnd < end) {
-                const char* contBegin = blockEnd;
-                const char* contLineEnd = static_cast<const char*>(
-                    memchr(contBegin, '\n', static_cast<size_t>(end - contBegin)));
-                const char* contNext = contLineEnd ? contLineEnd + 1 : end;
-                const char* contContentEnd = contLineEnd ? contLineEnd : end;
-                if (contContentEnd > contBegin && contContentEnd[-1] == '\r') --contContentEnd;
-                blockEnd = contNext;
-                lastContentEnd = contContentEnd;
-                if (!buildPropLineHasContinuation(contBegin, contContentEnd)) break;
-            }
-        }
-
         BuildPropAssignment assignment{};
         const BuildPropReplacement* replacement = nullptr;
-        if (!commentOrEmpty && parseBuildPropAssignment(cursor, contentEnd, &assignment)) {
+        if (parseBuildPropAssignment(cursor, contentEnd, &assignment)) {
             replacement = findBuildPropReplacement(replacements, replacementCount,
                                                    assignment.keyBegin, assignment.keyLength);
         }
 
         bool copied = false;
-        if (replacement != nullptr) {
-            const size_t replacementLength = strlen(replacement->value);
-            const bool alreadyMatches = !hadContinuation &&
-                assignment.valueLength == replacementLength &&
-                memcmp(assignment.valueBegin, replacement->value, replacementLength) == 0;
-            if (!alreadyMatches) {
-                copied = appendBytes(&buffer, &length, &capacity, cursor,
-                                     static_cast<size_t>(assignment.eqPos - cursor) + 1) &&
-                         appendBytes(&buffer, &length, &capacity, replacement->value,
-                                     replacementLength) &&
-                         appendBytes(&buffer, &length, &capacity, lastContentEnd,
-                                     static_cast<size_t>(blockEnd - lastContentEnd));
-                anyChanged = true;
-            } else {
-                copied = appendBytes(&buffer, &length, &capacity, cursor,
-                                     static_cast<size_t>(blockEnd - cursor));
-            }
+        const size_t valueLength = replacement ? strlen(replacement->value) : 0;
+        const bool alreadyMatches = replacement != nullptr &&
+            assignment.valueLength == valueLength &&
+            memcmp(assignment.valueBegin, replacement->value, valueLength) == 0;
+        if (replacement != nullptr && !alreadyMatches) {
+            copied = appendBytes(&buffer, &length, &capacity, cursor,
+                                 static_cast<size_t>(assignment.eqPos - cursor) + 1) &&
+                     appendBytes(&buffer, &length, &capacity, replacement->value, valueLength) &&
+                     appendBytes(&buffer, &length, &capacity, contentEnd,
+                                 static_cast<size_t>(nextCursor - contentEnd));
+            anyChanged = true;
         } else {
             copied = appendBytes(&buffer, &length, &capacity, cursor,
-                                 static_cast<size_t>(blockEnd - cursor));
+                                 static_cast<size_t>(nextCursor - cursor));
         }
 
         if (!copied) {
@@ -758,7 +734,7 @@ bool rewriteBuildPropContent(const char* input, size_t inputSize,
             errno = error;
             return false;
         }
-        cursor = blockEnd;
+        cursor = nextCursor;
     }
 
     if (!anyChanged) {

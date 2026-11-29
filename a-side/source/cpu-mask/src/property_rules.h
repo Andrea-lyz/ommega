@@ -161,23 +161,10 @@ struct BuildPropAssignment {
     size_t valueLength;
 };
 
-inline bool buildPropLineIsCommentOrEmpty(const char* lineBegin, const char* contentEnd) {
-    const char* p = lineBegin;
-    while (p < contentEnd && (*p == ' ' || *p == '\t')) ++p;
-    return p == contentEnd || *p == '#';
-}
-
-inline bool buildPropLineHasContinuation(const char* lineBegin, const char* contentEnd) {
-    size_t backslashes = 0;
-    while (contentEnd - backslashes > lineBegin &&
-           contentEnd[-1 - static_cast<ptrdiff_t>(backslashes)] == '\\') {
-        ++backslashes;
-    }
-    return (backslashes & 1u) != 0;
-}
-
-// Parses one logical build.prop line (without trailing \r/\n). Supports both "="
-// and "?=" assignments while ignoring comments, empty lines and "import " rules.
+// Parses one build.prop line (without trailing \r/\n). init's LoadProperties()
+// and Java Properties both read one assignment per line, so a trailing backslash
+// is an ordinary value byte and never continues the value. Supports "=" and the
+// compile-time "?=" form while ignoring comments, empty lines and "import " rules.
 inline bool parseBuildPropAssignment(const char* lineBegin, const char* contentEnd,
                                      BuildPropAssignment* out) {
     if (!lineBegin || !contentEnd || lineBegin >= contentEnd || !out) return false;

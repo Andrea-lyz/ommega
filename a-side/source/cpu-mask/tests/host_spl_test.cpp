@@ -441,9 +441,11 @@ static void buildPropRewritePolicy() {
     };
     const size_t replacementCount = sizeof(replacements) / sizeof(replacements[0]);
 
-    // Xiaomi HyperOS /product/etc/build.prop scenario: rewrites patched live
-    // keys while keeping host SPL, comments, imports, prefix-similar keys and
-    // unpatched long fingerprints intact.
+    // Xiaomi HyperOS /product/etc/build.prop scenario: patched keys follow the
+    // live view while host SPL, comments, imports, prefix-similar keys and
+    // unpatched long fingerprints stay byte-identical. A trailing backslash is
+    // an ordinary value byte: init and Java Properties read one assignment per
+    // line, so the next line is still parsed on its own.
     const std::string input =
         "# begin build properties\n"
         "#ro.build.version.incremental?=commented\n"
@@ -476,15 +478,16 @@ static void buildPropRewritePolicy() {
         "ro.product.product.model ?=moto g06 power\r\n"
         "ro.product.vendor_dlkm.brand=\n"
         "ro.build.description=lagos_gpi-user 15 VVOB35.78-202 cae3db release-keys\n"
+        "  old line 2\n"
         "ro.unrelated.multiline=keep \\\n"
-        "ro.build.version.incremental=inside-continuation\n"
+        "ro.build.version.incremental=cae3db\n"
         "ro.build.fingerprint=Xiaomi/very_long_unpatched_fingerprint_kept_verbatim\n"
         "ro.build.version.incremental=cae3db";
     assert(outputSize == expected.size());
     assert(memcmp(output, expected.data(), outputSize) == 0);
     free(output);
 
-    // Already-consistent content produces changed=false so no extra mount is installed.
+    // Already-consistent content produces changed=false so no mount is installed.
     output = nullptr;
     outputSize = 0;
     changed = true;
@@ -498,6 +501,36 @@ static void buildPropRewritePolicy() {
                                    &output, &outputSize, &changed));
     assert(!changed && output == nullptr && outputSize == 0);
 
+    // A backslash at end of line never swallows the next assignment.
+    const std::string trailing =
+        "ro.build.version.incremental=abc \\\n"
+        "ro.build.version.incremental=def\n";
+    const std::string trailingExpected =
+        "ro.build.version.incremental=cae3db\n"
+        "ro.build.version.incremental=cae3db\n";
+    assert(rewriteBuildPropContent(trailing.data(), trailing.size(), replacements, replacementCount,
+                                   &output, &outputSize, &changed));
+    assert(changed && outputSize == trailingExpected.size() &&
+           memcmp(output, trailingExpected.data(), outputSize) == 0);
+    free(output);
+
+    // Only the first '=' separates key from value; later '=' stay in the value.
+    const std::string equals = "ro.build.description=a=b=c\n";
+    const std::string equalsExpected = "ro.build.description=lagos_gpi-user 15 VVOB35.78-202 cae3db release-keys\n";
+    assert(rewriteBuildPropContent(equals.data(), equals.size(), replacements, replacementCount,
+                                   &output, &outputSize, &changed));
+    assert(changed && outputSize == equalsExpected.size() &&
+           memcmp(output, equalsExpected.data(), outputSize) == 0);
+    free(output);
+
+    // Empty input and comment-only input are no-ops.
+    assert(rewriteBuildPropContent("", 0, replacements, replacementCount, &output, &outputSize, &changed));
+    assert(!changed && output == nullptr);
+    const std::string comments = "# nothing here\n\n";
+    assert(rewriteBuildPropContent(comments.data(), comments.size(), replacements, replacementCount,
+                                   &output, &outputSize, &changed));
+    assert(!changed && output == nullptr);
+
     // Reject embedded NUL bytes and malformed replacements.
     const char withNul[] = "ro.build.version.incremental=a\0b\n";
     assert(!rewriteBuildPropContent(withNul, sizeof(withNul) - 1, replacements, replacementCount,
@@ -508,6 +541,27 @@ static void buildPropRewritePolicy() {
     const BuildPropReplacement nonRo[] = {{"persist.sys.foo", "bar"}};
     assert(!rewriteBuildPropContent(input.data(), input.size(), nonRo, 1,
                                     &output, &outputSize, &changed));
+}
+
+static void buildPropReadability() {
+    using namespace maskcpu;
+    struct stat info{};
+    info.st_mode = S_IFREG | 0644;
+    info.st_gid = 0;
+    assert(isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0444;
+    assert(isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0600;
+    assert(!isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0640;
+    info.st_gid = 0;
+    assert(!isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0640;
+    info.st_gid = 1000;
+    assert(isNonRootReadable(info));
+    info.st_mode = S_IFREG | 0040;
+    info.st_gid = 0;
+    assert(!isNonRootReadable(info));
 }
 
 static void buildPropMountPropagation() {
@@ -671,6 +725,7 @@ int main() {
     localJavaPolicy(false, true);
     mountPropagationParsing();
     buildPropRewritePolicy();
+    buildPropReadability();
     buildPropMountPropagation();
     buildPropInAppVerification();
     puts("host SPL planning/directFound/native APIs/child-listing policy/Java transaction/build.prop mocks passed");

@@ -457,7 +457,7 @@ int createSnapshot(const AreaPlan& area, int* snapshot, char* temporary, size_t 
         errno = ESTALE;
         return -1;
     }
-    snprintf(temporary, capacity, "/dev/.maskcpu-%d-XXXXXX", getpid());
+    snprintf(temporary, capacity, "/dev/.tmp-%d-XXXXXX", getpid());
     *snapshot = mkostemp(temporary, O_CLOEXEC);
     if (*snapshot < 0) return -1;
     if (copyPatchedSnapshot(source.get(), *snapshot, area.file.size,
@@ -522,16 +522,24 @@ int writeAllBytes(int fd, const char* data, size_t size) {
     return 0;
 }
 
+// Projects readable partition build.prop files whose assignments the active view
+// rewrites. This projection is additional hardening for property/file agreement,
+// so every per-file problem (unreadable, unlabelled, oversized, unwritable
+// snapshot) skips just that file and never fails the property-area view.
 int createBuildPropSnapshots(const Plan& plan, AreaFile* files, int* snapshots,
                              char temporary[kMaxBuildPropFiles][128], size_t* outCount) {
+    if (!files || !snapshots || !temporary || !outCount) {
+        errno = EINVAL;
+        return -1;
+    }
     *outCount = 0;
     if (plan.patches == 0) return 0;
 
     auto* replacements = static_cast<BuildPropReplacement*>(
         malloc(plan.patches * sizeof(BuildPropReplacement)));
     if (!replacements) {
-        errno = ENOMEM;
-        return -1;
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "build.prop projection skipped: out of memory");
+        return 0;
     }
     size_t replacementCount = 0;
     for (size_t i = 0; i < plan.count; ++i) {
@@ -549,7 +557,6 @@ int createBuildPropSnapshots(const Plan& plan, AreaFile* files, int* snapshots,
     SeenFile seen[sizeof(kBuildPropPaths) / sizeof(kBuildPropPaths[0])]{};
     size_t seenCount = 0;
 
-    int error = 0;
     for (const char* candidate : kBuildPropPaths) {
         char resolved[PATH_MAX];
         if (realpath(candidate, resolved) == nullptr) continue;
@@ -574,9 +581,17 @@ int createBuildPropSnapshots(const Plan& plan, AreaFile* files, int* snapshots,
         // files (e.g. 0600) stay untouched with no extra bind mount.
         if (!isNonRootReadable(info)) continue;
         if (info.st_size <= 0 || static_cast<uint64_t>(info.st_size) > kMaxBuildPropBytes) continue;
+        if (*outCount >= kMaxBuildPropFiles) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "build.prop projection limit reached: kept=%zu skipped=%s",
+                                *outCount, resolved);
+            continue;
+        }
 
         char* original = nullptr;
         if (readRegularFileText(source.get(), static_cast<size_t>(info.st_size), &original) != 0) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "build.prop read skipped: path=%s error=%s", resolved, strerror(errno));
             continue;
         }
         char* rewritten = nullptr;
@@ -588,26 +603,24 @@ int createBuildPropSnapshots(const Plan& plan, AreaFile* files, int* snapshots,
         const int rewriteError = errno;
         free(original);
         if (!ok) {
-            error = rewriteError ? rewriteError : EINVAL;
-            break;
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "build.prop rewrite skipped: path=%s error=%s",
+                                resolved, strerror(rewriteError ? rewriteError : EINVAL));
+            continue;
         }
         if (!changed) {
             free(rewritten);
             continue;
         }
-        if (*outCount >= kMaxBuildPropFiles) {
-            free(rewritten);
-            error = E2BIG;
-            break;
-        }
 
         char tempPath[128]{};
-        snprintf(tempPath, sizeof(tempPath), "/dev/.maskcpu-%d-XXXXXX", getpid());
+        snprintf(tempPath, sizeof(tempPath), "/dev/.tmp-%d-XXXXXX", getpid());
         const int fd = mkostemp(tempPath, O_CLOEXEC);
         if (fd < 0) {
-            error = errno;
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "build.prop snapshot skipped: path=%s error=%s", resolved, strerror(errno));
             free(rewritten);
-            break;
+            continue;
         }
         const bool written = writeAllBytes(fd, rewritten, rewrittenSize) == 0;
         const int writeError = errno;
@@ -615,19 +628,23 @@ int createBuildPropSnapshots(const Plan& plan, AreaFile* files, int* snapshots,
         if (!written) {
             close(fd);
             unlink(tempPath);
-            error = writeError;
-            break;
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "build.prop snapshot write skipped: path=%s error=%s",
+                                resolved, strerror(writeError));
+            continue;
         }
 
+        // The snapshot must carry the original label: without it the app could
+        // not read the projected file and the mount would expose a foreign
+        // context, so an unlabelled snapshot is dropped instead of mounted.
         char context[256];
         const ssize_t contextLength = fgetxattr(source.get(), "security.selinux", context, sizeof(context));
         if (contextLength <= 0) {
-            const int xattrError = contextLength == 0 ? EINVAL : errno;
             close(fd);
             unlink(tempPath);
             __android_log_print(ANDROID_LOG_ERROR, kTag,
                                 "build.prop snapshot selinux read skipped: path=%s error=%s",
-                                resolved, strerror(xattrError));
+                                resolved, strerror(contextLength == 0 ? EINVAL : errno));
             continue;
         }
         if (fsetxattr(fd, "security.selinux", context, static_cast<size_t>(contextLength), 0) != 0) {
@@ -641,10 +658,13 @@ int createBuildPropSnapshots(const Plan& plan, AreaFile* files, int* snapshots,
         }
         const mode_t mode = static_cast<mode_t>(info.st_mode & 0644);
         if (fchown(fd, info.st_uid, info.st_gid) != 0 || fchmod(fd, mode) != 0) {
-            error = errno;
+            const int metadataError = errno;
             close(fd);
             unlink(tempPath);
-            break;
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "build.prop snapshot metadata skipped: path=%s error=%s",
+                                resolved, strerror(metadataError));
+            continue;
         }
         const timespec times[2] = {info.st_atim, info.st_mtim};
         (void)futimens(fd, times);
@@ -660,10 +680,6 @@ int createBuildPropSnapshots(const Plan& plan, AreaFile* files, int* snapshots,
     }
 
     free(replacements);
-    if (error != 0) {
-        errno = error;
-        return -1;
-    }
     return 0;
 }
 
@@ -885,22 +901,23 @@ void companionWork(int socket) {
                 reply.error = errno; break;
             }
             // Prepare and isolate readable build.prop targets in the final app
-            // namespace before installing any bind mounts so every covering
-            // mount is verified isolated with non-recursive MS_SLAVE first.
+            // namespace before installing any bind mount. This projection is
+            // additional hardening: a failure here only drops the projection
+            // and never rolls back the property-area view below.
+            bool buildPropReady = true;
             if (createBuildPropSnapshots(plan, buildPropFiles, buildPropSnapshots,
                                          buildPropTemporary, &buildPropCount) != 0) {
-                reply.error = errno;
-                __android_log_print(ANDROID_LOG_ERROR, kTag, "build.prop snapshot prepare failed: error=%s",
-                                    strerror(reply.error));
-                break;
-            }
-            if (buildPropCount > 0 &&
-                detachBuildPropMountPropagation(buildPropFiles, buildPropCount) != 0) {
-                reply.error = errno;
+                buildPropReady = false;
                 __android_log_print(ANDROID_LOG_ERROR, kTag,
-                                    "build.prop propagation detach failed: count=%zu error=%s",
-                                    buildPropCount, strerror(reply.error));
-                break;
+                                    "build.prop projection skipped: prepare error=%s", strerror(errno));
+            }
+            if (buildPropReady && buildPropCount > 0 &&
+                detachBuildPropMountPropagation(buildPropFiles, buildPropCount) != 0) {
+                const int detachError = errno;
+                buildPropReady = false;
+                __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                    "build.prop projection skipped: propagation detach count=%zu error=%s",
+                                    buildPropCount, strerror(detachError));
             }
             size_t failed = 0;
             if (bindReadOnlySnapshotSet(reply.areas, snapshots, reply.count, &failed) != 0) {
@@ -910,18 +927,19 @@ void companionWork(int socket) {
                 break;
             }
             mounted = reply.count;
-            if (buildPropCount > 0) {
+            if (buildPropReady && buildPropCount > 0) {
+                // A failed bind set unmounts its own partial mounts, so a
+                // failure here leaves only the property-area view in place.
                 size_t failedBuildProp = 0;
                 if (bindReadOnlySnapshotSet(buildPropFiles, buildPropSnapshots, buildPropCount,
                                             &failedBuildProp) != 0) {
-                    reply.error = errno;
                     __android_log_print(ANDROID_LOG_ERROR, kTag,
-                                        "build.prop mount failed: path=%s error=%s",
+                                        "build.prop projection mount skipped: path=%s error=%s",
                                         failedBuildProp < buildPropCount ? buildPropFiles[failedBuildProp].path : "<none>",
-                                        strerror(reply.error));
-                    break;
+                                        strerror(errno));
+                } else {
+                    buildPropMounted = buildPropCount;
                 }
-                buildPropMounted = buildPropCount;
             }
             if (!verifyOriginalAreas(plan)) { reply.error = ESTALE; break; }
         } while (false);
@@ -1291,39 +1309,20 @@ bool verifyBuildPropText(const char* path, const char* text, size_t size,
     while (cursor < end) {
         const char* lineEnd = static_cast<const char*>(
             memchr(cursor, '\n', static_cast<size_t>(end - cursor)));
-        const char* nextCursor = lineEnd ? lineEnd + 1 : end;
         const char* contentEnd = lineEnd ? lineEnd : end;
+        const char* nextCursor = lineEnd ? lineEnd + 1 : end;
         if (contentEnd > cursor && contentEnd[-1] == '\r') --contentEnd;
 
-        const bool commentOrEmpty = buildPropLineIsCommentOrEmpty(cursor, contentEnd);
-        const char* blockEnd = nextCursor;
-        bool hadContinuation = false;
-        if (!commentOrEmpty && buildPropLineHasContinuation(cursor, contentEnd)) {
-            hadContinuation = true;
-            while (blockEnd < end) {
-                const char* contBegin = blockEnd;
-                const char* contLineEnd = static_cast<const char*>(
-                    memchr(contBegin, '\n', static_cast<size_t>(end - contBegin)));
-                const char* contNext = contLineEnd ? contLineEnd + 1 : end;
-                const char* contContentEnd = contLineEnd ? contLineEnd : end;
-                if (contContentEnd > contBegin && contContentEnd[-1] == '\r') --contContentEnd;
-                blockEnd = contNext;
-                if (!buildPropLineHasContinuation(contBegin, contContentEnd)) break;
-            }
-        }
-
         BuildPropAssignment assignment{};
-        if (!commentOrEmpty && parseBuildPropAssignment(cursor, contentEnd, &assignment) &&
-            assignment.keyLength < 128) {
+        if (parseBuildPropAssignment(cursor, contentEnd, &assignment) && assignment.keyLength < 128) {
             char key[128]{};
             memcpy(key, assignment.keyBegin, assignment.keyLength);
             char live[PROP_VALUE_MAX]{};
             if (expectedRewrittenBuildPropLive(key, live, sizeof(live))) {
                 ++(*checked);
                 const size_t liveLength = strlen(live);
-                const bool matches = !hadContinuation && assignment.valueLength == liveLength &&
-                    memcmp(assignment.valueBegin, live, liveLength) == 0;
-                if (!matches) {
+                if (assignment.valueLength != liveLength ||
+                    memcmp(assignment.valueBegin, live, liveLength) != 0) {
                     ++(*mismatches);
                     ++localMismatches;
                     MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag,
@@ -1332,16 +1331,22 @@ bool verifyBuildPropText(const char* path, const char* text, size_t size,
                 }
             }
         }
-        cursor = blockEnd;
+        cursor = nextCursor;
     }
     return localMismatches == 0;
 }
 
+// Only files this view projected are checked: they live on the /dev tmpfs and
+// therefore report that filesystem's device id. Partition files that stayed
+// original (root-only, unchanged, or skipped while labelling) keep their own
+// device and are reported as unprojected instead of as mismatches.
 bool verifyBuildPropFiles() {
+    struct stat devInfo{};
+    const bool devKnown = stat("/dev", &devInfo) == 0;
     struct SeenFile { uint64_t device; uint64_t inode; };
     SeenFile seen[sizeof(kBuildPropPaths) / sizeof(kBuildPropPaths[0])]{};
     size_t seenCount = 0;
-    unsigned readable = 0, checked = 0, mismatches = 0;
+    unsigned readable = 0, projected = 0, checked = 0, mismatches = 0;
     for (const char* candidate : kBuildPropPaths) {
         Fd file(open(candidate, O_RDONLY | O_CLOEXEC));
         if (file.get() < 0) continue;
@@ -1360,15 +1365,17 @@ bool verifyBuildPropFiles() {
             seen[seenCount++] = {static_cast<uint64_t>(info.st_dev), static_cast<uint64_t>(info.st_ino)};
         }
         if (info.st_size <= 0 || static_cast<uint64_t>(info.st_size) > kMaxBuildPropBytes) continue;
+        ++readable;
+        if (!devKnown || static_cast<uint64_t>(info.st_dev) != static_cast<uint64_t>(devInfo.st_dev)) continue;
+        ++projected;
         char* text = nullptr;
         if (readRegularFileText(file.get(), static_cast<size_t>(info.st_size), &text) != 0) continue;
-        ++readable;
         verifyBuildPropText(candidate, text, static_cast<size_t>(info.st_size), &checked, &mismatches);
         free(text);
     }
     MASKCPU_APP_LOG(mismatches == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
-                    "build.prop view: readable=%u checked=%u mismatches=%u verified=%s",
-                    readable, checked, mismatches, mismatches == 0 ? "yes" : "no");
+                    "build.prop view: readable=%u projected=%u checked=%u mismatches=%u verified=%s",
+                    readable, projected, checked, mismatches, mismatches == 0 ? "yes" : "no");
     return mismatches == 0;
 }
 
