@@ -182,37 +182,54 @@ pub fn known_probe(alias: Option<&str>, params: &[KeyParam]) -> bool {
     trust_attestor_probe(alias, params) || droidguard_attestation_probe(alias, params)
 }
 
-/// Hardcoded Google GMS / Play / Wallet packages whose attested auth-bound keys
-/// stay on B's hardware chain under `Mode::Auto` as a defensive fallback, so
-/// future DroidGuard contract changes or device-specific parameter variations
-/// cannot silently split paired attestation chains onto A's local keybox.
-pub const AUTO_PRESERVE_GMS_PACKAGES: &[&str] = &[
-    "com.google.android.gms",
-    "com.android.vending",
-    "com.google.android.gsf",
-    "com.google.android.gsf.login",
-    "com.google.android.apps.walletnfcrel",
-    "com.google.android.apps.nbu.paisa.user",
-];
+/// Dedicated DroidGuard sandbox process whose attested auth-bound keys must stay
+/// on B's hardware chain under `Mode::Auto` even if DroidGuard changes its alias
+/// or parameter contract across updates or devices.
+///
+/// Main `com.google.android.gms` / `.ui` / `.persistent` processes and GPay /
+/// Wallet packages are intentionally excluded because they host real user
+/// fingerprint signing (FIDO2, Passkeys, `GooglePaymentsUserAuthKey`, UPI
+/// biometrics) that must stay on A's local payment-compatibility path so
+/// `finish()` does not fail with `KEY_USER_NOT_AUTHENTICATED (-26)`.
+pub const AUTO_PRESERVE_PROBE_PROCESSES: &[&str] = &["com.google.android.gms.unstable"];
 
-pub fn is_auto_preserve_gms_package(package: &str) -> bool {
-    AUTO_PRESERVE_GMS_PACKAGES.contains(&package) || package.starts_with("com.google.android.gms.")
+pub fn is_auto_preserve_probe_process(process: Option<&str>) -> bool {
+    let Some(process) = process else {
+        return false;
+    };
+    AUTO_PRESERVE_PROBE_PROCESSES.contains(&process)
+        || process.starts_with("com.google.android.gms.unstable:")
 }
 
-/// Auto uses payment compatibility except for a recognized probe or a hardcoded
-/// Google GMS-related package. Explicit Compatibility/Preserve modes always win.
+pub fn is_gms_probe_process_caller<'a>(
+    packages: impl IntoIterator<Item = &'a str>,
+    caller_process: Option<&str>,
+) -> bool {
+    if !is_auto_preserve_probe_process(caller_process) {
+        return false;
+    }
+    let mut iter = packages.into_iter().peekable();
+    if iter.peek().is_none() {
+        return true;
+    }
+    iter.any(|pkg| pkg == "com.google.android.gms")
+}
+
+/// Auto uses payment compatibility except for a recognized probe or a dedicated
+/// GMS DroidGuard probe process. Explicit Compatibility/Preserve modes always win.
 /// The choice changes only this new key's authorization placement, never caller routing.
-pub fn authorize_on_a_for_packages<'a>(
+pub fn authorize_on_a_for_caller<'a>(
     mode: Mode,
     alias: Option<&str>,
     params: &[KeyParam],
     packages: impl IntoIterator<Item = &'a str>,
+    caller_process: Option<&str>,
 ) -> bool {
     eligible(params)
         && match mode {
             Mode::Auto => {
                 !known_probe(alias, params)
-                    && !packages.into_iter().any(is_auto_preserve_gms_package)
+                    && !is_gms_probe_process_caller(packages, caller_process)
             }
             Mode::Compatibility => true,
             Mode::Preserve => false,
@@ -222,7 +239,7 @@ pub fn authorize_on_a_for_packages<'a>(
 /// Auto uses payment compatibility except for a recognized probe. The choice
 /// changes only this new key's authorization placement, never caller routing.
 pub fn authorize_on_a(mode: Mode, alias: Option<&str>, params: &[KeyParam]) -> bool {
-    authorize_on_a_for_packages(mode, alias, params, std::iter::empty())
+    authorize_on_a_for_caller(mode, alias, params, std::iter::empty(), None)
 }
 
 #[cfg(test)]
@@ -485,66 +502,94 @@ mod tests {
     }
 
     #[test]
-    fn auto_preserves_hardcoded_gms_packages_even_for_unrecognized_key_shapes() {
+    fn auto_preserves_droidguard_probe_process_without_breaking_main_gms_or_gpay() {
         let generic_params = probe();
-        for pkg in [
-            "com.google.android.gms",
-            "com.google.android.gms.supervision",
-            "com.android.vending",
-            "com.google.android.gsf",
-            "com.google.android.gsf.login",
-            "com.google.android.apps.walletnfcrel",
-            "com.google.android.apps.nbu.paisa.user",
+        for process in [
+            "com.google.android.gms.unstable",
+            "com.google.android.gms.unstable:dg",
         ] {
-            assert!(is_auto_preserve_gms_package(pkg), "expected GMS pkg: {pkg}");
             assert!(
-                !authorize_on_a_for_packages(
+                is_auto_preserve_probe_process(Some(process)),
+                "expected probe process: {process}"
+            );
+            assert!(
+                !authorize_on_a_for_caller(
                     Mode::Auto,
                     Some("future-droidguard-key"),
                     &generic_params,
-                    [pkg],
+                    ["com.google.android.gms"],
+                    Some(process),
                 ),
-                "Auto must keep {pkg} on B even if probe shape changes"
+                "Auto must keep {process} on B even if probe shape changes"
             );
-            assert!(
-                authorize_on_a_for_packages(
-                    Mode::Compatibility,
-                    Some("future-droidguard-key"),
-                    &generic_params,
-                    [pkg],
-                ),
-                "Explicit Compatibility override must still apply for {pkg}"
-            );
-            assert!(!authorize_on_a_for_packages(
+            // Shared UID with GMS + probe process also stays on B.
+            assert!(!authorize_on_a_for_caller(
+                Mode::Auto,
+                Some("future-droidguard-key"),
+                &generic_params,
+                ["com.google.android.gsf", "com.google.android.gms"],
+                Some(process),
+            ));
+            // Explicit Compatibility override still wins.
+            assert!(authorize_on_a_for_caller(
+                Mode::Compatibility,
+                Some("future-droidguard-key"),
+                &generic_params,
+                ["com.google.android.gms"],
+                Some(process),
+            ));
+            assert!(!authorize_on_a_for_caller(
                 Mode::Preserve,
                 Some("future-droidguard-key"),
                 &generic_params,
-                [pkg],
+                ["com.google.android.gms"],
+                Some(process),
+            ));
+            // Non-GMS packages cannot trigger the GMS probe process fallback.
+            assert!(authorize_on_a_for_caller(
+                Mode::Auto,
+                Some("bank-biometric-key"),
+                &generic_params,
+                ["com.example.bank"],
+                Some(process),
             ));
         }
 
-        // Shared UID containing a GMS package still stays on B in Auto mode.
-        assert!(!authorize_on_a_for_packages(
-            Mode::Auto,
-            Some("arbitrary-key"),
-            &generic_params,
-            ["com.example.sibling", "com.google.android.gms"],
-        ));
-
-        // Unrelated apps and deceptive prefixes keep payment compatibility in Auto mode.
-        for other in [
-            "net.one97.paytm",
-            "com.example.bank",
-            "com.google.android.gmsfake",
-            "com.example.com.google.android.gms",
+        // Main GMS FIDO2/Passkey processes, GPay, Wallet, Play Store, and banking apps
+        // must keep payment compatibility in Auto mode so biometric finish() succeeds.
+        for (pkg, proc_name) in [
+            ("com.google.android.gms", Some("com.google.android.gms")),
+            ("com.google.android.gms", Some("com.google.android.gms.ui")),
+            (
+                "com.google.android.gms",
+                Some("com.google.android.gms.persistent"),
+            ),
+            (
+                "com.google.android.gms",
+                Some("com.google.android.gms.unstablefake"),
+            ),
+            ("com.google.android.gms", None),
+            (
+                "com.google.android.apps.nbu.paisa.user",
+                Some("com.google.android.apps.nbu.paisa.user"),
+            ),
+            (
+                "com.google.android.apps.walletnfcrel",
+                Some("com.google.android.apps.walletnfcrel"),
+            ),
+            ("com.android.vending", Some("com.android.vending")),
+            ("net.one97.paytm", Some("net.one97.paytm")),
         ] {
-            assert!(!is_auto_preserve_gms_package(other));
-            assert!(authorize_on_a_for_packages(
-                Mode::Auto,
-                Some("arbitrary-key"),
-                &generic_params,
-                [other],
-            ));
+            assert!(
+                authorize_on_a_for_caller(
+                    Mode::Auto,
+                    Some("GooglePaymentsUserAuthKey"),
+                    &generic_params,
+                    [pkg],
+                    proc_name,
+                ),
+                "Auto must keep {pkg} ({proc_name:?}) on payment compatibility"
+            );
         }
     }
 

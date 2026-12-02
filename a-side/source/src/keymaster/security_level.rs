@@ -83,6 +83,12 @@ const DEFAULT_PER_UID_KEY_LIMIT: i32 = 200_000;
 /// The limit on the number of keys per app for apps with a target SDK level of 37+.
 const API_37_PER_UID_KEY_LIMIT: i32 = 50_000;
 
+#[derive(Clone, Copy, Default)]
+struct CallerIdentity<'a> {
+    packages: &'a [String],
+    process: Option<&'a str>,
+}
+
 /// Implementation of the IKeystoreSecurityLevel Interface.
 pub struct KeystoreSecurityLevel {
     security_level: SecurityLevel,
@@ -757,14 +763,15 @@ impl KeystoreSecurityLevel {
         params: &[KeyParameter],
         attest_key: Option<&AttestationKey>,
         alias: Option<&str>,
-        caller_packages: &[String],
+        caller: CallerIdentity<'_>,
     ) -> Result<KeyCreationResult, Error> {
         let authorize_on_a = match &self.keymint {
             KeyMintBackend::Ommega(keymint) => map_km_error(keymint.resolve_auth_signing(
                 params,
                 attest_key.is_some(),
                 alias,
-                caller_packages,
+                caller.packages,
+                caller.process,
             ))?,
             KeyMintBackend::System(_) => false,
         };
@@ -863,7 +870,7 @@ impl KeystoreSecurityLevel {
         attest_key_descriptor: Option<&KeyDescriptor>,
         params: &[KeyParameter],
         flags: i32,
-        caller_packages: &[String],
+        caller: CallerIdentity<'_>,
     ) -> Result<KeyMetadata> {
         if key.domain != Domain::BLOB && key.alias.is_none() {
             return Err(error::Error::Km(ErrorCode::INVALID_ARGUMENT))
@@ -944,7 +951,7 @@ impl KeystoreSecurityLevel {
                             &params,
                             Some(&attestation_key),
                             key.alias.as_deref(),
-                            caller_packages,
+                            caller,
                         )
                     },
                     |upgraded_blob| {
@@ -993,7 +1000,7 @@ impl KeystoreSecurityLevel {
                             &params,
                             attest_key.as_ref(),
                             key.alias.as_deref(),
-                            caller_packages,
+                            caller,
                         )
                     },
                 )
@@ -1008,7 +1015,7 @@ impl KeystoreSecurityLevel {
                     &params,
                     None,
                     key.alias.as_deref(),
-                    caller_packages,
+                    caller,
                 )
                 .context(ks_err!(
                     "While generating without a provided \
@@ -1483,8 +1490,14 @@ impl IKeystoreSecurityLevel for AospSecurityLevelWrapper {
         // time than other operations
         let _wp = self.watch_millis("IKeystoreSecurityLevel::generateKey", 5000);
         security_level_manager::notify_operation_performed(self.security_level);
-        let (latency, result) =
-            crate::timed_call!(self.generate_key(None, key, attestation_key, params, flags, &[]));
+        let (latency, result) = crate::timed_call!(self.generate_key(
+            None,
+            key,
+            attestation_key,
+            params,
+            flags,
+            CallerIdentity::default()
+        ));
         log_key_creation_event_stats(
             caller_uid(None).0 as i32,
             self.security_level,
@@ -1622,6 +1635,7 @@ impl ISecurityLevel for OmmegaSecurityLevelWrapper {
         flags: i32,
         _entropy: &[u8],
         caller_packages: &[String],
+        caller_process: Option<&str>,
     ) -> Result<KeyMetadata, Status> {
         let ctx = Some(require_ommega_ctx(ctx, "ISecurityLevel::generateKey")?);
         let _wp = self.watch_millis("ISecurityLevel::generateKey", 5000);
@@ -1632,7 +1646,10 @@ impl ISecurityLevel for OmmegaSecurityLevelWrapper {
             attestation_key,
             params,
             flags,
-            caller_packages
+            CallerIdentity {
+                packages: caller_packages,
+                process: caller_process,
+            }
         ));
         log_key_creation_event_stats(
             caller_uid(ctx).0 as i32,
