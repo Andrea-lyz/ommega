@@ -177,6 +177,7 @@ async function ommegaCapabilityRefresh() {
     const state = await ommegaCapabilityRead();
     if (session !== ommegaCapabilitySession) return;
     ommegaCapabilityState = state; ommegaCapabilityDraft = {...state.config};
+    if (typeof ommegaAuthOnCapabilityChange === "function") await ommegaAuthOnCapabilityChange();
     ommegaCapabilityStatus("");
   } catch (error) {
     if (session === ommegaCapabilitySession) {
@@ -210,6 +211,7 @@ async function ommegaCapabilitySave() {
     const state = await ommegaCapabilityRead();
     if (ommegaCapabilityText(state.config) !== ommegaCapabilityText(config)) throw new Error("System capability readback did not match");
     ommegaCapabilityState = state; ommegaCapabilityDraft = {...state.config};
+    if (typeof ommegaAuthOnCapabilityChange === "function") await ommegaAuthOnCapabilityChange();
     ommegaCapabilityStatus(ommegaUiLocalize("已保存，重启设备后生效。 / Saved. Restart the device to apply these settings."));
   } catch (error) {
     ommegaCapabilityStatus(ommegaUiLocalize("保存失败，请重新读取后重试 / Could not save; reload and retry") + ": " + error.message);

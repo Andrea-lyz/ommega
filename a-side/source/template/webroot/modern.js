@@ -882,8 +882,8 @@ function install() {
           <div class="sheet-header"><div><span class="section-kicker">A ${text('端设置','SETTINGS')}</span><h2 id="om-keybox-source-title">${text('指纹签发 keybox','Fingerprint signing keybox')}</h2></div><button type="button" class="icon-button" id="om-keybox-source-close" aria-label="${text('关闭','Close')}">${icon('close')}</button></div>
           <div class="sheet-body">
             <p>${text('仅影响之后新建的指纹签名证书。','Only affects fingerprint certificates issued from now on.')}</p>
-            <label class="config-option sheet-switch-row"><span class="toggle-copy"><strong>TEE ${text('槽位','slot')}</strong><small>${text('使用 keybox.xml','Uses keybox.xml')}</small></span><span class="switch"><input type="radio" name="om-keybox-source" value="tee"></span></label>
-            <label class="config-option sheet-switch-row"><span class="toggle-copy"><strong>StrongBox ${text('槽位','slot')}</strong><small>${text('使用 keybox-strongbox.xml，缺失时回退 TEE','Uses keybox-strongbox.xml, falls back to TEE')}</small></span><span class="switch"><input type="radio" name="om-keybox-source" value="strongbox"></span></label>
+            <label class="config-option sheet-switch-row"><span class="toggle-copy"><strong>TEE ${text('槽位','slot')}</strong><small>${text('使用 keybox.xml','Uses keybox.xml')}</small></span><span class="switch"><input type="radio" name="om-keybox-source" value="tee"><span></span></span></label>
+            <label class="config-option sheet-switch-row" id="om-keybox-source-strongbox-row"><span class="toggle-copy"><strong id="om-keybox-source-strongbox-label">StrongBox ${text('槽位','slot')}</strong><small>${text('使用 keybox-strongbox.xml，缺失时回退 TEE','Uses keybox-strongbox.xml, falls back to TEE')}</small></span><span class="switch"><input type="radio" name="om-keybox-source" value="strongbox"><span></span></span></label>
             <p class="note" id="om-keybox-source-status" role="status"></p>
           </div>
         </dialog>

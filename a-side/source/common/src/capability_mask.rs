@@ -126,6 +126,11 @@ fn strongbox_masked_from_paths(xml_path: &Path, conf_path: &Path) -> bool {
     }
 }
 
+fn strongbox_mask_enabled_from_paths(xml_path: &Path, conf_path: &Path) -> bool {
+    strongbox_masked_from_paths(xml_path, conf_path)
+        || persistent_config_from_path(conf_path).is_some_and(|config| config.strongbox)
+}
+
 /// Whether the StrongBox feature declaration is masked for this boot. The
 /// mounted permissions XML is authoritative; when it cannot be read — for
 /// example inside `keystore`, which may lack read access to the
@@ -133,6 +138,12 @@ fn strongbox_masked_from_paths(xml_path: &Path, conf_path: &Path) -> bool {
 /// instead.
 pub fn mounted_strongbox_masked() -> bool {
     strongbox_masked_from_paths(Path::new(MOUNTED_XML_PATH), Path::new(CONFIG_PATH))
+}
+
+/// Whether StrongBox capability masking is enabled either in the current boot's
+/// mounted permissions XML or in the persisted capability configuration.
+pub fn strongbox_mask_enabled() -> bool {
+    strongbox_mask_enabled_from_paths(Path::new(MOUNTED_XML_PATH), Path::new(CONFIG_PATH))
 }
 
 /// Transaction offset from `FIRST_CALL_TRANSACTION` for
@@ -585,5 +596,57 @@ mod tests {
             assert_eq!(pm_has_system_feature_offset(Some(version)), offset);
         }
         assert_eq!(pm_has_system_feature_offset(None), 10);
+    }
+
+    #[test]
+    fn strongbox_mask_enabled_checks_both_mounted_xml_and_persisted_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "ommega-cap-mask-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("mask.xml");
+        let conf_path = dir.join("mask.conf");
+
+        let off_xml = Config::default().permissions_xml();
+        let on_xml = Config {
+            strongbox: true,
+            ..Config::default()
+        }
+        .permissions_xml();
+        let off_conf = "version=1\nstrongbox=false\ndevice_id_attestation=false\n";
+        let on_conf = "version=1\nstrongbox=true\ndevice_id_attestation=false\n";
+
+        // Both missing -> false.
+        assert!(!strongbox_mask_enabled_from_paths(&xml_path, &conf_path));
+
+        // Mounted off + persisted off -> false.
+        std::fs::write(&xml_path, &off_xml).unwrap();
+        std::fs::write(&conf_path, off_conf).unwrap();
+        assert!(!strongbox_mask_enabled_from_paths(&xml_path, &conf_path));
+
+        // Mounted off + persisted on (pending reboot after enabling) -> true.
+        std::fs::write(&conf_path, on_conf).unwrap();
+        assert!(strongbox_mask_enabled_from_paths(&xml_path, &conf_path));
+
+        // Mounted on + persisted off (still active in current boot until reboot) -> true.
+        std::fs::write(&xml_path, &on_xml).unwrap();
+        std::fs::write(&conf_path, off_conf).unwrap();
+        assert!(strongbox_mask_enabled_from_paths(&xml_path, &conf_path));
+
+        // Mounted missing + persisted on -> true.
+        std::fs::remove_file(&xml_path).unwrap();
+        std::fs::write(&conf_path, on_conf).unwrap();
+        assert!(strongbox_mask_enabled_from_paths(&xml_path, &conf_path));
+
+        // Mounted missing + persisted off -> false.
+        std::fs::write(&conf_path, off_conf).unwrap();
+        assert!(!strongbox_mask_enabled_from_paths(&xml_path, &conf_path));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

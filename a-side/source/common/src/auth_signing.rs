@@ -1,6 +1,9 @@
-//! Creation-time policy for A-authorized remote signing. No routing or app-name heuristics.
+//! Creation-time policy for A-authorized remote signing. No routing heuristics.
 
-use kmr_wire::keymint::{Algorithm, Digest, EcCurve, KeyParam, KeyPurpose};
+use kmr_wire::{
+    keymint::{Algorithm, Digest, EcCurve, KeyParam, KeyPurpose},
+    KeySizeInBits,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -80,10 +83,8 @@ pub fn eligible(params: &[KeyParam]) -> bool {
         && !params.iter().any(|p| matches!(p, KeyParam::NoAuthRequired | KeyParam::TrustedUserPresenceRequired | KeyParam::TrustedConfirmationRequired | KeyParam::AllowWhileOnBody))
 }
 
-/// Recognize one known authentication probe by its full creation contract.
-/// An alias alone, a random challenge or an auth type is never sufficient.
-pub fn known_probe(alias: Option<&str>, params: &[KeyParam]) -> bool {
-    let Some(uuid) = alias.and_then(|name| name.strip_prefix("TrustAttestor_silent_auth_")) else {
+fn trust_attestor_probe(alias: &str, params: &[KeyParam]) -> bool {
+    let Some(uuid) = alias.strip_prefix("TrustAttestor_silent_auth_") else {
         return false;
     };
     let bytes = uuid.as_bytes();
@@ -117,15 +118,111 @@ pub fn known_probe(alias: Option<&str>, params: &[KeyParam]) -> bool {
         && !params.contains(&KeyParam::UnlockedDeviceRequired)
 }
 
-/// Auto uses payment compatibility except for a recognized probe. The choice
-/// changes only this new key's authorization placement, never caller routing.
-pub fn authorize_on_a(mode: Mode, alias: Option<&str>, params: &[KeyParam]) -> bool {
+fn is_canonical_i64(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || value == "-0"
+    {
+        return false;
+    }
+    value.parse::<i64>().is_ok()
+}
+
+/// Recognize DroidGuard's paired attestation probe key (`unstable.<hex>.B<i64>`),
+/// generated alongside an unauthenticated `.A<i64>` sibling and checked only via
+/// `begin()` + certificate inspection. Splitting `.B` onto A's local keybox would
+/// mismatch `.A`'s B-side hardware certificate chain.
+fn droidguard_attestation_probe(alias: &str, params: &[KeyParam]) -> bool {
+    let Some(rest) = alias.strip_prefix("unstable.") else {
+        return false;
+    };
+    let Some((hash, tag_and_id)) = rest.split_once('.') else {
+        return false;
+    };
+    if tag_and_id.contains('.')
+        || !matches!(hash.len(), 32 | 64)
+        || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let Some(id) = tag_and_id.strip_prefix('B') else {
+        return false;
+    };
+    if !is_canonical_i64(id) {
+        return false;
+    }
+
+    let ec_p256 = params.contains(&KeyParam::EcCurve(EcCurve::P256))
+        || (!params.iter().any(|p| matches!(p, KeyParam::EcCurve(_)))
+            && params.contains(&KeyParam::KeySize(KeySizeInBits(256))));
+
+    eligible(params)
+        && params.contains(&KeyParam::Algorithm(Algorithm::Ec))
+        && ec_p256
+        && params.contains(&KeyParam::Digest(Digest::Sha512))
+        && params
+            .iter()
+            .any(|p| matches!(p, KeyParam::UserAuthType(value) if matches!(*value, 1..=3)))
+        && params
+            .iter()
+            .any(|p| matches!(p, KeyParam::AuthTimeout(value) if *value > 0))
+        && params
+            .iter()
+            .any(|p| matches!(p, KeyParam::AttestationChallenge(value) if !value.is_empty()))
+}
+
+/// Recognize known authentication probes by their full creation contracts.
+/// An alias alone, a random challenge or an auth type is never sufficient.
+pub fn known_probe(alias: Option<&str>, params: &[KeyParam]) -> bool {
+    let Some(alias) = alias else {
+        return false;
+    };
+    trust_attestor_probe(alias, params) || droidguard_attestation_probe(alias, params)
+}
+
+/// Hardcoded Google GMS / Play / Wallet packages whose attested auth-bound keys
+/// stay on B's hardware chain under `Mode::Auto` as a defensive fallback, so
+/// future DroidGuard contract changes or device-specific parameter variations
+/// cannot silently split paired attestation chains onto A's local keybox.
+pub const AUTO_PRESERVE_GMS_PACKAGES: &[&str] = &[
+    "com.google.android.gms",
+    "com.android.vending",
+    "com.google.android.gsf",
+    "com.google.android.gsf.login",
+    "com.google.android.apps.walletnfcrel",
+    "com.google.android.apps.nbu.paisa.user",
+];
+
+pub fn is_auto_preserve_gms_package(package: &str) -> bool {
+    AUTO_PRESERVE_GMS_PACKAGES.contains(&package) || package.starts_with("com.google.android.gms.")
+}
+
+/// Auto uses payment compatibility except for a recognized probe or a hardcoded
+/// Google GMS-related package. Explicit Compatibility/Preserve modes always win.
+/// The choice changes only this new key's authorization placement, never caller routing.
+pub fn authorize_on_a_for_packages<'a>(
+    mode: Mode,
+    alias: Option<&str>,
+    params: &[KeyParam],
+    packages: impl IntoIterator<Item = &'a str>,
+) -> bool {
     eligible(params)
         && match mode {
-            Mode::Auto => !known_probe(alias, params),
+            Mode::Auto => {
+                !known_probe(alias, params)
+                    && !packages.into_iter().any(is_auto_preserve_gms_package)
+            }
             Mode::Compatibility => true,
             Mode::Preserve => false,
         }
+}
+
+/// Auto uses payment compatibility except for a recognized probe. The choice
+/// changes only this new key's authorization placement, never caller routing.
+pub fn authorize_on_a(mode: Mode, alias: Option<&str>, params: &[KeyParam]) -> bool {
+    authorize_on_a_for_packages(mode, alias, params, std::iter::empty())
 }
 
 #[cfg(test)]
@@ -279,6 +376,176 @@ mod tests {
             Some("ommega-auth-repro"),
             &probe()
         ));
+    }
+
+    fn droidguard_probe() -> Vec<KeyParam> {
+        vec![
+            KeyParam::Purpose(KeyPurpose::Sign),
+            KeyParam::Algorithm(Algorithm::Ec),
+            KeyParam::EcCurve(EcCurve::P256),
+            KeyParam::Digest(Digest::Sha512),
+            KeyParam::UserSecureId(42),
+            KeyParam::UserAuthType(2),
+            KeyParam::AuthTimeout(86400),
+            KeyParam::AttestationChallenge(vec![9; 20]),
+        ]
+    }
+
+    #[test]
+    fn droidguard_paired_probe_preserves_b_in_auto_and_respects_explicit_modes() {
+        let valid_aliases = [
+            "unstable.c7202ece89390c490b1b94d5b71225e1.B-680835221360016288",
+            "unstable.c7202ece89390c490b1b94d5b71225e1.B5016236621582027283",
+            "unstable.c7202ece89390c490b1b94d5b71225e1.B0",
+            "unstable.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.B-9223372036854775808",
+        ];
+        for alias in valid_aliases {
+            let params = droidguard_probe();
+            assert!(known_probe(Some(alias), &params), "expected probe: {alias}");
+            assert!(!authorize_on_a(Mode::Auto, Some(alias), &params));
+            assert!(authorize_on_a(Mode::Compatibility, Some(alias), &params));
+            assert!(!authorize_on_a(Mode::Preserve, Some(alias), &params));
+        }
+
+        // Accepts KeySize(256) without EcCurve, extra Sha256 digest, Verify purpose, or auth_type 3.
+        let mut alt = droidguard_probe();
+        alt.retain(|p| !matches!(p, KeyParam::EcCurve(_)));
+        alt.push(KeyParam::KeySize(KeySizeInBits(256)));
+        alt.push(KeyParam::Digest(Digest::Sha256));
+        alt.push(KeyParam::Purpose(KeyPurpose::Verify));
+        alt.retain(|p| !matches!(p, KeyParam::UserAuthType(_)));
+        alt.push(KeyParam::UserAuthType(3));
+        assert!(known_probe(Some(valid_aliases[0]), &alt));
+        assert!(!authorize_on_a(Mode::Auto, Some(valid_aliases[0]), &alt));
+    }
+
+    #[test]
+    fn droidguard_probe_rejects_malformed_aliases_and_non_matching_contracts() {
+        let valid_alias = "unstable.c7202ece89390c490b1b94d5b71225e1.B-680835221360016288";
+        for bad_alias in [
+            "unstable.c7202ece89390c490b1b94d5b71225e1.A-680835221360016288",
+            "unstable.c7202ece89390c490b1b94d5b71225e1.B",
+            "unstable.c7202ece89390c490b1b94d5b71225e1.B-0",
+            "unstable.c7202ece89390c490b1b94d5b71225e1.B+123",
+            "unstable.c7202ece89390c490b1b94d5b71225e1.B0123",
+            "unstable.c7202ece89390c490b1b94d5b71225e1.B99999999999999999999",
+            "unstable.c7202ece89390c490b1b94d5b71225e1.B123.extra",
+            "unstable.short.B123",
+            "unstable.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.B123",
+            "stable.c7202ece89390c490b1b94d5b71225e1.B123",
+        ] {
+            let params = droidguard_probe();
+            assert!(
+                !known_probe(Some(bad_alias), &params),
+                "unexpectedly matched {bad_alias}"
+            );
+            assert!(authorize_on_a(Mode::Auto, Some(bad_alias), &params));
+        }
+
+        // Per-operation key (no timeout / zero timeout), wrong digest, wrong curve,
+        // empty challenge, or non-EC key stay on payment compatibility.
+        let mutations: Vec<(Option<KeyParam>, Option<KeyParam>)> = vec![
+            (None, Some(KeyParam::AuthTimeout(86400))),
+            (
+                Some(KeyParam::AuthTimeout(0)),
+                Some(KeyParam::AuthTimeout(86400)),
+            ),
+            (
+                Some(KeyParam::Digest(Digest::Sha256)),
+                Some(KeyParam::Digest(Digest::Sha512)),
+            ),
+            (
+                Some(KeyParam::EcCurve(EcCurve::P384)),
+                Some(KeyParam::EcCurve(EcCurve::P256)),
+            ),
+            (
+                Some(KeyParam::AttestationChallenge(vec![])),
+                Some(KeyParam::AttestationChallenge(vec![9; 20])),
+            ),
+            (
+                Some(KeyParam::UserAuthType(4)),
+                Some(KeyParam::UserAuthType(2)),
+            ),
+            (
+                Some(KeyParam::Algorithm(Algorithm::Rsa)),
+                Some(KeyParam::Algorithm(Algorithm::Ec)),
+            ),
+        ];
+        for (extra, removed) in mutations {
+            let mut params = droidguard_probe();
+            if let Some(removed) = removed {
+                params.retain(|p| p != &removed);
+            }
+            if let Some(extra) = extra {
+                params.push(extra);
+            }
+            assert!(!known_probe(Some(valid_alias), &params));
+            assert!(authorize_on_a(Mode::Auto, Some(valid_alias), &params));
+        }
+    }
+
+    #[test]
+    fn auto_preserves_hardcoded_gms_packages_even_for_unrecognized_key_shapes() {
+        let generic_params = probe();
+        for pkg in [
+            "com.google.android.gms",
+            "com.google.android.gms.supervision",
+            "com.android.vending",
+            "com.google.android.gsf",
+            "com.google.android.gsf.login",
+            "com.google.android.apps.walletnfcrel",
+            "com.google.android.apps.nbu.paisa.user",
+        ] {
+            assert!(is_auto_preserve_gms_package(pkg), "expected GMS pkg: {pkg}");
+            assert!(
+                !authorize_on_a_for_packages(
+                    Mode::Auto,
+                    Some("future-droidguard-key"),
+                    &generic_params,
+                    [pkg],
+                ),
+                "Auto must keep {pkg} on B even if probe shape changes"
+            );
+            assert!(
+                authorize_on_a_for_packages(
+                    Mode::Compatibility,
+                    Some("future-droidguard-key"),
+                    &generic_params,
+                    [pkg],
+                ),
+                "Explicit Compatibility override must still apply for {pkg}"
+            );
+            assert!(!authorize_on_a_for_packages(
+                Mode::Preserve,
+                Some("future-droidguard-key"),
+                &generic_params,
+                [pkg],
+            ));
+        }
+
+        // Shared UID containing a GMS package still stays on B in Auto mode.
+        assert!(!authorize_on_a_for_packages(
+            Mode::Auto,
+            Some("arbitrary-key"),
+            &generic_params,
+            ["com.example.sibling", "com.google.android.gms"],
+        ));
+
+        // Unrelated apps and deceptive prefixes keep payment compatibility in Auto mode.
+        for other in [
+            "net.one97.paytm",
+            "com.example.bank",
+            "com.google.android.gmsfake",
+            "com.example.com.google.android.gms",
+        ] {
+            assert!(!is_auto_preserve_gms_package(other));
+            assert!(authorize_on_a_for_packages(
+                Mode::Auto,
+                Some("arbitrary-key"),
+                &generic_params,
+                [other],
+            ));
+        }
     }
 
     #[test]

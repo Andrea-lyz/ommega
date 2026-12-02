@@ -601,3 +601,79 @@ fn validly_signed_wrong_timeout_window_is_rejected_before_key_storage() {
         ErrorKind::Hal(ErrorCode::VerificationFailed, _)
     ));
 }
+
+#[test]
+fn auto_droidguard_probe_preserves_b_hardware_chain() {
+    let mut source = DelegationFixture::with_child_policy(false, |params| {
+        params.retain(|p| {
+            !matches!(
+                p,
+                KeyParam::NoAuthRequired | KeyParam::Digest(_) | KeyParam::AttestationChallenge(_)
+            )
+        });
+        params.extend([
+            KeyParam::Digest(Digest::Sha512),
+            KeyParam::UserSecureId(42),
+            KeyParam::UserAuthType(HardwareAuthenticatorType::Fingerprint as u32),
+            KeyParam::AuthTimeout(86400),
+            KeyParam::AttestationChallenge(vec![9; 20]),
+        ]);
+    });
+    let chain = source.chain.clone();
+    source.ta.dev.remote = Some(Arc::new(TestRemote {
+        cert_chain: Some(chain.clone()),
+        expected_user_auth: Some(vec![(502, 42), (504, 2), (505, 86400)]),
+        ..TestRemote::default()
+    }));
+    let decision = kmr_common::auth_signing::authorize_on_a(
+        kmr_common::auth_signing::Mode::Auto,
+        Some("unstable.c7202ece89390c490b1b94d5b71225e1.B-680835221360016288"),
+        &source.params,
+    );
+    assert!(
+        !decision,
+        "DroidGuard's paired .B probe must preserve B's hardware certificate chain"
+    );
+    let key = source
+        .ta
+        .generate_key(&source.params, None, decision)
+        .unwrap();
+    assert_eq!(key.certificate_chain[0].encoded_certificate, chain[0]);
+}
+
+#[test]
+fn strongbox_mask_forces_local_auth_signing_chain_to_tee() {
+    let dir = std::env::temp_dir().join(format!(
+        "ommega-auth-chain-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("auth-signing-keybox.conf");
+    let conf_str = conf.to_str().unwrap();
+
+    std::fs::write(&conf, "source=strongbox\n").unwrap();
+    assert_eq!(
+        read_auth_signing_chain_from(&[conf_str], false),
+        device::AuthSigningChain::Strongbox
+    );
+    assert_eq!(
+        read_auth_signing_chain_from(&[conf_str], true),
+        device::AuthSigningChain::Tee
+    );
+
+    std::fs::write(&conf, "source=tee\n").unwrap();
+    assert_eq!(
+        read_auth_signing_chain_from(&[conf_str], false),
+        device::AuthSigningChain::Tee
+    );
+    assert_eq!(
+        read_auth_signing_chain_from(&[conf_str], true),
+        device::AuthSigningChain::Tee
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -225,9 +225,9 @@ const AUTH_SIGNING_CHAIN_PATHS: [&str; 2] = [
     "/data/adb/ommega/ommegadata/data/auth-signing-keybox.conf",
 ];
 
-fn read_auth_signing_chain() -> device::AuthSigningChain {
+fn read_configured_auth_signing_chain(paths: &[&str]) -> device::AuthSigningChain {
     let mut warned = false;
-    for path in AUTH_SIGNING_CHAIN_PATHS {
+    for path in paths {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 for line in text.lines() {
@@ -251,6 +251,25 @@ fn read_auth_signing_chain() -> device::AuthSigningChain {
         }
     }
     device::AuthSigningChain::Tee
+}
+
+fn read_auth_signing_chain_from(
+    paths: &[&str],
+    strongbox_masked: bool,
+) -> device::AuthSigningChain {
+    let configured = read_configured_auth_signing_chain(paths);
+    if strongbox_masked && configured == device::AuthSigningChain::Strongbox {
+        log::info!("event=auth_signing chain_override=tee reason=strongbox_masked");
+        return device::AuthSigningChain::Tee;
+    }
+    configured
+}
+
+fn read_auth_signing_chain() -> device::AuthSigningChain {
+    read_auth_signing_chain_from(
+        &AUTH_SIGNING_CHAIN_PATHS,
+        kmr_common::capability_mask::strongbox_mask_enabled(),
+    )
 }
 
 impl crate::KeyMintTa {
