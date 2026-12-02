@@ -9,6 +9,7 @@
 .ommega-auth-policy-content{padding:0 20px 20px;overflow:auto;min-height:0}
 #ommega-auth-policy-dialog fieldset{border:0;padding:0;margin:0}
 #ommega-auth-policy-dialog fieldset label{display:flex;align-items:center;gap:12px;padding:12px 0;min-height:48px;cursor:pointer}
+#ommega-auth-policy-dialog fieldset label.is-disabled{cursor:not-allowed;opacity:.55}
 #ommega-auth-policy-dialog input[type=radio]{appearance:auto;display:block;flex:none;width:22px;height:22px;min-height:22px;padding:0;margin:0;accent-color:var(--om-accent,#465b91)}
 .ommega-auth-modal small{display:block;font-size:13px;line-height:1.5;color:var(--om-muted,#666);overflow-wrap:anywhere}
 .ommega-auth-note,#ommega-auth-status,#ommega-auth-app-status{font-size:13px;line-height:1.5;color:var(--om-muted,#666);overflow-wrap:anywhere}

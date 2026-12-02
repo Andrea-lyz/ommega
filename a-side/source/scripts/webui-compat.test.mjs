@@ -1779,3 +1779,157 @@ test("the deprecated positive key ID switch is not mounted in Settings", () => {
   // The reader stays for existing target-compat.toml files.
   assert.equal(ctx.ommegaParseTargetCompat("[positive_key_id]\nenabled = true\n"), true);
 });
+
+function keyboxDialogFixture(ctx, {strongboxConfig = false, strongboxMounted = false} = {}) {
+  const listeners = Object.create(null);
+  const addListener = (id) => (type, fn) => {
+    listeners[id + ":" + type] = fn;
+  };
+  const makeRow = () => {
+    const classes = new Set();
+    const attrs = Object.create(null);
+    return {
+      classes,
+      attrs,
+      classList: {
+        toggle(name, force) {
+          if (force) classes.add(name);
+          else classes.delete(name);
+        },
+      },
+      setAttribute(name, value) { attrs[name] = value; },
+    };
+  };
+  const teeRadio = {value: "tee", checked: false, disabled: false, addEventListener: addListener("radio-tee")};
+  const sbRadio = {value: "strongbox", checked: false, disabled: false, addEventListener: addListener("radio-strongbox")};
+  const legacyTeeRadio = {value: "tee", checked: false, disabled: false};
+  const legacySbRadio = {value: "strongbox", checked: false, disabled: false};
+  const sbRow = makeRow();
+  const sbLabel = {textContent: ""};
+  const legacySbRow = makeRow();
+  const legacySbLabel = {textContent: ""};
+  const status = {textContent: ""};
+  const openBtn = {dataset: {}, addEventListener: addListener("open")};
+  const closeBtn = {addEventListener: addListener("close")};
+  const dialog = {
+    open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    querySelectorAll(sel) {
+      return sel === 'input[name="om-keybox-source"]' ? [teeRadio, sbRadio] : [];
+    },
+  };
+  const policyDialog = {
+    querySelectorAll(sel) {
+      if (sel === 'input[name="ommega-auth-keybox"]') return [legacyTeeRadio, legacySbRadio];
+      if (sel === "input,button") return [legacyTeeRadio, legacySbRadio];
+      return [];
+    },
+  };
+  const elements = {
+    "om-keybox-source-open": openBtn,
+    "om-keybox-source-dialog": dialog,
+    "om-keybox-source-close": closeBtn,
+    "om-keybox-source-status": status,
+    "om-keybox-source-strongbox-row": sbRow,
+    "om-keybox-source-strongbox-label": sbLabel,
+    "ommega-auth-policy-dialog": policyDialog,
+    "ommega-auth-keybox-strongbox-row": legacySbRow,
+    "ommega-auth-keybox-strongbox-label": legacySbLabel,
+  };
+  ctx.document.getElementById = id => elements[id] || null;
+  ctx.keyboxCapState = {
+    original: "version=1\nstrongbox=" + strongboxConfig + "\ndevice_id_attestation=false\n",
+    config: {strongbox: strongboxConfig, device_id_attestation: false, strongbox_hal_stop: false},
+    mounted: {strongbox: strongboxMounted, device_id_attestation: false},
+    mount_error: null,
+  };
+  vm.runInContext(
+    'ommegaAuthConfig = {version:1, default:"auto", apps:{}}; ommegaAuthBusy = false; ommegaCapabilityState = keyboxCapState;',
+    ctx
+  );
+  ctx.ommegaAuthInstallKeyboxDialog();
+  return {
+    listeners, teeRadio, sbRadio, legacyTeeRadio, legacySbRadio,
+    sbRow, sbLabel, legacySbRow, legacySbLabel, status, dialog, elements,
+  };
+}
+
+test("Mask StrongBox disables the StrongBox keybox slot, appends the notice, and degrades to TEE", async () => {
+  for (const [language, expectedLabel, expectedLegacyLabel, expectedStatus] of [
+    ["zh-CN", "StrongBox 槽位 (屏蔽 StrongBox 已开启)", "StrongBox 槽位 (屏蔽 StrongBox 已开启)", /当前：TEE 槽位（屏蔽 StrongBox 已开启/],
+    ["en-US", "StrongBox slot (Mask StrongBox enabled)", "StrongBox keybox (Mask StrongBox enabled)", /Current: TEE slot \(Mask StrongBox enabled/],
+  ]) {
+    const ctx = loadGlue({language});
+    const f = keyboxDialogFixture(ctx, {strongboxConfig: true, strongboxMounted: true});
+    const commands = [];
+    ctx._ = async command => {
+      commands.push(command);
+      if (command.startsWith("cat '")) return {errno: 0, stdout: "source=strongbox\n"};
+      return {errno: 0, stdout: ""};
+    };
+
+    await f.listeners["open:click"]();
+    assert.equal(f.dialog.open, true);
+    assert.equal(vm.runInContext("ommegaAuthKeyboxSource", ctx), "tee");
+    assert.equal(f.teeRadio.checked, true);
+    assert.equal(f.sbRadio.checked, false);
+    assert.equal(f.sbRadio.disabled, true);
+    assert.equal(f.sbRow.classes.has("is-disabled"), true);
+    assert.equal(f.sbRow.attrs["aria-disabled"], "true");
+    assert.equal(f.sbLabel.textContent, expectedLabel);
+    assert.match(f.status.textContent, expectedStatus);
+    assert.equal(f.legacyTeeRadio.checked, true);
+    assert.equal(f.legacySbRadio.checked, false);
+    assert.equal(f.legacySbRadio.disabled, true);
+    assert.equal(f.legacySbRow.classes.has("is-disabled"), true);
+    assert.equal(f.legacySbLabel.textContent, expectedLegacyLabel);
+    assert.ok(commands.some(c => /printf 'source=tee\\n'/.test(c)), "stored strongbox source must degrade to tee on disk");
+
+    // Synthetic change event on StrongBox while masked must never persist source=strongbox.
+    commands.length = 0;
+    await f.listeners["radio-strongbox:change"]();
+    assert.equal(commands.length, 0);
+    assert.equal(vm.runInContext("ommegaAuthKeyboxSource", ctx), "tee");
+    assert.equal(f.teeRadio.checked, true);
+    assert.equal(f.sbRadio.disabled, true);
+  }
+});
+
+test("enabling Mask StrongBox via capability save degrades a StrongBox keybox choice to TEE, and disabling restores it", async () => {
+  const ctx = loadGlue({language: "zh-CN"});
+  const cap = capabilityFixture(ctx, {strongbox: false, device_id_attestation: false});
+  const kb = keyboxDialogFixture(ctx, {strongboxConfig: false, strongboxMounted: false});
+  // Combine both DOM fixtures so capability save updates the keybox dialog in place.
+  const combined = {...cap.elements, ...kb.elements};
+  ctx.document.getElementById = id => combined[id] || null;
+  vm.runInContext('ommegaAuthKeyboxSource = "strongbox"; ommegaCapabilityState = capabilityFixtureState; ommegaCapabilityDraft = {strongbox:true, device_id_attestation:false, strongbox_hal_stop:false};', ctx);
+  ctx.ommegaAuthSyncKeyboxDialog();
+  assert.equal(kb.sbRadio.checked, true);
+  assert.equal(kb.sbRadio.disabled, false);
+  assert.equal(kb.sbLabel.textContent, "StrongBox 槽位");
+
+  const writes = [];
+  ctx._ = async command => {
+    if (command.endsWith('"$ommega_capability_writer" write')) return {errno: 0, stdout: "saved"};
+    if (command.endsWith('"$ommega_capability_writer" status')) {
+      return {errno: 0, stdout: JSON.stringify({...cap.state, original: "saved", config: {strongbox: true, device_id_attestation: false}})};
+    }
+    writes.push(command);
+    return {errno: 0, stdout: ""};
+  };
+  await ctx.ommegaCapabilitySave();
+  assert.equal(vm.runInContext("ommegaAuthKeyboxSource", ctx), "tee");
+  assert.equal(kb.teeRadio.checked, true);
+  assert.equal(kb.sbRadio.disabled, true);
+  assert.equal(kb.sbLabel.textContent, "StrongBox 槽位 (屏蔽 StrongBox 已开启)");
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /printf 'source=tee\\n'/);
+
+  // Turning Mask StrongBox back off (with mounted.strongbox=false) unlocks StrongBox slot again.
+  vm.runInContext('ommegaCapabilityState = {original:"off", config:{strongbox:false, device_id_attestation:false, strongbox_hal_stop:false}, mounted:{strongbox:false, device_id_attestation:false}, mount_error:null};', ctx);
+  await ctx.ommegaAuthOnCapabilityChange();
+  assert.equal(kb.sbRadio.disabled, false);
+  assert.equal(kb.sbRow.classes.has("is-disabled"), false);
+  assert.equal(kb.sbLabel.textContent, "StrongBox 槽位");
+});

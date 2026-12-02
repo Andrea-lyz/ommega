@@ -2334,6 +2334,85 @@ function ommegaAuthStatus(message, apps = false) {
   }
 }
 
+function ommegaAuthStrongboxMasked() {
+  if (typeof ommegaCapabilityState === "undefined" || !ommegaCapabilityState) return false;
+  return Boolean(
+    (ommegaCapabilityState.config && ommegaCapabilityState.config.strongbox) ||
+    (ommegaCapabilityState.mounted && ommegaCapabilityState.mounted.strongbox)
+  );
+}
+
+function ommegaAuthStrongboxLabel(legacy = false) {
+  if (ommegaAuthStrongboxMasked()) {
+    return legacy
+      ? ommegaUiLocalize("StrongBox 槽位 (屏蔽 StrongBox 已开启) / StrongBox keybox (Mask StrongBox enabled)")
+      : ommegaUiLocalize("StrongBox 槽位 (屏蔽 StrongBox 已开启) / StrongBox slot (Mask StrongBox enabled)");
+  }
+  return legacy
+    ? ommegaUiLocalize("StrongBox 槽位 / StrongBox keybox")
+    : ommegaUiLocalize("StrongBox 槽位 / StrongBox slot");
+}
+
+function ommegaAuthSyncRowDisabled(row, disabled) {
+  if (!row) return;
+  if (row.classList && typeof row.classList.toggle === "function") row.classList.toggle("is-disabled", disabled);
+  if (typeof row.setAttribute === "function") row.setAttribute("aria-disabled", String(disabled));
+}
+
+async function ommegaAuthWriteKeyboxSource(value) {
+  const normalized = value === "strongbox" && !ommegaAuthStrongboxMasked() ? "strongbox" : "tee";
+  const response = await _("set -e; d=$(dirname '" + OMMEGA_AUTH_KEYBOX_CONF + "'); mkdir -p \"$d\"; printf 'source=" + normalized + "\\n' > '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp'; chown keystore:keystore '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp'; chmod 600 '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp'; mv -f '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp' '" + OMMEGA_AUTH_KEYBOX_CONF + "'");
+  if (response && response.errno !== undefined && Number(response.errno) !== 0) {
+    throw new Error(response.stderr || "Could not save keybox source");
+  }
+  return normalized;
+}
+
+async function ommegaAuthDegradeKeyboxIfMasked() {
+  if (!ommegaAuthStrongboxMasked() || ommegaAuthKeyboxSource !== "strongbox") return false;
+  ommegaAuthKeyboxSource = "tee";
+  try {
+    await ommegaAuthWriteKeyboxSource("tee");
+  } catch {
+    // The TA also enforces TEE fallback whenever StrongBox masking is active.
+  }
+  return true;
+}
+
+function ommegaAuthSyncKeyboxDialog() {
+  const dialog = document.getElementById("om-keybox-source-dialog");
+  if (!dialog || typeof dialog.querySelectorAll !== "function") return;
+  const masked = ommegaAuthStrongboxMasked();
+  const value = masked ? "tee" : (ommegaAuthKeyboxSource || "tee");
+  let strongboxRadio = null;
+  for (const radio of dialog.querySelectorAll('input[name="om-keybox-source"]')) {
+    radio.checked = radio.value === value;
+    if (radio.value === "strongbox") {
+      radio.disabled = masked;
+      strongboxRadio = radio;
+    }
+  }
+  const strongboxRow = document.getElementById("om-keybox-source-strongbox-row") ||
+    (strongboxRadio && typeof strongboxRadio.closest === "function" ? strongboxRadio.closest("label") : null);
+  ommegaAuthSyncRowDisabled(strongboxRow, masked);
+  const strongboxLabel = document.getElementById("om-keybox-source-strongbox-label");
+  if (strongboxLabel) strongboxLabel.textContent = ommegaAuthStrongboxLabel(false);
+  const status = document.getElementById("om-keybox-source-status");
+  if (status) {
+    status.textContent = masked
+      ? ommegaUiLocalize("当前：TEE 槽位（屏蔽 StrongBox 已开启，已自动退化为 TEE） / Current: TEE slot (Mask StrongBox enabled; degraded to TEE)")
+      : value === "strongbox"
+        ? ommegaUiLocalize("当前：StrongBox 槽位 / Current: StrongBox slot")
+        : ommegaUiLocalize("当前：TEE 槽位 / Current: TEE slot");
+  }
+}
+
+async function ommegaAuthOnCapabilityChange() {
+  await ommegaAuthDegradeKeyboxIfMasked();
+  ommegaAuthSync();
+  ommegaAuthSyncKeyboxDialog();
+}
+
 function ommegaAuthSync() {
   const policy = document.getElementById("ommega-auth-policy-dialog");
   if (policy?.querySelectorAll) {
@@ -2341,8 +2420,16 @@ function ommegaAuthSync() {
       control.disabled = ommegaAuthBusy || (!ommegaAuthConfig && control.id !== "ommega-auth-reload");
       if (control.id === "ommega-auth-policy-back") control.disabled = false;
     }
+    const strongboxMasked = ommegaAuthStrongboxMasked();
+    const effectiveKeybox = strongboxMasked ? "tee" : (ommegaAuthKeyboxSource || "tee");
     for (const radio of policy.querySelectorAll('input[name="ommega-auth-mode"]')) radio.checked = radio.value === ommegaAuthDraft;
-    for (const radio of policy.querySelectorAll('input[name="ommega-auth-keybox"]')) radio.checked = radio.value === ommegaAuthKeyboxSource;
+    for (const radio of policy.querySelectorAll('input[name="ommega-auth-keybox"]')) {
+      radio.checked = radio.value === effectiveKeybox;
+      if (radio.value === "strongbox" && strongboxMasked) radio.disabled = true;
+    }
+    ommegaAuthSyncRowDisabled(document.getElementById("ommega-auth-keybox-strongbox-row"), strongboxMasked);
+    const strongboxLabel = document.getElementById("ommega-auth-keybox-strongbox-label");
+    if (strongboxLabel) strongboxLabel.textContent = ommegaAuthStrongboxLabel(true);
   }
   const count = Object.keys(ommegaAuthConfig?.apps || {}).length;
   const button = document.getElementById("ommega-auth-apps");
@@ -2395,7 +2482,9 @@ async function ommegaAuthReadKeyboxSource() {
   } catch {
     ommegaAuthKeyboxSource = "tee";
   }
+  await ommegaAuthDegradeKeyboxIfMasked();
   ommegaAuthSync();
+  ommegaAuthSyncKeyboxDialog();
 }
 
 async function ommegaAuthOpenPolicy() {
@@ -2588,7 +2677,7 @@ function ommegaInstallAuthSigning() {
     '<label><input type="radio" name="ommega-auth-mode" value="preserve"><span><strong>保持认证要求 / Preserve authentication</strong><small>在 B 端保留认证要求并签名，部分应用的指纹签名可能失败。 / Keep the authentication requirements and sign on B; fingerprint signing may fail in some apps.</small></span></label>' +
     '</fieldset><fieldset aria-labelledby="ommega-auth-heading"><legend>指纹签名证书的签发 keybox / Issuer keybox for locally signed fingerprint keys</legend>' +
     '<label><input type="radio" name="ommega-auth-keybox" value="tee"><span><strong>TEE 槽位 / TEE keybox</strong><small>使用 keybox.xml / Uses keybox.xml</small></span></label>' +
-    '<label><input type="radio" name="ommega-auth-keybox" value="strongbox"><span><strong>StrongBox 槽位 / StrongBox keybox</strong><small>使用 keybox-strongbox.xml，缺失时回退 TEE / Uses keybox-strongbox.xml, falls back to TEE</small></span></label>' +
+    '<label id="ommega-auth-keybox-strongbox-row"><input type="radio" name="ommega-auth-keybox" value="strongbox"><span><strong id="ommega-auth-keybox-strongbox-label">StrongBox 槽位 / StrongBox keybox</strong><small>使用 keybox-strongbox.xml，缺失时回退 TEE / Uses keybox-strongbox.xml, falls back to TEE</small></span></label>' +
     '</fieldset><p class="ommega-auth-note">仅影响之后新建的密钥，已有密钥不会自动转换。 / Only affects newly created keys. Existing keys are not converted.</p>' +
     '<button type="button" id="ommega-auth-apps" class="om-action">单应用例外 / App exceptions</button>' +
     '<div id="ommega-auth-status" role="status" aria-live="polite"></div>' +
@@ -2618,11 +2707,20 @@ function ommegaInstallAuthSigning() {
   byId("ommega-auth-system").addEventListener("change", ommegaAuthToggleSystem);
   byId("ommega-auth-more").addEventListener("click", () => { ommegaAuthLimit += 40; ommegaAuthRenderApps(); });
   for (const radio of panel.querySelectorAll('input[name="ommega-auth-keybox"]')) radio.addEventListener("change", async () => {
-    ommegaAuthKeyboxSource = radio.value;
+    if (radio.value === "strongbox" && ommegaAuthStrongboxMasked()) {
+      ommegaAuthKeyboxSource = "tee";
+      ommegaAuthSync();
+      ommegaAuthSyncKeyboxDialog();
+      return;
+    }
     try {
-      await _("set -e; d=$(dirname '" + OMMEGA_AUTH_KEYBOX_CONF + "'); mkdir -p \"$d\"; printf 'source=" + radio.value + "\\n' > '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp'; chown keystore:keystore '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp'; chmod 600 '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp'; mv -f '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp' '" + OMMEGA_AUTH_KEYBOX_CONF + "'");
+      ommegaAuthKeyboxSource = await ommegaAuthWriteKeyboxSource(radio.value);
+      ommegaAuthSync();
+      ommegaAuthSyncKeyboxDialog();
       ommegaAuthStatus(ommegaUiLocalize("签发 keybox 已切换 / Issuer keybox updated"));
     } catch (error) {
+      ommegaAuthSync();
+      ommegaAuthSyncKeyboxDialog();
       ommegaAuthStatus(ommegaUiLocalize("保存失败 / Save failed") + ": " + String(error).slice(0, 80));
     }
   });
@@ -2655,30 +2753,42 @@ function ommegaAuthInstallKeyboxDialog() {
       return "tee";
     }
   };
-  const sync = () => {
-    const value = ommegaAuthKeyboxSource || "tee";
-    for (const radio of dialog.querySelectorAll('input[name="om-keybox-source"]')) radio.checked = radio.value === value;
-    if (status) status.textContent = value === "strongbox"
-      ? ommegaUiLocalize("当前：StrongBox 槽位 / Current: StrongBox slot")
-      : ommegaUiLocalize("当前：TEE 槽位 / Current: TEE slot");
-  };
   open.addEventListener("click", async () => {
     ommegaAuthKeyboxSource = await read();
-    sync();
+    if ((typeof ommegaCapabilityState === "undefined" || !ommegaCapabilityState) &&
+        typeof ommegaCapabilityRead === "function") {
+      try {
+        ommegaCapabilityState = await ommegaCapabilityRead();
+      } catch {
+        // Keep the last known capability state when the status binary is unavailable.
+      }
+    }
+    await ommegaAuthDegradeKeyboxIfMasked();
+    ommegaAuthSyncKeyboxDialog();
+    ommegaAuthSync();
     if (typeof dialog.showModal === "function") dialog.showModal();
   });
   if (close) close.addEventListener("click", () => dialog.close());
   for (const radio of dialog.querySelectorAll('input[name="om-keybox-source"]')) {
     radio.addEventListener("change", async () => {
-      ommegaAuthKeyboxSource = radio.value;
+      if (radio.value === "strongbox" && ommegaAuthStrongboxMasked()) {
+        ommegaAuthKeyboxSource = "tee";
+        ommegaAuthSyncKeyboxDialog();
+        ommegaAuthSync();
+        return;
+      }
       try {
-        await _("set -e; d=$(dirname '" + OMMEGA_AUTH_KEYBOX_CONF + "'); mkdir -p \"$d\"; printf 'source=" + radio.value + "\\n' > '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp'; chown keystore:keystore '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp'; chmod 600 '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp'; mv -f '" + OMMEGA_AUTH_KEYBOX_CONF + ".tmp' '" + OMMEGA_AUTH_KEYBOX_CONF + "'");
-        sync();
+        ommegaAuthKeyboxSource = await ommegaAuthWriteKeyboxSource(radio.value);
+        ommegaAuthSyncKeyboxDialog();
+        ommegaAuthSync();
       } catch (error) {
+        ommegaAuthSyncKeyboxDialog();
+        ommegaAuthSync();
         if (status) status.textContent = ommegaUiLocalize("保存失败 / Save failed") + ": " + String(error).slice(0, 80);
       }
     });
   }
+  ommegaAuthSyncKeyboxDialog();
 }
 
 try {
@@ -3353,6 +3463,7 @@ async function ommegaCapabilityRefresh() {
     const state = await ommegaCapabilityRead();
     if (session !== ommegaCapabilitySession) return;
     ommegaCapabilityState = state; ommegaCapabilityDraft = {...state.config};
+    if (typeof ommegaAuthOnCapabilityChange === "function") await ommegaAuthOnCapabilityChange();
     ommegaCapabilityStatus("");
   } catch (error) {
     if (session === ommegaCapabilitySession) {
@@ -3386,6 +3497,7 @@ async function ommegaCapabilitySave() {
     const state = await ommegaCapabilityRead();
     if (ommegaCapabilityText(state.config) !== ommegaCapabilityText(config)) throw new Error("System capability readback did not match");
     ommegaCapabilityState = state; ommegaCapabilityDraft = {...state.config};
+    if (typeof ommegaAuthOnCapabilityChange === "function") await ommegaAuthOnCapabilityChange();
     ommegaCapabilityStatus(ommegaUiLocalize("已保存，重启设备后生效。 / Saved. Restart the device to apply these settings."));
   } catch (error) {
     ommegaCapabilityStatus(ommegaUiLocalize("保存失败，请重新读取后重试 / Could not save; reload and retry") + ": " + error.message);

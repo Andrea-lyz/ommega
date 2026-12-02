@@ -47,14 +47,23 @@ No credential, CE super-key, request-flag or key-storage policy is changed.
 
 ## Creation policy
 
-Auto makes a decision for each new key. Its known authentication probe must
-match the complete TrustAttestor creation contract: alias
-`TrustAttestor_silent_auth_<UUID-v4>`, EC P-256, SIGN/VERIFY, SHA-256, auth type 3,
-a 32-byte attestation challenge, per-operation authentication (timeout absent
-or zero), and no unlocked-device requirement. The general eligibility checks
-above also apply. A probe name alone or generic biometric key parameters do not
-select preservation. Unknown patterns use payment compatibility. Recognition
-does not use a package-name list or classify all keys belonging to one app.
+Auto makes a decision for each new key. Its known authentication probes must
+match a complete creation contract:
+
+- **TrustAttestor probe**: alias `TrustAttestor_silent_auth_<UUID-v4>`, EC P-256,
+  SIGN/VERIFY, SHA-256 only, auth type 3, a 32-byte attestation challenge,
+  per-operation authentication (timeout absent or zero), and no unlocked-device
+  requirement.
+- **DroidGuard paired attestation probe**: alias `unstable.<32-or-64-hex>.B<i64>`
+  (generated alongside an unauthenticated `.A<i64>` sibling and verified via
+  `begin()` + certificate comparison without `finish()`), EC P-256, SHA-512,
+  standard auth type (`1..=3`), positive `AUTH_TIMEOUT`, and a non-empty
+  attestation challenge.
+
+The general eligibility checks above also apply. A probe name alone or generic
+biometric key parameters do not select preservation. Unknown patterns use
+payment compatibility. Recognition does not use a package-name list or classify
+all keys belonging to one app.
 
 For eligible requests, explicit Payment compatibility always uses the A-side
 local key and explicit Preserve authentication always uses B. Neither explicit
@@ -160,7 +169,10 @@ chain that signs those certificates is selectable between the two keybox slots:
 - **TEE** (default) uses `keybox.xml`, the ordinary batch chain.
 - **StrongBox** uses `keybox-strongbox.xml`. Install the dedicated StrongBox
   keybox first; without it the request falls back to the TEE chain and logs
-  `chain=strongbox-unavailable`.
+  `chain=strongbox-unavailable`. When **System capability mask > Mask StrongBox**
+  is enabled, the StrongBox slot is disabled in the WebUI and automatically
+  degrades to the TEE slot; at runtime the TA also overrides `source=strongbox`
+  to TEE and logs `chain_override=tee reason=strongbox_masked`.
 
 The selection lives in `/data/adb/ommega/ommegadata/data/auth-signing-keybox.conf`
 as `source=tee` or `source=strongbox`, and is changed from **Settings > Fingerprint
