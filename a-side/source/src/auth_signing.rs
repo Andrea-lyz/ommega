@@ -77,19 +77,22 @@ pub fn authorize_on_a(
     {
         return Ok(false);
     }
-    let mode = mode_for_caller(&load()?, params, caller_packages)?;
-    let decision = auth_signing::authorize_on_a(mode, alias, params);
-    log::info!("Auth-signing creation policy: mode={mode:?} authorize_on_a={decision}");
+    let config = load()?;
+    let (mode, decision, gms_fallback) =
+        decide_for_caller(&config, alias, params, caller_packages)?;
+    log::info!(
+        "Auth-signing creation policy: mode={mode:?} authorize_on_a={decision} gms_fallback={gms_fallback}"
+    );
     Ok(decision)
 }
 
-fn mode_for_caller(
+fn resolve_caller_packages(
     config: &Config,
     params: &[KeyParam],
     caller_packages: &[String],
-) -> Result<Mode> {
+) -> Result<Vec<String>> {
     if !caller_packages.is_empty() {
-        return Ok(config.mode_for_packages(caller_packages.iter().map(String::as_str)));
+        return Ok(caller_packages.to_vec());
     }
 
     let app_id = params.iter().find_map(|p| match p {
@@ -101,11 +104,11 @@ fn mode_for_caller(
         .map(AttestationApplicationId::from_der)
         .transpose()
         .context("decode caller AAID for auth-signing policy")?;
-    let packages: Vec<_> = aaid
+    let packages: Vec<String> = aaid
         .as_ref()
         .into_iter()
         .flat_map(|id| id.package_info_records.iter())
-        .map(|record| std::str::from_utf8(record.package_name.as_bytes()))
+        .map(|record| std::str::from_utf8(record.package_name.as_bytes()).map(str::to_owned))
         .collect::<Result<_, _>>()
         .context("decode caller package names")?;
     if !config.apps.is_empty() && packages.is_empty() {
@@ -113,7 +116,40 @@ fn mode_for_caller(
             "caller AAID missing for auth-signing app exceptions"
         ));
     }
-    Ok(config.mode_for_packages(packages))
+    Ok(packages)
+}
+
+fn decide_for_caller(
+    config: &Config,
+    alias: Option<&str>,
+    params: &[KeyParam],
+    caller_packages: &[String],
+) -> Result<(Mode, bool, bool)> {
+    let packages = resolve_caller_packages(config, params, caller_packages)?;
+    let mode = config.mode_for_packages(packages.iter().map(String::as_str));
+    let decision = auth_signing::authorize_on_a_for_packages(
+        mode,
+        alias,
+        params,
+        packages.iter().map(String::as_str),
+    );
+    let gms_fallback = mode == Mode::Auto
+        && auth_signing::eligible(params)
+        && !auth_signing::known_probe(alias, params)
+        && packages
+            .iter()
+            .any(|p| auth_signing::is_auto_preserve_gms_package(p));
+    Ok((mode, decision, gms_fallback))
+}
+
+#[cfg(test)]
+fn mode_for_caller(
+    config: &Config,
+    params: &[KeyParam],
+    caller_packages: &[String],
+) -> Result<Mode> {
+    let packages = resolve_caller_packages(config, params, caller_packages)?;
+    Ok(config.mode_for_packages(packages.iter().map(String::as_str)))
 }
 
 #[cfg(test)]
@@ -156,5 +192,89 @@ mod tests {
                 assert_eq!(mode_for_caller(&config, &params, &[]).unwrap(), Mode::Auto);
             }
         }
+    }
+
+    #[test]
+    fn gms_packages_fall_back_to_preserve_in_auto_from_forwarded_packages_and_aaid() {
+        use kmr_wire::keymint::{Algorithm, Digest, EcCurve, KeyPurpose};
+
+        let make_params = |aaid_pkg: &str| {
+            let aaid = AttestationApplicationId {
+                package_info_records: SetOfVec::from_iter([PackageInfoRecord {
+                    package_name: OctetString::new(aaid_pkg.as_bytes()).unwrap(),
+                    version: 1,
+                }])
+                .unwrap(),
+                signature_digests: SetOfVec::new(),
+            };
+            vec![
+                KeyParam::Purpose(KeyPurpose::Sign),
+                KeyParam::Algorithm(Algorithm::Ec),
+                KeyParam::EcCurve(EcCurve::P256),
+                KeyParam::Digest(Digest::Sha256),
+                KeyParam::UserSecureId(42),
+                KeyParam::UserAuthType(2),
+                KeyParam::AuthTimeout(3600),
+                KeyParam::AttestationChallenge(vec![5; 16]),
+                KeyParam::AttestationApplicationId(aaid.to_der().unwrap()),
+            ]
+        };
+
+        let config = Config::default();
+
+        // Forwarded GMS package triggers fallback even if alias & contract do not match known_probe.
+        let params = make_params("AndroidSystem");
+        let (mode, decision, gms_fallback) = decide_for_caller(
+            &config,
+            Some("future-changed-dg-alias"),
+            &params,
+            &["com.google.android.gms".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(mode, Mode::Auto);
+        assert!(!decision);
+        assert!(gms_fallback);
+
+        // AAID fallback also triggers when caller_packages is empty.
+        let gms_aaid_params = make_params("com.android.vending");
+        let (mode, decision, gms_fallback) = decide_for_caller(
+            &config,
+            Some("future-vending-auth-key"),
+            &gms_aaid_params,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(mode, Mode::Auto);
+        assert!(!decision);
+        assert!(gms_fallback);
+
+        // Explicit Compatibility override still overrides the GMS Auto fallback.
+        let mut compat_config = Config::default();
+        compat_config
+            .apps
+            .insert("com.google.android.gms".to_owned(), Mode::Compatibility);
+        let (mode, decision, gms_fallback) = decide_for_caller(
+            &compat_config,
+            Some("future-changed-dg-alias"),
+            &params,
+            &["com.google.android.gms".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(mode, Mode::Compatibility);
+        assert!(decision);
+        assert!(!gms_fallback);
+
+        // Ordinary third-party payment apps keep payment compatibility in Auto mode.
+        let bank_params = make_params("net.one97.paytm");
+        let (mode, decision, gms_fallback) = decide_for_caller(
+            &config,
+            Some("upi-biometric-key"),
+            &bank_params,
+            &["net.one97.paytm".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(mode, Mode::Auto);
+        assert!(decision);
+        assert!(!gms_fallback);
     }
 }

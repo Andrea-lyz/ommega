@@ -61,9 +61,17 @@ match a complete creation contract:
   attestation challenge.
 
 The general eligibility checks above also apply. A probe name alone or generic
-biometric key parameters do not select preservation. Unknown patterns use
-payment compatibility. Recognition does not use a package-name list or classify
-all keys belonging to one app.
+biometric key parameters do not select preservation for ordinary apps.
+
+As a defensive fallback in **Auto** mode, hardcoded Google GMS-family packages
+(`com.google.android.gms`, `com.google.android.gms.*`, `com.android.vending`,
+`com.google.android.gsf`, `com.google.android.gsf.login`,
+`com.google.android.apps.walletnfcrel`, and
+`com.google.android.apps.nbu.paisa.user`) also preserve B's hardware chain for
+eligible attested auth-bound keys even if DroidGuard changes its alias or key
+parameters across updates or devices. Non-attested GMS/Wallet AES unlock keys
+(`challenge=false`) are outside this policy and remain unaffected. Other
+ordinary apps use payment compatibility in Auto mode.
 
 For eligible requests, explicit Payment compatibility always uses the A-side
 local key and explicit Preserve authentication always uses B. Neither explicit
