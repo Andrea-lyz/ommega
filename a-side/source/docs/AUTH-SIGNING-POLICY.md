@@ -63,15 +63,16 @@ match a complete creation contract:
 The general eligibility checks above also apply. A probe name alone or generic
 biometric key parameters do not select preservation for ordinary apps.
 
-As a defensive fallback in **Auto** mode, hardcoded Google GMS-family packages
-(`com.google.android.gms`, `com.google.android.gms.*`, `com.android.vending`,
-`com.google.android.gsf`, `com.google.android.gsf.login`,
-`com.google.android.apps.walletnfcrel`, and
-`com.google.android.apps.nbu.paisa.user`) also preserve B's hardware chain for
-eligible attested auth-bound keys even if DroidGuard changes its alias or key
-parameters across updates or devices. Non-attested GMS/Wallet AES unlock keys
-(`challenge=false`) are outside this policy and remain unaffected. Other
-ordinary apps use payment compatibility in Auto mode.
+As a defensive fallback in **Auto** mode, calls from GMS's dedicated DroidGuard
+sandbox process (`com.google.android.gms.unstable`, verified via the trusted
+injector's literal `/proc/<pid>/cmdline` `argv[0]` together with caller package
+`com.google.android.gms`) also preserve B's hardware chain even if DroidGuard
+changes its alias or key parameters across updates or devices. Main GMS
+processes (`com.google.android.gms`, `.ui`, `.persistent`), Google Pay, Google
+Wallet, Play Store, and banking apps keep payment compatibility for eligible
+auth-bound keys so FIDO2, Passkey, and UPI biometric `finish()` signing continue
+to work on A (while their non-auth integrity keys already bypass this policy and
+stay on B).
 
 For eligible requests, explicit Payment compatibility always uses the A-side
 local key and explicit Preserve authentication always uses B. Neither explicit

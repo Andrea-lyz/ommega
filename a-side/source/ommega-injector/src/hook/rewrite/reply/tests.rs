@@ -366,3 +366,18 @@ fn system_error_key_entry_reply_is_left_untouched() {
         "error replies must pass through unchanged"
     );
 }
+
+#[test]
+fn parse_cmdline_argv0_extracts_literal_process_name() {
+    assert_eq!(
+        parse_cmdline_argv0(b"com.google.android.gms.unstable\0--arg\0"),
+        Some("com.google.android.gms.unstable".to_owned())
+    );
+    assert_eq!(
+        parse_cmdline_argv0(b"com.google.android.gms\0"),
+        Some("com.google.android.gms".to_owned())
+    );
+    assert_eq!(parse_cmdline_argv0(b""), None);
+    assert_eq!(parse_cmdline_argv0(b"\0ignored\0"), None);
+    assert_eq!(parse_cmdline_argv0(&[0xff, 0x00]), None);
+}

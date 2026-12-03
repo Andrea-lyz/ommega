@@ -68,6 +68,7 @@ pub fn authorize_on_a(
     params: &[KeyParam],
     supplied_issuer: bool,
     caller_packages: &[String],
+    caller_process: Option<&str>,
 ) -> Result<bool> {
     if supplied_issuer
         || !auth_signing::eligible(params)
@@ -78,10 +79,10 @@ pub fn authorize_on_a(
         return Ok(false);
     }
     let config = load()?;
-    let (mode, decision, gms_fallback) =
-        decide_for_caller(&config, alias, params, caller_packages)?;
+    let (mode, decision, probe_process_fallback) =
+        decide_for_caller(&config, alias, params, caller_packages, caller_process)?;
     log::info!(
-        "Auth-signing creation policy: mode={mode:?} authorize_on_a={decision} gms_fallback={gms_fallback}"
+        "Auth-signing creation policy: mode={mode:?} authorize_on_a={decision} probe_process_fallback={probe_process_fallback}"
     );
     Ok(decision)
 }
@@ -124,22 +125,25 @@ fn decide_for_caller(
     alias: Option<&str>,
     params: &[KeyParam],
     caller_packages: &[String],
+    caller_process: Option<&str>,
 ) -> Result<(Mode, bool, bool)> {
     let packages = resolve_caller_packages(config, params, caller_packages)?;
     let mode = config.mode_for_packages(packages.iter().map(String::as_str));
-    let decision = auth_signing::authorize_on_a_for_packages(
+    let decision = auth_signing::authorize_on_a_for_caller(
         mode,
         alias,
         params,
         packages.iter().map(String::as_str),
+        caller_process,
     );
-    let gms_fallback = mode == Mode::Auto
+    let probe_process_fallback = mode == Mode::Auto
         && auth_signing::eligible(params)
         && !auth_signing::known_probe(alias, params)
-        && packages
-            .iter()
-            .any(|p| auth_signing::is_auto_preserve_gms_package(p));
-    Ok((mode, decision, gms_fallback))
+        && auth_signing::is_gms_probe_process_caller(
+            packages.iter().map(String::as_str),
+            caller_process,
+        );
+    Ok((mode, decision, probe_process_fallback))
 }
 
 #[cfg(test)]
@@ -195,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn gms_packages_fall_back_to_preserve_in_auto_from_forwarded_packages_and_aaid() {
+    fn droidguard_process_falls_back_to_preserve_while_main_gms_and_banks_stay_compatible() {
         use kmr_wire::keymint::{Algorithm, Digest, EcCurve, KeyPurpose};
 
         let make_params = |aaid_pkg: &str| {
@@ -222,59 +226,90 @@ mod tests {
 
         let config = Config::default();
 
-        // Forwarded GMS package triggers fallback even if alias & contract do not match known_probe.
+        // Dedicated DroidGuard sandbox process triggers fallback even when alias & params change.
         let params = make_params("AndroidSystem");
-        let (mode, decision, gms_fallback) = decide_for_caller(
+        let (mode, decision, fallback) = decide_for_caller(
             &config,
             Some("future-changed-dg-alias"),
             &params,
             &["com.google.android.gms".to_owned()],
+            Some("com.google.android.gms.unstable"),
         )
         .unwrap();
         assert_eq!(mode, Mode::Auto);
         assert!(!decision);
-        assert!(gms_fallback);
+        assert!(fallback);
 
-        // AAID fallback also triggers when caller_packages is empty.
-        let gms_aaid_params = make_params("com.android.vending");
-        let (mode, decision, gms_fallback) = decide_for_caller(
+        // AAID fallback also works when caller_packages is empty.
+        let gms_aaid_params = make_params("com.google.android.gms");
+        let (mode, decision, fallback) = decide_for_caller(
             &config,
-            Some("future-vending-auth-key"),
+            Some("future-changed-dg-alias"),
             &gms_aaid_params,
             &[],
+            Some("com.google.android.gms.unstable"),
         )
         .unwrap();
         assert_eq!(mode, Mode::Auto);
         assert!(!decision);
-        assert!(gms_fallback);
+        assert!(fallback);
 
-        // Explicit Compatibility override still overrides the GMS Auto fallback.
+        // Main GMS FIDO2/Passkey process keeps payment compatibility in Auto mode.
+        let (mode, decision, fallback) = decide_for_caller(
+            &config,
+            Some("GooglePaymentsUserAuthKey"),
+            &gms_aaid_params,
+            &["com.google.android.gms".to_owned()],
+            Some("com.google.android.gms"),
+        )
+        .unwrap();
+        assert_eq!(mode, Mode::Auto);
+        assert!(decision);
+        assert!(!fallback);
+
+        // GPay biometric payment keys keep payment compatibility in Auto mode.
+        let gpay_params = make_params("com.google.android.apps.nbu.paisa.user");
+        let (mode, decision, fallback) = decide_for_caller(
+            &config,
+            Some("upi-biometric-key"),
+            &gpay_params,
+            &["com.google.android.apps.nbu.paisa.user".to_owned()],
+            Some("com.google.android.apps.nbu.paisa.user"),
+        )
+        .unwrap();
+        assert_eq!(mode, Mode::Auto);
+        assert!(decision);
+        assert!(!fallback);
+
+        // Explicit Compatibility override still overrides the DroidGuard process fallback.
         let mut compat_config = Config::default();
         compat_config
             .apps
             .insert("com.google.android.gms".to_owned(), Mode::Compatibility);
-        let (mode, decision, gms_fallback) = decide_for_caller(
+        let (mode, decision, fallback) = decide_for_caller(
             &compat_config,
             Some("future-changed-dg-alias"),
             &params,
             &["com.google.android.gms".to_owned()],
+            Some("com.google.android.gms.unstable"),
         )
         .unwrap();
         assert_eq!(mode, Mode::Compatibility);
         assert!(decision);
-        assert!(!gms_fallback);
+        assert!(!fallback);
 
         // Ordinary third-party payment apps keep payment compatibility in Auto mode.
         let bank_params = make_params("net.one97.paytm");
-        let (mode, decision, gms_fallback) = decide_for_caller(
+        let (mode, decision, fallback) = decide_for_caller(
             &config,
             Some("upi-biometric-key"),
             &bank_params,
             &["net.one97.paytm".to_owned()],
+            Some("net.one97.paytm"),
         )
         .unwrap();
         assert_eq!(mode, Mode::Auto);
         assert!(decision);
-        assert!(!gms_fallback);
+        assert!(!fallback);
     }
 }

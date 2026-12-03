@@ -607,6 +607,10 @@ pub(super) fn build_ommega_security_level_reply(
             } else {
                 pending.packages.clone()
             };
+            // Resolve the literal argv[0] while the synchronous Binder caller is live,
+            // so GMS's dedicated DroidGuard sandbox (`com.google.android.gms.unstable`)
+            // is distinguished from main GMS FIDO2/Passkey processes.
+            let caller_process = caller_process_argv0(pending.caller.pid);
             match ommega_level.r#generateKey(
                 Some(caller),
                 key,
@@ -615,6 +619,7 @@ pub(super) fn build_ommega_security_level_reply(
                 *flags,
                 entropy,
                 &caller_packages,
+                caller_process.as_deref(),
             ) {
                 Ok(metadata) => {
                     crate::local_timing::after_generate(
@@ -687,6 +692,22 @@ pub(super) fn build_ommega_security_level_reply(
             }
         }
     }
+}
+
+fn parse_cmdline_argv0(cmdline: &[u8]) -> Option<String> {
+    let first = cmdline.split(|byte| *byte == 0).next()?;
+    let process = std::str::from_utf8(first).ok()?;
+    if process.is_empty() {
+        None
+    } else {
+        Some(process.to_owned())
+    }
+}
+
+fn caller_process_argv0(pid: i64) -> Option<String> {
+    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    parse_cmdline_argv0(&cmdline)
 }
 
 #[cfg(test)]
