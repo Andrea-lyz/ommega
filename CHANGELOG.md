@@ -10,6 +10,52 @@
 README 不再内嵌逐版本更新要点：发版时只更新版本号，并在这里追加条目。发布步骤见
 [RELEASING.md](RELEASING.md)。
 
+## 2.5.1 — 2026-12-03
+
+本版主要涉及 A 端。B 端模块只同步了 WebUI 共享资源，行为不变；Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号。随包 AProbe 未更新。
+
+### 自动模式的 DroidGuard 认证签名（[#122](https://github.com/Andrea-lyz/ommega/pull/122)、[#123](https://github.com/Andrea-lyz/ommega/pull/123)）
+
+2.5.0 的自动模式只认 TrustAttestor 一种认证探针，其余认证密钥一律按支付兼容留在 A 端本地签名。DroidGuard 的完整性校验密钥不在其中：它成对生成 `.A`（无认证）与 `.B`（带认证）两把密钥，只比对两条证书链是否成对。`.B` 被拆分到 A 端本地 keybox 后，两条链不再成对，校验失败。
+
+- **识别成对的 DroidGuard 探针**：别名形如 `unstable.<32 或 64 位十六进制>.B<i64>`，且同时满足 EC P-256（或 `KeySize 256`）、SHA-512、认证类型 1–3、正的 `AUTH_TIMEOUT`、非空 `AttestationChallenge` 与通用资格检查时，`.B` 留在 B 端用真实硬件链路签名。以下都不匹配：`.A` 别名、非规范 `i64`（前导零、`-0`、`+`、溢出）、短哈希、非十六进制哈希、多段别名。
+- **进程级兜底**：自动模式下，来自 `com.google.android.gms.unstable`（含 `:后缀` 形式）的调用即使 DroidGuard 改了别名或参数，也保留在 B 端。兜底要求调用方包名是 `com.google.android.gms`；注入器没给出包名列表时同样生效。
+- **支付路径不变**：`com.google.android.gms` 主进程、`.ui`、`.persistent`、Google Pay、Google Wallet、Play 商店与银行应用的认证密钥仍在 A 端本地签名，FIDO2、Passkey 与 UPI 的指纹 `finish()` 不受影响。显式的「支付兼容」与「保持认证要求」依旧优先于自动判断。
+- **进程名来源**：注入器在同步 Binder 调用仍然存活时读取 `/proc/<pid>/cmdline` 的 `argv[0]`，作为新增的 `callerProcess` 参数随 `ISecurityLevel.generateKey` 传给 A 端。该值只来自可信注入器，不读应用自己送来的字段。
+- **包名解析**：注入器没有给出包名列表时，A 端改从调用方 AAID 解析包名；单应用例外与进程兜底共用同一份结果。
+- **日志**：创建密钥时额外打印 `probe_process_fallback=`，可直接区分「别名与参数命中」和「进程兜底命中」。
+
+### 「屏蔽 StrongBox」时自动退化指纹签发 keybox（[#122](https://github.com/Andrea-lyz/ommega/pull/122)）
+
+「指纹签发 keybox」此前可以选 StrongBox 槽位，即使「屏蔽 StrongBox」已开启也照样保存。此时系统对外声明没有 StrongBox，本地指纹证书却由 StrongBox keybox 签发，两边不一致。
+
+- **判定**：新增 `strongbox_mask_enabled()`，本次开机挂载的权限 XML 或已保存的屏蔽配置任一为开即算开启，「已保存未重启」与「已重启但配置又关掉」两个过渡期都不会漏判。
+- **TA 侧**：屏蔽开启且配置为 `source=strongbox` 时，运行时改写为 TEE，并记录 `event=auth_signing chain_override=tee reason=strongbox_masked`。
+- **WebUI**
+  - 屏蔽开启时 StrongBox 槽位置灰并标注「屏蔽 StrongBox 已开启」，选中态显示 TEE；设置页的 keybox 卡片与「指纹签发 keybox」弹窗两处一致；
+  - 读到已保存的 `source=strongbox` 时自动改写为 `tee`（临时文件 → `chown keystore` → `600` → 改名），与原写入路径一致；
+  - 切换「屏蔽 StrongBox」后立即同步，不需要重开 WebUI。
+- **文档**：`a-side/source/docs/AUTH-SIGNING-POLICY.md` 同步了探针契约、进程兜底与退化规则。
+
+### 注入器：未跟踪的 BC_ACQUIRE_DONE 不再留下多余完成项（[#121](https://github.com/Andrea-lyz/ommega/pull/121)）
+
+- 写缓冲解析原先对每条 `BC_ACQUIRE_DONE` 都登记一条完成项。没有被跟踪到的 acquire（`operation_publication_pending_acquire` 返回空）也会登记，而这条记录没有 acquire 目标，于是被当成一次事务完成入队。
+- 之后内核送来的真实 `BR_TRANSACTION_COMPLETE` 会先消费这条多余记录，真正的条目留在队里，同步事务的「待回复」状态与实际完成通知就此错位。
+- 现在完成项改为带类型的 `WriteCompletionKind`：只有命中等待发布确认的 acquire 才登记 `AcquireDone`，事务完成走 `Transaction`，未跟踪的 acquire 不产生任何条目。
+- 新增端到端测试：跟踪到的 `BC_ACQUIRE_DONE` 之后紧跟一次同步 `BC_TRANSACTION`，acquire 必须提交，完成队列必须恰好只有一条，并把该同步事务推进到 `AwaitingReply`。测试用 Drop 守护还原 ioctl 钩子、发布状态与 fd 生命周期，断言失败也不会污染后续用例。
+
+### 升级说明
+
+- A 端请整包更新并重启。
+- 开启「屏蔽 StrongBox」的设备升级后，指纹签发 keybox 会显示为 TEE 槽位；已有密钥不受影响，只影响之后新建的本地签名证书。
+- B 端与 Server 无需更新。
+
+### 验证情况
+
+- CI 全部通过：A、B、两个 APK、两种 Server 构建、界面检查与发布作业。
+- 新增单元测试覆盖：DroidGuard 探针的别名与参数契约、进程兜底，以及主 GMS、GPay、Wallet、Play 商店与银行保持支付兼容；屏蔽状态下 keybox 的两个判定来源与退化；未跟踪 acquire 的完成项抑制。
+- 仍需实机验收：DroidGuard 的端到端完整性校验（需要真实 Google 服务环境），以及屏蔽期间 WebUI 退化的实际操作路径。
+
 ## 2.5.0 — 2026-11-29
 
 本版主要涉及 A 端。B 端模块只同步了 WebUI 共享资源，行为不变；Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号。随包 AProbe 未更新。

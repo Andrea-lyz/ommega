@@ -1,3 +1,10 @@
+Ommega 2.5.1
+
+- 自动模式识别 DroidGuard 成对认证探针（unstable.<hash>.B<i64>），并为其沙箱进程 com.google.android.gms.unstable 兜底；主 GMS、GPay、Wallet、银行仍走支付兼容。
+- 「屏蔽 StrongBox」开启时，指纹签发 keybox 自动退化为 TEE 槽位，TA 与 WebUI 双重生效；已有密钥不受影响。
+- 注入器：未跟踪的 BC_ACQUIRE_DONE 不再登记多余的事务完成项，同步事务的待回复状态不再错位。
+- A 请整包更新并重启；B 与 Server 无需更新。
+
 Ommega 2.5.0
 
 - 修复应用掉登录、指纹失效：keymint 重启后补发锁态，免重输锁屏凭据；Ommega 不可用时作用域应用直接报错，不再落到系统 keystore。

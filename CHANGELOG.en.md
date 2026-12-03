@@ -12,6 +12,31 @@ running Server and does not install the optional APKs.
 The README no longer embeds per-version notes: a release only bumps the version
 and appends an entry here. See [RELEASING.md](RELEASING.md) for the steps.
 
+## 2.5.1 — 2026-12-03
+
+This release mainly changes A. B's module only picks up the shared WebUI assets and behaves the same. Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version. The bundled AProbe is unchanged.
+
+- **DroidGuard auth-signing in Auto mode ([#122](https://github.com/Andrea-lyz/ommega/pull/122), [#123](https://github.com/Andrea-lyz/ommega/pull/123)).**
+  - Auto mode recognized only the TrustAttestor probe, so every other auth-bound key stayed on A's local payment-compatibility path. DroidGuard's integrity keys were in that set: it generates a pair, `.A` (no auth) and `.B` (auth), and only compares whether the two certificate chains pair up. Splitting `.B` onto A's local keybox left the pair unmatched.
+  - The paired `.B` probe is now recognized by its full contract — alias `unstable.<32-or-64-hex>.B<i64>`, EC P-256 (or `KeySize 256`), SHA-512, auth type 1..=3, positive `AUTH_TIMEOUT`, non-empty `AttestationChallenge`, plus the general eligibility rules — and keeps B's real hardware chain. A `.A` alias, a non-canonical `i64` (leading zero, `-0`, `+`, overflow), a short or non-hex hash, or an extra alias segment does not match.
+  - As a defensive fallback, calls from GMS's DroidGuard sandbox process `com.google.android.gms.unstable` (and its `:suffix` forms) stay on B even if DroidGuard changes the alias or parameters. The fallback requires caller package `com.google.android.gms` and also applies when the injector reports no package list.
+  - Payment compatibility is unchanged: main GMS processes, `.ui`, `.persistent`, Google Pay, Google Wallet, Play Store and banking apps keep their fingerprint keys on A, so FIDO2, Passkey and UPI `finish()` keeps working. Explicit Compatibility and Preserve still override Auto.
+  - The injector resolves the caller's literal `/proc/<pid>/cmdline` `argv[0]` while the synchronous Binder call is live and passes it as a new trusted `callerProcess` argument of `ISecurityLevel.generateKey`; the A side falls back to AAID package names when the injector sends none. Key creation now logs `probe_process_fallback=`.
+- **The issuer keybox degrades automatically while Mask StrongBox is on ([#122](https://github.com/Andrea-lyz/ommega/pull/122)).**
+  - New `strongbox_mask_enabled()` treats masking as on when either this boot's mounted permissions XML or the saved configuration says so, so neither reboot transition window is missed.
+  - With masking on, the TA rewrites `source=strongbox` to TEE at runtime and logs `event=auth_signing chain_override=tee reason=strongbox_masked`.
+  - The WebUI greys out the StrongBox slot in both keybox pickers and labels it "Mask StrongBox enabled", showing TEE as the selection. A saved `source=strongbox` is rewritten to `tee` (temp file, `chown keystore`, `600`, rename), and toggling the mask re-syncs immediately without reopening the WebUI.
+  - `a-side/source/docs/AUTH-SIGNING-POLICY.md` now documents the probe contracts, the process fallback and the degradation rule.
+- **Injector: an untracked `BC_ACQUIRE_DONE` no longer leaks completion entries ([#121](https://github.com/Andrea-lyz/ommega/pull/121)).**
+  - Write-buffer parsing registered a completion entry for every `BC_ACQUIRE_DONE`. An acquire that was not tracked still registered one, and because that record carried no acquire target it was queued as a transaction completion.
+  - The next real `BR_TRANSACTION_COMPLETE` then consumed the phantom record, leaving the genuine entry queued, so the sync-transaction "expects reply" state drifted from the actual completions.
+  - Completion commands are now typed (`WriteCompletionKind::{AcquireDone, Transaction}`): only an acquire that is waiting for publication confirmation registers, and an untracked one registers nothing.
+  - A new end-to-end test covers a tracked, consumed `BC_ACQUIRE_DONE` followed by a synchronous `BC_TRANSACTION`: the acquire must commit and the completion queue must hold exactly one entry that moves the sync transaction to `AwaitingReply`. A Drop guard restores the ioctl hook, the publication state and the fd lifecycle, so a failing assertion cannot leak into later tests.
+
+Upgrade: update A with the full package and reboot. On devices with Mask StrongBox enabled the issuer keybox shows as the TEE slot; existing keys are untouched and only newly created locally signed certificates are affected. B and Server do not need updating.
+
+Validation: CI is green for A, B, both APKs, both Server builds, the UI checks and the release job. New unit tests cover the DroidGuard alias and parameter contract, the process fallback, main GMS / GPay / Wallet / Play Store / banking apps staying on payment compatibility, both masking sources for the keybox decision, and suppression of untracked acquire completions. Still to be accepted on a device: DroidGuard's end-to-end integrity check, which needs a real Google services environment, and the WebUI degradation path while masking is active.
+
 ## 2.5.0 — 2026-11-29
 
 This release mainly changes A. B's module only picks up the shared WebUI assets and behaves the same. Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version. The bundled AProbe is unchanged.
