@@ -526,6 +526,17 @@ fn push_unrecognized(unrecognized: &mut Vec<UnrecognizedBeginTag>, tag: Unrecogn
     }
 }
 
+/// Convert AIDL `begin()` / `upgradeKey()` parameters into internal `KeyParam`s.
+///
+/// Malformed AIDL union variants are always rejected immediately. Out-of-domain
+/// enum integers on tags never consumed by `begin()` are skipped, and those on
+/// algorithm-dependent tags are collected in `BeginKeyParams::unrecognized` for
+/// TA-side validation against the decrypted key's algorithm and mode.
+///
+/// See `kmr_ta::UnrecognizedBeginTag` for the AOSP/VTS contract and the C/C++
+/// commercial TEE vs. Rust `system/keymint` (Trusty/Pixel) behavioral split;
+/// if a future host profile needs eager Rust `kmr_hal` rejection, enforce it at
+/// the single boundary where `unrecognized` is passed from `KeyMintWrapper::begin`.
 fn begin_key_parameters_to_km(
     params: &[KeyParameter],
     version_number: i32,

@@ -39,9 +39,29 @@ use std::vec::Vec;
 /// Enum-valued operation parameters whose AIDL union matched the tag, but whose
 /// raw integer value fell outside the strongly-typed `kmr_wire` enum domain.
 ///
-/// Stock C++ KeyMint HALs preserve raw enum integers across the AIDL boundary
-/// and only reject them when the key's algorithm and operation actually inspect
-/// that tag.
+/// Design memo (AOSP contract vs. real-world HAL implementations):
+/// - AOSP `IKeyMintDevice.aidl` and KeyMint VTS specify `begin()` parameter
+///   checks per algorithm and purpose; out-of-domain enum values on tags
+///   irrelevant to the key's algorithm/mode (such as `Tag::BLOCK_MODE =
+///   0x7FFFFFFF` on `EC SIGN`) are implementation-defined. Both eager HAL
+///   rejection and algorithm-scoped ignoring satisfy AOSP/VTS, provided all
+///   required checks (AES/3DES block/padding, RSA padding/digest/MGF digest,
+///   EC/HMAC/ML-DSA digest, and malformed AIDL unions) remain enforced.
+/// - Commercial C/C++ TEE stacks (Qualcomm QTEE, MediaTek, Samsung TEEGRIS,
+///   and AOSP C++ `system/keymaster`) cast AIDL enums to raw `uint32_t` at the
+///   HAL boundary and only inspect tags consumed by the key's operation
+///   factory, so irrelevant out-of-domain enum values are ignored even on
+///   modern KeyMint 4/5 (Android 16/17) devices.
+/// - By contrast, AOSP's Rust `system/keymint` reference (`kmr_hal` + `kmr_ta`,
+///   used on some Trusty-based Pixel devices and Cuttlefish) eagerly decodes
+///   every enum tag into strongly-typed Rust enums before `begin_operation`,
+///   rejecting irrelevant out-of-domain values upfront (e.g.
+///   `UNSUPPORTED_BLOCK_MODE = -7`).
+/// - Deferring validation here matches the C/C++ commercial TEE majority and
+///   avoids exposing a Rust `kmr`-only decoding fingerprint on non-Pixel hosts.
+///   If a future host profile needs strict eager rejection to mirror a stock
+///   Rust Trusty KeyMint host, fail fast on non-empty `unrecognized` in
+///   `KeyMintWrapper::begin` without changing the TA wire format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnrecognizedBeginTag {
     BlockMode,
