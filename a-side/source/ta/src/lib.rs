@@ -54,8 +54,8 @@ mod versions;
 
 pub use keys::RemoteKeyGeneration;
 use keys::{KeyGeneration, KeyImport};
-pub use operation::RemoteSignTask;
 use operation::{OpHandle, Operation};
+pub use operation::{RemoteSignTask, UnrecognizedBeginTag};
 
 /// Preserve the ordinary finish response and KeyMint error mapping for work
 /// completed outside the TA lock.
@@ -940,6 +940,26 @@ impl KeyMintTa {
         attestation: Result<Option<device::RemoteAttestation>, Error>,
     ) -> PerformOpResponse {
         generate_key_response(self.finish_remote_generate_key_result(*remote, attestation))
+    }
+
+    /// Begin a cryptographic operation while deferring unrecognized enum values
+    /// for algorithm-dependent tags until the decrypted keyblob determines
+    /// whether each tag is inspected.
+    pub fn begin_with_unrecognized(
+        &mut self,
+        req: BeginRequest,
+        unrecognized: &[UnrecognizedBeginTag],
+    ) -> PerformOpResponse {
+        match self.begin_operation_with_unrecognized(
+            req.purpose,
+            &req.key_blob,
+            req.params,
+            req.auth_token,
+            unrecognized,
+        ) {
+            Ok(ret) => op_ok_rsp(PerformOpRsp::DeviceBegin(BeginResponse { ret })),
+            Err(e) => op_error_rsp(BeginRequest::CODE, e),
+        }
     }
 
     /// Process a single request, returning a [`PerformOpResponse`].

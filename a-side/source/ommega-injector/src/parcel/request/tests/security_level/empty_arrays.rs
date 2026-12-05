@@ -71,6 +71,55 @@ fn create_operation_preserves_begin_metadata_params() {
 }
 
 #[test]
+fn create_operation_preserves_out_of_domain_enum_params() {
+    use crate::android::hardware::security::keymint::{
+        Algorithm::Algorithm, BlockMode::BlockMode, Digest::Digest, EcCurve::EcCurve,
+        KeyPurpose::KeyPurpose,
+    };
+
+    let key = blob_key_descriptor(None);
+    let params = vec![
+        KeyParameter {
+            tag: Tag::PURPOSE,
+            value: KeyParameterValue::KeyPurpose(KeyPurpose::SIGN),
+        },
+        KeyParameter {
+            tag: Tag::ALGORITHM,
+            value: KeyParameterValue::Algorithm(Algorithm::EC),
+        },
+        KeyParameter {
+            tag: Tag::DIGEST,
+            value: KeyParameterValue::Digest(Digest::SHA_2_256),
+        },
+        KeyParameter {
+            tag: Tag::EC_CURVE,
+            value: KeyParameterValue::EcCurve(EcCurve::P_256),
+        },
+        KeyParameter {
+            tag: Tag::BLOCK_MODE,
+            value: KeyParameterValue::BlockMode(BlockMode(i32::MAX)),
+        },
+    ];
+    let parsed = parse_security_level_request_with_payload(
+        crate::android::system::keystore2::IKeystoreSecurityLevel::transactions::r#createOperation,
+        |parcel| {
+            parcel.write(&key).unwrap();
+            parcel.write(&params).unwrap();
+            parcel.write(&false).unwrap();
+        },
+    )
+    .expect("createOperation params with out-of-domain enum values should parse");
+    let ParsedSecurityLevelRequest::CreateOperation {
+        operation_parameters,
+        ..
+    } = parsed
+    else {
+        panic!("createOperation request should parse");
+    };
+    assert_eq!(operation_parameters, params);
+}
+
+#[test]
 fn generate_key_preserves_empty_params_entropy_and_flags() {
     let key = blob_key_descriptor(None);
     let flags = KEY_FLAG_AUTH_BOUND_WITHOUT_CRYPTOGRAPHIC_LSKF_BINDING;

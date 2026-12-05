@@ -26,6 +26,7 @@ use log::{error, warn};
 use std::{boxed::Box, sync::Arc, vec::Vec};
 
 mod begin;
+pub use begin::UnrecognizedBeginTag;
 
 /// An already consumed, unrestricted signing operation. No TA state or key
 /// cleanup is pending; its network wait need not block other TA operations.

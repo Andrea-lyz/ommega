@@ -36,6 +36,20 @@ use kmr_wire::{
 use log::{debug, info, warn};
 use std::vec::Vec;
 
+/// Enum-valued operation parameters whose AIDL union matched the tag, but whose
+/// raw integer value fell outside the strongly-typed `kmr_wire` enum domain.
+///
+/// Stock C++ KeyMint HALs preserve raw enum integers across the AIDL boundary
+/// and only reject them when the key's algorithm and operation actually inspect
+/// that tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnrecognizedBeginTag {
+    BlockMode,
+    Padding,
+    Digest,
+    RsaOaepMgfDigest,
+}
+
 /// Pending MIN_SECONDS_BETWEEN_OPS access record produced by `check_begin_auths`.
 /// It is committed only once the operation has been successfully installed, so a
 /// `begin()` that fails a later check does not consume the rate-limit window.
@@ -54,6 +68,17 @@ impl crate::KeyMintTa {
         params: Vec<KeyParam>,
         auth_token: Option<HardwareAuthToken>,
     ) -> Result<InternalBeginResult, Error> {
+        self.begin_operation_with_unrecognized(purpose, key_blob, params, auth_token, &[])
+    }
+
+    pub(crate) fn begin_operation_with_unrecognized(
+        &mut self,
+        purpose: KeyPurpose,
+        key_blob: &[u8],
+        params: Vec<KeyParam>,
+        auth_token: Option<HardwareAuthToken>,
+        unrecognized: &[UnrecognizedBeginTag],
+    ) -> Result<InternalBeginResult, Error> {
         let op_idx = self.new_operation_index()?;
 
         // Parse and decrypt the keyblob, which requires extra hidden params.
@@ -65,7 +90,7 @@ impl crate::KeyMintTa {
 
         // Validate parameters.
         let key_chars = characteristics_at(&characteristics, self.hw_info.security_level)?;
-        check_begin_params(key_chars, purpose, &params)?;
+        check_begin_params_with_unrecognized(key_chars, purpose, &params, unrecognized)?;
         let pending_access = self.check_begin_auths(key_chars, key_blob)?;
 
         let trusted_conf_data = if purpose == KeyPurpose::Sign
@@ -492,10 +517,22 @@ struct BeginParamsToCheck {
 
 /// Check that an operation with the given `purpose` and `params` can validly be started
 /// using a key with characteristics `chars`.
+#[cfg(test)]
 fn check_begin_params(
     chars: &[KeyParam],
     purpose: KeyPurpose,
     params: &[KeyParam],
+) -> Result<(), Error> {
+    check_begin_params_with_unrecognized(chars, purpose, params, &[])
+}
+
+/// Check that an operation with the given `purpose`, `params`, and any deferred
+/// unrecognized enum tags can validly be started using a key with characteristics `chars`.
+fn check_begin_params_with_unrecognized(
+    chars: &[KeyParam],
+    purpose: KeyPurpose,
+    params: &[KeyParam],
+    unrecognized: &[UnrecognizedBeginTag],
 ) -> Result<(), Error> {
     // General checks for all algorithms.
     let algo = get_algorithm(chars)?;
@@ -546,12 +583,16 @@ fn check_begin_params(
 
     // Further algorithm-specific checks.
     let check = match algo {
-        Algorithm::Rsa => check_begin_rsa_params(chars, purpose, params),
-        Algorithm::Ec => check_begin_ec_params(chars, purpose, params),
-        Algorithm::MlDsa => check_begin_mldsa_params(purpose, params),
-        Algorithm::Aes => check_begin_aes_params(chars, params, nonce.map(|v| v.as_ref())),
-        Algorithm::TripleDes => check_begin_3des_params(params, nonce.map(|v| v.as_ref())),
-        Algorithm::Hmac => check_begin_hmac_params(chars, purpose, params),
+        Algorithm::Rsa => check_begin_rsa_params(chars, purpose, params, unrecognized),
+        Algorithm::Ec => check_begin_ec_params(chars, purpose, params, unrecognized),
+        Algorithm::MlDsa => check_begin_mldsa_params(purpose, params, unrecognized),
+        Algorithm::Aes => {
+            check_begin_aes_params(chars, params, nonce.map(|v| v.as_ref()), unrecognized)
+        }
+        Algorithm::TripleDes => {
+            check_begin_3des_params(params, nonce.map(|v| v.as_ref()), unrecognized)
+        }
+        Algorithm::Hmac => check_begin_hmac_params(chars, purpose, params, unrecognized),
     }?;
 
     // For various parameters, if they are specified in the begin parameters and they
@@ -760,10 +801,23 @@ fn check_begin_rsa_params(
     chars: &[KeyParam],
     purpose: KeyPurpose,
     params: &[KeyParam],
+    unrecognized: &[UnrecognizedBeginTag],
 ) -> Result<BeginParamsToCheck, Error> {
+    if unrecognized.contains(&UnrecognizedBeginTag::Padding) {
+        return Err(km_err!(
+            UnsupportedPaddingMode,
+            "unrecognized padding mode in begin params"
+        ));
+    }
     let padding = get_padding_mode(params)?;
     let mut digest = None;
     if for_signing(purpose) || (for_encryption(purpose) && padding == PaddingMode::RsaOaep) {
+        if unrecognized.contains(&UnrecognizedBeginTag::Digest) {
+            return Err(km_err!(
+                UnsupportedDigest,
+                "unrecognized digest in begin params"
+            ));
+        }
         digest = Some(get_digest(params)?);
     }
     if for_signing(purpose) && padding == PaddingMode::None && digest != Some(Digest::None) {
@@ -778,6 +832,12 @@ fn check_begin_rsa_params(
         PaddingMode::RsaOaep if for_encryption(purpose) => {
             if digest.is_none() || digest == Some(Digest::None) {
                 return Err(km_err!(IncompatibleDigest, "digest required for RSA-OAEP"));
+            }
+            if unrecognized.contains(&UnrecognizedBeginTag::RsaOaepMgfDigest) {
+                return Err(km_err!(
+                    UnsupportedMgfDigest,
+                    "unrecognized MGF digest in begin params"
+                ));
             }
             let mgf_digest = get_mgf_digest(params)?;
             if mgf_digest == Digest::None {
@@ -883,9 +943,16 @@ fn check_begin_ec_params(
     chars: &[KeyParam],
     purpose: KeyPurpose,
     params: &[KeyParam],
+    unrecognized: &[UnrecognizedBeginTag],
 ) -> Result<BeginParamsToCheck, Error> {
     let curve = get_ec_curve(chars)?;
     if purpose == KeyPurpose::Sign {
+        if unrecognized.contains(&UnrecognizedBeginTag::Digest) {
+            return Err(km_err!(
+                UnsupportedDigest,
+                "unrecognized digest in begin params"
+            ));
+        }
         let digest = get_digest(params)?;
         if digest == Digest::Md5 {
             return Err(km_err!(
@@ -913,8 +980,15 @@ fn check_begin_ec_params(
 fn check_begin_mldsa_params(
     purpose: KeyPurpose,
     params: &[KeyParam],
+    unrecognized: &[UnrecognizedBeginTag],
 ) -> Result<BeginParamsToCheck, Error> {
     if purpose == KeyPurpose::Sign {
+        if unrecognized.contains(&UnrecognizedBeginTag::Digest) {
+            return Err(km_err!(
+                UnsupportedDigest,
+                "unrecognized digest in begin params"
+            ));
+        }
         let digest = get_digest(params)?;
         if digest != Digest::None {
             return Err(km_err!(
@@ -937,10 +1011,33 @@ fn check_begin_aes_params(
     chars: &[KeyParam],
     params: &[KeyParam],
     caller_nonce: Option<&[u8]>,
+    unrecognized: &[UnrecognizedBeginTag],
 ) -> Result<BeginParamsToCheck, Error> {
     reject_tags(params, &[Tag::RsaOaepMgfDigest])?;
+    if unrecognized.contains(&UnrecognizedBeginTag::RsaOaepMgfDigest) {
+        return Err(km_err!(
+            InvalidTag,
+            "tag {:?} not allowed",
+            Tag::RsaOaepMgfDigest
+        ));
+    }
     reject_some_digest(params)?;
+    if unrecognized.contains(&UnrecognizedBeginTag::Digest) {
+        return Err(km_err!(InvalidTag, "unrecognized digest not allowed"));
+    }
+    if unrecognized.contains(&UnrecognizedBeginTag::BlockMode) {
+        return Err(km_err!(
+            UnsupportedBlockMode,
+            "unrecognized block mode in begin params"
+        ));
+    }
     let bmode = get_block_mode(params)?;
+    if unrecognized.contains(&UnrecognizedBeginTag::Padding) {
+        return Err(km_err!(
+            UnsupportedPaddingMode,
+            "unrecognized padding mode in begin params"
+        ));
+    }
     let padding = get_padding_mode(params)?;
 
     if bmode == BlockMode::Gcm {
@@ -1090,10 +1187,33 @@ fn aes_mode(
 fn check_begin_3des_params(
     params: &[KeyParam],
     caller_nonce: Option<&[u8]>,
+    unrecognized: &[UnrecognizedBeginTag],
 ) -> Result<BeginParamsToCheck, Error> {
     reject_tags(params, &[Tag::RsaOaepMgfDigest])?;
+    if unrecognized.contains(&UnrecognizedBeginTag::RsaOaepMgfDigest) {
+        return Err(km_err!(
+            InvalidTag,
+            "tag {:?} not allowed",
+            Tag::RsaOaepMgfDigest
+        ));
+    }
     reject_some_digest(params)?;
+    if unrecognized.contains(&UnrecognizedBeginTag::Digest) {
+        return Err(km_err!(InvalidTag, "unrecognized digest not allowed"));
+    }
+    if unrecognized.contains(&UnrecognizedBeginTag::BlockMode) {
+        return Err(km_err!(
+            UnsupportedBlockMode,
+            "unrecognized block mode in begin params"
+        ));
+    }
     let bmode = get_block_mode(params)?;
+    if unrecognized.contains(&UnrecognizedBeginTag::Padding) {
+        return Err(km_err!(
+            UnsupportedPaddingMode,
+            "unrecognized padding mode in begin params"
+        ));
+    }
     let _padding = get_padding_mode(params)?;
 
     match bmode {
@@ -1172,9 +1292,29 @@ fn check_begin_hmac_params(
     chars: &[KeyParam],
     purpose: KeyPurpose,
     params: &[KeyParam],
+    unrecognized: &[UnrecognizedBeginTag],
 ) -> Result<BeginParamsToCheck, Error> {
     reject_tags(params, &[Tag::BlockMode, Tag::RsaOaepMgfDigest])?;
+    if unrecognized.contains(&UnrecognizedBeginTag::BlockMode) {
+        return Err(km_err!(InvalidTag, "tag {:?} not allowed", Tag::BlockMode));
+    }
+    if unrecognized.contains(&UnrecognizedBeginTag::RsaOaepMgfDigest) {
+        return Err(km_err!(
+            InvalidTag,
+            "tag {:?} not allowed",
+            Tag::RsaOaepMgfDigest
+        ));
+    }
     reject_some_padding(params)?;
+    if unrecognized.contains(&UnrecognizedBeginTag::Padding) {
+        return Err(km_err!(InvalidTag, "unrecognized padding not allowed"));
+    }
+    if unrecognized.contains(&UnrecognizedBeginTag::Digest) {
+        return Err(km_err!(
+            UnsupportedDigest,
+            "unrecognized digest in begin params"
+        ));
+    }
     let digest = get_digest(params)?;
     if purpose == KeyPurpose::Sign {
         let mac_len = get_tag_value!(params, MacLength, ErrorCode::MissingMacLength)?;
@@ -1451,5 +1591,191 @@ mod tests {
         for (purpose, params, msg) in tests {
             expect_err!(check_begin_params(&chars, purpose, &params), msg);
         }
+    }
+
+    #[test]
+    fn unrecognized_begin_enum_tags_are_filtered_by_algorithm_and_mode() {
+        let ec_sign_chars = [
+            KeyParam::Algorithm(Algorithm::Ec),
+            KeyParam::EcCurve(EcCurve::P256),
+            KeyParam::Purpose(KeyPurpose::Sign),
+            KeyParam::Digest(Digest::Sha256),
+        ];
+        check_begin_params_with_unrecognized(
+            &ec_sign_chars,
+            KeyPurpose::Sign,
+            &[KeyParam::Digest(Digest::Sha256)],
+            &[
+                UnrecognizedBeginTag::BlockMode,
+                UnrecognizedBeginTag::Padding,
+                UnrecognizedBeginTag::RsaOaepMgfDigest,
+            ],
+        )
+        .unwrap();
+        assert_hal_error(
+            check_begin_params_with_unrecognized(
+                &ec_sign_chars,
+                KeyPurpose::Sign,
+                &[KeyParam::Digest(Digest::Sha256)],
+                &[UnrecognizedBeginTag::Digest],
+            )
+            .unwrap_err(),
+            ErrorCode::UnsupportedDigest,
+        );
+
+        let ec_agree_chars = [
+            KeyParam::Algorithm(Algorithm::Ec),
+            KeyParam::EcCurve(EcCurve::P256),
+            KeyParam::Purpose(KeyPurpose::AgreeKey),
+        ];
+        check_begin_params_with_unrecognized(
+            &ec_agree_chars,
+            KeyPurpose::AgreeKey,
+            &[],
+            &[
+                UnrecognizedBeginTag::BlockMode,
+                UnrecognizedBeginTag::Padding,
+                UnrecognizedBeginTag::Digest,
+                UnrecognizedBeginTag::RsaOaepMgfDigest,
+            ],
+        )
+        .unwrap();
+
+        let rsa_chars = [
+            KeyParam::Algorithm(Algorithm::Rsa),
+            KeyParam::KeySize(KeySizeInBits(2048)),
+            KeyParam::Purpose(KeyPurpose::Sign),
+            KeyParam::Purpose(KeyPurpose::Decrypt),
+            KeyParam::Padding(PaddingMode::RsaPkcs115Sign),
+            KeyParam::Padding(PaddingMode::RsaPkcs115Encrypt),
+            KeyParam::Padding(PaddingMode::RsaOaep),
+            KeyParam::Digest(Digest::Sha256),
+            KeyParam::RsaOaepMgfDigest(Digest::Sha1),
+        ];
+        check_begin_params_with_unrecognized(
+            &rsa_chars,
+            KeyPurpose::Sign,
+            &[
+                KeyParam::Padding(PaddingMode::RsaPkcs115Sign),
+                KeyParam::Digest(Digest::Sha256),
+            ],
+            &[
+                UnrecognizedBeginTag::BlockMode,
+                UnrecognizedBeginTag::RsaOaepMgfDigest,
+            ],
+        )
+        .unwrap();
+        check_begin_params_with_unrecognized(
+            &rsa_chars,
+            KeyPurpose::Decrypt,
+            &[KeyParam::Padding(PaddingMode::RsaPkcs115Encrypt)],
+            &[
+                UnrecognizedBeginTag::BlockMode,
+                UnrecognizedBeginTag::Digest,
+                UnrecognizedBeginTag::RsaOaepMgfDigest,
+            ],
+        )
+        .unwrap();
+        assert_hal_error(
+            check_begin_params_with_unrecognized(
+                &rsa_chars,
+                KeyPurpose::Sign,
+                &[
+                    KeyParam::Padding(PaddingMode::RsaPkcs115Sign),
+                    KeyParam::Digest(Digest::Sha256),
+                ],
+                &[UnrecognizedBeginTag::Padding],
+            )
+            .unwrap_err(),
+            ErrorCode::UnsupportedPaddingMode,
+        );
+        assert_hal_error(
+            check_begin_params_with_unrecognized(
+                &rsa_chars,
+                KeyPurpose::Decrypt,
+                &[
+                    KeyParam::Padding(PaddingMode::RsaOaep),
+                    KeyParam::Digest(Digest::Sha256),
+                ],
+                &[UnrecognizedBeginTag::RsaOaepMgfDigest],
+            )
+            .unwrap_err(),
+            ErrorCode::UnsupportedMgfDigest,
+        );
+
+        let aes_chars = [
+            KeyParam::Algorithm(Algorithm::Aes),
+            KeyParam::KeySize(KeySizeInBits(256)),
+            KeyParam::Purpose(KeyPurpose::Encrypt),
+            KeyParam::BlockMode(BlockMode::Cbc),
+            KeyParam::Padding(PaddingMode::Pkcs7),
+        ];
+        assert_hal_error(
+            check_begin_params_with_unrecognized(
+                &aes_chars,
+                KeyPurpose::Encrypt,
+                &[
+                    KeyParam::BlockMode(BlockMode::Cbc),
+                    KeyParam::Padding(PaddingMode::Pkcs7),
+                ],
+                &[UnrecognizedBeginTag::BlockMode],
+            )
+            .unwrap_err(),
+            ErrorCode::UnsupportedBlockMode,
+        );
+        assert_hal_error(
+            check_begin_params_with_unrecognized(
+                &aes_chars,
+                KeyPurpose::Encrypt,
+                &[
+                    KeyParam::BlockMode(BlockMode::Cbc),
+                    KeyParam::Padding(PaddingMode::Pkcs7),
+                ],
+                &[UnrecognizedBeginTag::Padding],
+            )
+            .unwrap_err(),
+            ErrorCode::UnsupportedPaddingMode,
+        );
+        assert_hal_error(
+            check_begin_params_with_unrecognized(
+                &aes_chars,
+                KeyPurpose::Encrypt,
+                &[
+                    KeyParam::BlockMode(BlockMode::Cbc),
+                    KeyParam::Padding(PaddingMode::Pkcs7),
+                ],
+                &[UnrecognizedBeginTag::Digest],
+            )
+            .unwrap_err(),
+            ErrorCode::InvalidTag,
+        );
+
+        let hmac_chars = [
+            KeyParam::Algorithm(Algorithm::Hmac),
+            KeyParam::KeySize(KeySizeInBits(256)),
+            KeyParam::Purpose(KeyPurpose::Sign),
+            KeyParam::Digest(Digest::Sha256),
+            KeyParam::MinMacLength(128),
+        ];
+        assert_hal_error(
+            check_begin_params_with_unrecognized(
+                &hmac_chars,
+                KeyPurpose::Sign,
+                &[KeyParam::Digest(Digest::Sha256), KeyParam::MacLength(128)],
+                &[UnrecognizedBeginTag::Digest],
+            )
+            .unwrap_err(),
+            ErrorCode::UnsupportedDigest,
+        );
+        assert_hal_error(
+            check_begin_params_with_unrecognized(
+                &hmac_chars,
+                KeyPurpose::Sign,
+                &[KeyParam::Digest(Digest::Sha256), KeyParam::MacLength(128)],
+                &[UnrecognizedBeginTag::BlockMode],
+            )
+            .unwrap_err(),
+            ErrorCode::InvalidTag,
+        );
     }
 }
