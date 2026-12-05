@@ -10,6 +10,39 @@
 README 不再内嵌逐版本更新要点：发版时只更新版本号，并在这里追加条目。发布步骤见
 [RELEASING.md](RELEASING.md)。
 
+## 2.5.2 — 2026-12-05
+
+本版仅涉及 A 端。B 端、Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号，行为不变；随包 AProbe 未更新。
+
+### `begin()` 按密钥算法与操作模式延迟校验域外枚举参数（[#124](https://github.com/Andrea-lyz/ommega/pull/124)）
+
+原厂 C++ KeyMint HAL（`system/keymaster`）在 AIDL 参数转换阶段只检查 `KeyParameterValue` union 分支类型，保留枚举的原始整数值，进入 `BeginOperation` 后才按密钥算法与操作模式读取并校验对应 tag；对当前算法/模式不使用的 tag（如 EC `SIGN` 携带 `BLOCK_MODE = 0x7FFFFFFF`）会直接忽略。Ommega 此前在进入 TA 前对所有枚举执行强类型 `try_from`，会提前返回 `UNSUPPORTED_BLOCK_MODE (-7)`，暴露出与原厂不同的参数解码严格性指纹。
+
+- **TA 侧延迟校验**：新增 `UnrecognizedBeginTag`（`BlockMode`、`Padding`、`Digest`、`RsaOaepMgfDigest`）与 `KeyMintTa::begin_with_unrecognized`（不改变 `BeginRequest` 的 CBOR/CDDL 线格式），在解密 keyblob 获取密钥算法后再判定：
+  - **EC**：`SIGN` 忽略域外 `BlockMode`、`Padding`、`RsaOaepMgfDigest`，仍拒绝域外 `Digest`（`-12`）；`AGREE_KEY` / `ATTEST_KEY` 同时忽略域外 `Digest`。
+  - **ML-DSA**：`SIGN` 仅拒绝域外 `Digest`，非 `SIGN` 全部忽略。
+  - **RSA**：忽略域外 `BlockMode`；拒绝域外 `Padding`（`-10`）；仅在 `SIGN` 或 `OAEP` 加解密时拒绝域外 `Digest`（`-12`），仅在 `OAEP` 加解密时拒绝域外 `RsaOaepMgfDigest`（`-94`）。
+  - **AES / 3DES**：仍拒绝域外 `BlockMode`（`-7`）和 `Padding`（`-10`），域外 `Digest` / `RsaOaepMgfDigest` 与既有规则一致返回 `INVALID_TAG`（`-40`）。
+  - **HMAC**：仍拒绝域外 `Digest`（`-12`），域外 `BlockMode` / `Padding` / `RsaOaepMgfDigest` 与既有规则一致返回 `INVALID_TAG`（`-40`）。
+- **`KeyMintWrapper::begin` 与 `upgradeKey` 参数转换**：
+  - 保留所有 AIDL union 类型不匹配的严格拒绝（例如 `Tag::BLOCK_MODE` 携带 `Integer` 仍报错）。
+  - 对 `begin()` 从不读取的枚举 tag（`PURPOSE`、`ALGORITHM`、`EC_CURVE`、`ML_DSA_VARIANT`、`ORIGIN`），union 合法但枚举越界或超出当前 HAL 版本 profile 时直接跳过。
+  - 对 `BLOCK_MODE`、`PADDING`、`DIGEST`、`RSA_OAEP_MGF_DIGEST`，合法枚举照常转换，域外值延迟交给 TA 按算法校验。
+  - `upgradeKey` 同步复用同一转换逻辑，避免 `createOperation` 触发 `KEY_REQUIRES_UPGRADE` 时被透传的 `operation_parameters` 提前拦断。
+  - `generateKey` / `importKey` / `importWrappedKey` / `setAdditionalAttestationInfo` 保持原有严格校验不变。
+- **回归测试**：补充 TA 侧 EC/RSA/AES/HMAC 域外枚举矩阵测试、`KeyMintWrapper` 端到端 EC/AES 校验测试，以及 `ommega-injector` 解析 `createOperation` 域外 `BlockMode` Parcel 的测试。
+
+### 升级说明
+
+- A 端请整包更新并重启。
+- B 端与 Server 无需更新。
+
+### 验证情况
+
+- PR #124 CI 全部通过（A、B、两个 APK、两种 Server 构建与界面检查）。
+- A 端真机（OnePlus PJZ110）运行 Android 单元测试通过：`kmr_ta` 125/125、`keymint` 对应模块 30/30、`ommega_inject` 对应测试 2/2。
+- A 端真机 release 热更实测：`CustomMyKeymint Detector` 返回 `CustomMyKeymint not detected`，`injector.log` 与 `keymint.log` 确认两次 `SecurityLevel(1)` `CreateOperation`（门禁与 `BLOCK_MODE = 0x7FFFFFFF` 向量）均经 Ommega 路由并正常返回。
+
 ## 2.5.1 — 2026-12-03
 
 本版主要涉及 A 端。B 端模块只同步了 WebUI 共享资源，行为不变；Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号。随包 AProbe 未更新。

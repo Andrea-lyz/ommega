@@ -12,6 +12,25 @@ running Server and does not install the optional APKs.
 The README no longer embeds per-version notes: a release only bumps the version
 and appends an entry here. See [RELEASING.md](RELEASING.md) for the steps.
 
+## 2.5.2 — 2026-12-05
+
+This release only changes A. B, Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version and behave the same. The bundled AProbe is unchanged.
+
+- **Algorithm-aware deferred validation for out-of-domain enum parameters in `begin()` ([#124](https://github.com/Andrea-lyz/ommega/pull/124)).**
+  - Stock C++ KeyMint HALs (`system/keymaster`) validate the AIDL `KeyParameterValue` union variant during parameter translation but keep raw enum integers, checking only the tags used by the key's algorithm and operation inside `BeginOperation`. Unused tags (such as `BLOCK_MODE = 0x7FFFFFFF` on an EC `SIGN` operation) are ignored. Ommega previously ran strong `try_from` enum decoding before entering the TA, returning `UNSUPPORTED_BLOCK_MODE (-7)` early and exposing a decoding-strictness fingerprint.
+  - Added `UnrecognizedBeginTag` (`BlockMode`, `Padding`, `Digest`, `RsaOaepMgfDigest`) and `KeyMintTa::begin_with_unrecognized` (keeping `BeginRequest` CBOR/CDDL wire compatibility unchanged) so out-of-domain enum values are evaluated after decrypting the keyblob:
+    - **EC**: `SIGN` ignores out-of-domain `BlockMode`, `Padding`, and `RsaOaepMgfDigest`, and still rejects out-of-domain `Digest` (`-12`); `AGREE_KEY` and `ATTEST_KEY` also ignore out-of-domain `Digest`.
+    - **ML-DSA**: `SIGN` rejects only out-of-domain `Digest`; other purposes ignore all four.
+    - **RSA**: ignores out-of-domain `BlockMode`; rejects out-of-domain `Padding` (`-10`); rejects out-of-domain `Digest` (`-12`) only for `SIGN` or `OAEP`, and out-of-domain `RsaOaepMgfDigest` (`-94`) only for `OAEP`.
+    - **AES / 3DES**: continues to reject out-of-domain `BlockMode` (`-7`) and `Padding` (`-10`), and returns `INVALID_TAG` (`-40`) for out-of-domain `Digest` / `RsaOaepMgfDigest` consistent with existing tag rejection.
+    - **HMAC**: continues to reject out-of-domain `Digest` (`-12`), and returns `INVALID_TAG` (`-40`) for out-of-domain `BlockMode` / `Padding` / `RsaOaepMgfDigest`.
+  - `begin_key_parameters_to_km` keeps strict AIDL union-variant rejection (for example, `Tag::BLOCK_MODE` with `Integer` still fails), skips out-of-domain or out-of-profile values for tags never consumed by `begin()` (`PURPOSE`, `ALGORITHM`, `EC_CURVE`, `ML_DSA_VARIANT`, `ORIGIN`), and defers out-of-domain operation enums to the TA. `upgradeKey` uses the same converter so `KEY_REQUIRES_UPGRADE` retries during `createOperation` are not blocked by forwarded `operation_parameters`. `generateKey`, `importKey`, `importWrappedKey`, and `setAdditionalAttestationInfo` keep their existing strict validation.
+  - Added unit tests covering the TA algorithm/purpose matrix, `KeyMintWrapper` EC/AES end-to-end behavior, and `ommega-injector` parcel preservation of out-of-domain `BlockMode(i32::MAX)` in `createOperation`.
+
+Upgrade: update A with the full package and reboot. B and Server do not need updating.
+
+Validation: PR #124 CI passed for A, B, both APKs, both Server builds and UI checks. On-device Android unit tests on OnePlus PJZ110 passed (`kmr_ta` 125/125, `keymint` targeted 30/30, `ommega_inject` targeted 2/2). Release hot-update validation on OnePlus PJZ110 confirmed `CustomMyKeymint Detector` reports `CustomMyKeymint not detected`, with `injector.log` and `keymint.log` showing both `SecurityLevel(1)` `CreateOperation` calls (gate and `BLOCK_MODE = 0x7FFFFFFF` vector) routed through Ommega and succeeding cleanly.
+
 ## 2.5.1 — 2026-12-03
 
 This release mainly changes A. B's module only picks up the shared WebUI assets and behaves the same. Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version. The bundled AProbe is unchanged.

@@ -1,3 +1,8 @@
+Ommega 2.5.2
+
+- 修复 begin() 提前强类型解码枚举导致的检测缺口：按密钥算法与操作模式延迟校验域外枚举（如 EC 签名忽略域外 BLOCK_MODE），同时保留 AES/3DES/RSA/HMAC 与畸形 union 的严格校验；upgradeKey 同步兼容。
+- A 请整包更新并重启；B 与 Server 无需更新。
+
 Ommega 2.5.1
 
 - 自动模式识别 DroidGuard 成对认证探针（unstable.<hash>.B<i64>），并为其沙箱进程 com.google.android.gms.unstable 兜底；主 GMS、GPay、Wallet、银行仍走支付兼容。
