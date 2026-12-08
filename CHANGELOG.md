@@ -10,6 +10,30 @@
 README 不再内嵌逐版本更新要点：发版时只更新版本号，并在这里追加条目。发布步骤见
 [RELEASING.md](RELEASING.md)。
 
+## 2.5.3 — 2026-12-08
+
+本版仅涉及 A 端。B 端、Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号，行为不变；随包 AProbe 未更新。
+
+### 设备属性视图改用 `pidfd` 挂载命名空间切换，修复 `/proc/<pid>/ns/mnt` ctime 漂移（[#125](https://github.com/Andrea-lyz/ommega/pull/125)）
+
+Linux procfs 在首次查找 `/proc/<pid>/ns/mnt` 时会实例化符号链接 inode 并写入 `i_ctime` 且驻留 dcache。此前 `cpu-mask` companion 在 `preAppSpecialize`、`postAppSpecialize` 以及 `namespaceExclusiveTo()` 中直接 `open`/`stat` `/proc/<pid>/ns/mnt`，导致目标应用在启动 preload 阶段检测 `/proc/self/ns/mnt` ctime 时出现负差值（触发 Duck Detector 挂载红卡），同时还会提前污染其他进程（含空闲 USAP 进程）的 `ns/mnt` ctime。
+
+- **Linux 5.8+ 优先走 `pidfd` 路径**：companion worker 提前持有自身 `/proc/thread-self/ns` 目录句柄，通过 `pidfd_open` + `setns(pidfd, CLONE_NEWNS)` 进入目标进程挂载命名空间，再经由 worker 自身目录句柄 `fstatat(ownNsDir, "mnt", ..., 0)` 读取命名空间 ID，全程不触碰目标进程及其他进程的 `/proc/<pid>/ns/mnt` 与 `/proc/<pid>/task/<tid>/ns/mnt`。
+- **提前记录父命名空间并防 TOCTOU**：在发送 `ScopeReply` 前（目标进程尚未 `unshare(CLONE_NEWNS)`）即通过 `pidfd` 记录 `preUnshareParent`，目标进程侧无需再打开 `/proc/thread-self/ns/mnt`；`namespaceExclusiveTo()` 检查完成后再次进入并复核命名空间 ID 一致性。
+- **旧内核与单进程回退**：在不支持 `pidfd` `setns` 的旧内核（< Linux 5.8）或单进程 `setns` 失败时，回退至 `/proc/<pid>/task/<tid>/ns/mnt`（独立 procfs dentry/inode），同样不实例化 `/proc/<pid>/ns/mnt`。
+- **协议与回归检查**：内部 companion 协议升级为 `MCPA`，`companion metadata reply` 日志增加 `ns=pidfd|task` 字段；`cpu-mask` 契约测试禁止再次引入 `/proc/%d/ns/mnt`、`/proc/%ld/ns/mnt` 与 `/proc/self/ns/mnt`。
+
+### 升级说明
+
+- A 端请整包更新并重启。
+- B 端与 Server 无需更新。
+
+### 验证情况
+
+- PR #125 CI 全部通过（A、B、两个 APK、两种 Server 构建与界面检查）。
+- `cpu-mask` 契约测试（3/3）及 `arm64-v8a` / `x86_64` NDK 零告警编译通过；编译产物不含 `/proc/%d/ns/mnt`、`/proc/%ld/ns/mnt` 或 `/proc/self/ns/mnt` 字面量。
+- A 端实机测试通过。
+
 ## 2.5.2 — 2026-12-05
 
 本版仅涉及 A 端。B 端、Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号，行为不变；随包 AProbe 未更新。

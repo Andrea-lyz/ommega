@@ -1,3 +1,8 @@
+Ommega 2.5.3
+
+- 修复启用设备属性视图后触发 Duck Detector 挂载红卡（/proc/self/ns/mnt ctime 负漂移）：cpu-mask companion 优先改用 pidfd + setns 切换并校验挂载命名空间，旧内核回退至 task 级路径，不再提前实例化目标进程与其他进程的 /proc/<pid>/ns/mnt。
+- A 请整包更新并重启；B 与 Server 无需更新。
+
 Ommega 2.5.2
 
 - 修复 begin() 提前强类型解码枚举导致的检测缺口：按密钥算法与操作模式延迟校验域外枚举（如 EC 签名忽略域外 BLOCK_MODE），同时保留 AES/3DES/RSA/HMAC 与畸形 union 的严格校验；upgradeKey 同步兼容。

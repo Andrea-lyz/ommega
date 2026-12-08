@@ -12,6 +12,21 @@ running Server and does not install the optional APKs.
 The README no longer embeds per-version notes: a release only bumps the version
 and appends an entry here. See [RELEASING.md](RELEASING.md) for the steps.
 
+## 2.5.3 — 2026-12-08
+
+This release only changes A. B, Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version and behave the same. The bundled AProbe is unchanged.
+
+- **Switch `cpu-mask` mount-namespace inspection and entry to `pidfd` `setns`, eliminating `/proc/<pid>/ns/mnt` ctime drift ([#125](https://github.com/Andrea-lyz/ommega/pull/125)).**
+  - Linux procfs instantiates the `/proc/<pid>/ns/mnt` symlink inode and pins its `i_ctime` in dcache on first lookup. Previously, `cpu-mask`'s root companion directly called `open`/`stat` on `/proc/<pid>/ns/mnt` during `preAppSpecialize`, `postAppSpecialize`, and `namespaceExclusiveTo()`, causing early startup mount checks (such as Duck Detector's FutileHide check) to observe a negative `/proc/self/ns/mnt` ctime delta and also prematurely stamping other processes (including idle USAP workers).
+  - On Linux 5.8+, the companion worker opens its own `/proc/thread-self/ns` directory handle and enters target and peer mount namespaces via `pidfd_open` + `setns(pidfd, CLONE_NEWNS)`, reading namespace IDs through `fstatat(ownNsDir, "mnt", ..., 0)` so neither `/proc/<pid>/ns/mnt` nor `/proc/<pid>/task/<tid>/ns/mnt` is touched on target or sibling processes.
+  - The companion captures `preUnshareParent` via `pidfd` before replying to `ScopeRequest` (removing both `/proc/thread-self/ns/mnt` opens from the target app process), and re-verifies the entered namespace ID after `namespaceExclusiveTo()` to close the TOCTOU window.
+  - On legacy kernels without `pidfd` `setns` support (< Linux 5.8) or if `setns` fails for an individual peer process, inspection falls back to `/proc/<pid>/task/<tid>/ns/mnt` (a distinct procfs dentry/inode) without instantiating `/proc/<pid>/ns/mnt`.
+  - Bumped the internal companion protocol to `MCPA`, added `ns=pidfd|task` to the `companion metadata reply` log line, and added contract assertions forbidding `/proc/%d/ns/mnt`, `/proc/%ld/ns/mnt`, and `/proc/self/ns/mnt` in `property_view.cpp`.
+
+Upgrade: update A with the full package and reboot. B and Server do not need updating.
+
+Validation: PR #125 CI passed for A, B, both APKs, both Server builds and UI checks. Local `cpu-mask` contract tests (3/3) and warning-free `arm64-v8a` / `x86_64` NDK builds passed, with no `/proc/%d/ns/mnt`, `/proc/%ld/ns/mnt`, or `/proc/self/ns/mnt` strings in the built binary. On-device validation passed.
+
 ## 2.5.2 — 2026-12-05
 
 This release only changes A. B, Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version and behave the same. The bundled AProbe is unchanged.
