@@ -62,6 +62,13 @@ class ProfileContract(unittest.TestCase):
         self.assertLess(view.index(detach_bp), view.index(bind_bp))
         self.assertIn("verifyBuildPropFiles()", view)
         self.assertRegex(view, r'"companion post-specialize shared status:[^"]* mode=%s"')
+        self.assertNotIn("/proc/%d/ns/mnt", view)
+        self.assertNotIn("/proc/%ld/ns/mnt", view)
+        self.assertNotIn("/proc/self/ns/mnt", view)
+        self.assertIn("supportsPidfdMountNamespace()", view)
+        self.assertIn("setns(targetProcess.get(), CLONE_NEWNS)", view)
+        self.assertIn("openTaskMountNamespace(", view)
+        self.assertIn("statTaskMountNamespace(", view)
         for prop_file in (
             "/system/build.prop",
             "/system_ext/etc/build.prop",
