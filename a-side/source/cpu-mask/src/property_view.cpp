@@ -36,10 +36,10 @@ namespace maskcpu {
 namespace {
 
 constexpr char kTag[] = "MaskCPU";
-constexpr uint32_t kProtocol = 0x4d435039;  // MCP9: scoped relay/local mode, pre IPC, post shared-memory coordination
+constexpr uint32_t kProtocol = 0x4d435041;  // MCPA: scoped relay/local mode, pidfd namespace entry, post shared-memory coordination
 
 struct ScopeRequest { uint32_t protocol; int32_t pid; uint32_t uid; char package[256]; };
-struct ScopeReply { uint32_t protocol; int32_t error; uint32_t debugLog; uint32_t mode; RuntimeProfile profile; };
+struct ScopeReply { uint32_t protocol; int32_t error; uint32_t debugLog; uint32_t mode; uint32_t usePidfdSetns; RuntimeProfile profile; };
 bool gAppDebugLogEnabled = false;
 bool gLocalHostAttestManufacturerLong = false;
 char gLocalHostAttestManufacturer[PROP_VALUE_MAX]{};
@@ -111,6 +111,11 @@ public:
     Fd& operator=(const Fd&) = delete;
     int get() const { return value_; }
     int release() { const int value = value_; value_ = -1; return value; }
+    void reset(int value = -1) {
+        if (value_ == value) return;
+        if (value_ >= 0) close(value_);
+        value_ = value;
+    }
 private:
     int value_;
 };
@@ -238,8 +243,66 @@ bool namespaceId(int descriptor, NamespaceId* id) {
     return true;
 }
 
+bool currentNamespaceId(int ownNsDir, NamespaceId* id) {
+    struct stat info{};
+    if (fstatat(ownNsDir, "mnt", &info, 0) != 0) return false;
+    *id = {static_cast<uint64_t>(info.st_dev), static_cast<uint64_t>(info.st_ino)};
+    return true;
+}
+
 bool sameNamespace(const NamespaceId& a, const NamespaceId& b) {
     return a.device == b.device && a.inode == b.inode;
+}
+
+bool supportsPidfdMountNamespace() {
+    Fd selfPid(static_cast<int>(syscall(__NR_pidfd_open, getpid(), 0)));
+    return selfPid.get() >= 0 && setns(selfPid.get(), CLONE_NEWNS) == 0;
+}
+
+// Legacy fallback (< Linux 5.8): open the thread-level procfs entry instead of
+// /proc/<pid>/ns/mnt so the process-level /proc/<pid>/ns/mnt symlink inode is
+// never instantiated prematurely in procfs dcache.
+int openTaskMountNamespace(pid_t pid) {
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/ns/mnt", pid, pid);
+    return open(path, O_RDONLY | O_CLOEXEC);
+}
+
+bool statTaskMountNamespace(int procFd, long pid, NamespaceId* outId) {
+    char path[96];
+    snprintf(path, sizeof(path), "%ld/task/%ld/ns/mnt", pid, pid);
+    struct stat info{};
+    if (fstatat(procFd, path, &info, 0) == 0) {
+        *outId = {static_cast<uint64_t>(info.st_dev), static_cast<uint64_t>(info.st_ino)};
+        return true;
+    }
+    if (errno != ENOENT) return false;
+    snprintf(path, sizeof(path), "%ld/task", pid);
+    Fd taskDirFd(openat(procFd, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (taskDirFd.get() < 0) return false;
+    DIR* tasks = fdopendir(taskDirFd.get());
+    if (!tasks) return false;
+    taskDirFd.release();
+    bool found = false;
+    int lastError = ENOENT;
+    while (dirent* taskEntry = readdir(tasks)) {
+        char* end = nullptr;
+        const long tid = strtol(taskEntry->d_name, &end, 10);
+        if (end == taskEntry->d_name || *end != '\0' || tid <= 0 || tid == pid) continue;
+        snprintf(path, sizeof(path), "%ld/ns/mnt", tid);
+        if (fstatat(dirfd(tasks), path, &info, 0) == 0) {
+            *outId = {static_cast<uint64_t>(info.st_dev), static_cast<uint64_t>(info.st_ino)};
+            found = true;
+            break;
+        }
+        if (errno != ENOENT && errno != ESRCH) {
+            lastError = errno;
+            break;
+        }
+    }
+    closedir(tasks);
+    if (!found) errno = lastError;
+    return found;
 }
 
 bool targetUidInstalled(uint32_t uid) {
@@ -265,28 +328,73 @@ bool targetUidInstalled(uint32_t uid) {
 }
 
 // Check before entering the namespace: no other process may be affected.
-bool namespaceExclusiveTo(pid_t target, const NamespaceId& targetNamespace) {
+// Inspects other processes via pidfd setns + worker's own ns dir (or task-level
+// procfs fallback on legacy kernels) so /proc/<pid>/ns/mnt is never touched on
+// other processes (including idle USAP workers).
+bool namespaceExclusiveTo(pid_t target, const NamespaceId& targetNamespace,
+                          int ownNsDir, int ownNamespace, bool usePidfdSetns) {
     DIR* processes = opendir("/proc");
     if (!processes) return false;
+    const int procFd = dirfd(processes);
+    if (procFd < 0) {
+        const int error = errno;
+        closedir(processes);
+        errno = error;
+        return false;
+    }
+    const long selfPid = static_cast<long>(getpid());
     bool exclusive = true;
+    bool switched = false;
+    int failure = 0;
     while (dirent* entry = readdir(processes)) {
         char* end = nullptr;
         const long pid = strtol(entry->d_name, &end, 10);
-        if (end == entry->d_name || *end != '\0' || pid <= 0 || pid == target) continue;
-        char path[80];
-        snprintf(path, sizeof(path), "/proc/%ld/ns/mnt", pid);
-        struct stat info{};
-        if (stat(path, &info) == 0) {
-            const NamespaceId other{static_cast<uint64_t>(info.st_dev),
-                                    static_cast<uint64_t>(info.st_ino)};
-            if (sameNamespace(other, targetNamespace)) { exclusive = false; break; }
-        } else if (errno != ENOENT && errno != ESRCH) {
+        if (end == entry->d_name || *end != '\0' || pid <= 0 || pid == target || pid == selfPid) continue;
+        NamespaceId other{};
+        bool resolved = false;
+        if (usePidfdSetns && ownNsDir >= 0) {
+            Fd otherProcess(static_cast<int>(syscall(__NR_pidfd_open, static_cast<pid_t>(pid), 0)));
+            if (otherProcess.get() < 0) {
+                if (errno == ENOENT || errno == ESRCH) continue;
+                failure = errno;
+                exclusive = false;
+                break;
+            }
+            if (setns(otherProcess.get(), CLONE_NEWNS) == 0) {
+                switched = true;
+                if (!currentNamespaceId(ownNsDir, &other)) {
+                    failure = errno;
+                    exclusive = false;
+                    break;
+                }
+                resolved = true;
+            } else if (errno == ENOENT || errno == ESRCH) {
+                continue;
+            }
+        }
+        if (!resolved) {
+            if (statTaskMountNamespace(procFd, pid, &other)) {
+                resolved = true;
+            } else if (errno == ENOENT || errno == ESRCH) {
+                continue;
+            } else {
+                failure = errno;
+                exclusive = false;
+                break;
+            }
+        }
+        if (resolved && sameNamespace(other, targetNamespace)) {
+            failure = EBUSY;
             exclusive = false;
             break;
         }
     }
     closedir(processes);
-    if (!exclusive) errno = EBUSY;
+    if (switched && setns(ownNamespace, CLONE_NEWNS) != 0) {
+        if (!failure) failure = errno;
+        exclusive = false;
+    }
+    if (!exclusive) errno = failure ? failure : EBUSY;
     return exclusive;
 }
 
@@ -727,6 +835,30 @@ void companionWork(int socket) {
         if (!scopeReply.error && !targetUidInstalled(scope.uid)) scopeReply.error = EPERM;
         if (!scopeReply.error) scopeReply.debugLog = readDebugLoggingSwitch() ? 1u : 0u;
     }
+    Fd ownNsDir;
+    Fd ownNamespace;
+    Fd targetProcess;
+    NamespaceId preUnshareParent{};
+    bool usePidfdSetns = false;
+    if (!scopeReply.error) {
+        ownNsDir.reset(open("/proc/thread-self/ns", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        ownNamespace.reset(ownNsDir.get() >= 0
+            ? openat(ownNsDir.get(), "mnt", O_RDONLY | O_CLOEXEC)
+            : open("/proc/thread-self/ns/mnt", O_RDONLY | O_CLOEXEC));
+        targetProcess.reset(static_cast<int>(syscall(__NR_pidfd_open, scope.pid, 0)));
+        if (ownNsDir.get() >= 0 && ownNamespace.get() >= 0 && targetProcess.get() >= 0 &&
+            supportsPidfdMountNamespace()) {
+            if (setns(targetProcess.get(), CLONE_NEWNS) == 0) {
+                const bool captured = currentNamespaceId(ownNsDir.get(), &preUnshareParent);
+                if (setns(ownNamespace.get(), CLONE_NEWNS) != 0) {
+                    scopeReply.error = errno ? errno : EIO;
+                } else if (captured) {
+                    usePidfdSetns = true;
+                    scopeReply.usePidfdSetns = 1u;
+                }
+            }
+        }
+    }
     if (!sendPacket(socket, &scopeReply, sizeof(scopeReply), nullptr, 0) || scopeReply.error) return;
     kRuntimeProfile = scopeReply.profile;
     kViewMode = static_cast<ViewMode>(scopeReply.mode);
@@ -741,21 +873,24 @@ void companionWork(int socket) {
         for (size_t i = 0; i < incomingCount; ++i) close(incoming[i]);
         return;
     }
-    if (incomingCount != 2) {
+    const size_t expectedIncoming = usePidfdSetns ? 1 : 2;
+    if (incomingCount != expectedIncoming) {
         for (size_t i = 0; i < incomingCount; ++i) close(incoming[i]);
         reply.error = EPROTO;
         sendPacket(socket, &reply, sizeof(reply), nullptr, 0);
         return;
     }
-    Fd targetNamespace(incoming[0]);
-    Fd stateFd(incoming[1]);
+    Fd targetNamespace(usePidfdSetns ? -1 : incoming[0]);
+    Fd stateFd(usePidfdSetns ? incoming[0] : incoming[1]);
     StatusPage shared(stateFd.get());
     if (!shared.get() || shared.get()->protocol != kProtocol) {
         reply.error = EPROTO;
         sendPacket(socket, &reply, sizeof(reply), nullptr, 0);
         return;
     }
-    Fd targetProcess(static_cast<int>(syscall(__NR_pidfd_open, request.pid, 0)));
+    if (targetProcess.get() < 0) {
+        targetProcess.reset(static_cast<int>(syscall(__NR_pidfd_open, request.pid, 0)));
+    }
     int snapshots[kMaxAreas];
     char temporary[kMaxAreas][128]{};
     for (int& descriptor : snapshots) descriptor = -1;
@@ -768,23 +903,39 @@ void companionWork(int socket) {
     Plan& plan = *allocatedPlan;
     size_t mounted = 0;
     bool entered = false;
-    Fd ownNamespace(open("/proc/thread-self/ns/mnt", O_RDONLY | O_CLOEXEC));
+    const NamespaceId parentNamespace = usePidfdSetns ? preUnshareParent : request.parentNamespace;
     do {
         if (getuid() != 0 || request.protocol != kProtocol || request.pid <= 1 ||
             credentials.pid != request.pid || credentials.uid != 0 ||
             request.pid != scope.pid || request.uid != scope.uid ||
             !targetUidInstalled(request.uid)) { reply.error = EPERM; break; }
         if (targetProcess.get() < 0) { reply.error = errno ? errno : ESRCH; break; }
-        NamespaceId targetId{}, ownId{}, actualId{};
-        char namespacePath[80];
-        snprintf(namespacePath, sizeof(namespacePath), "/proc/%d/ns/mnt", request.pid);
-        Fd actualNamespace(open(namespacePath, O_RDONLY | O_CLOEXEC));
-        if (!namespaceId(targetNamespace.get(), &targetId) ||
-            !namespaceId(ownNamespace.get(), &ownId) ||
-            !namespaceId(actualNamespace.get(), &actualId)) { reply.error = errno; break; }
-        if (sameNamespace(targetId, request.parentNamespace) || sameNamespace(targetId, ownId) ||
-            !sameNamespace(targetId, actualId)) { reply.error = EPERM; break; }
-        if (!namespaceExclusiveTo(request.pid, targetId)) { reply.error = errno; break; }
+        if (ownNamespace.get() < 0) { reply.error = errno ? errno : EIO; break; }
+        NamespaceId targetId{}, ownId{};
+        if (!namespaceId(ownNamespace.get(), &ownId)) { reply.error = errno; break; }
+        pollfd lifetime{targetProcess.get(), POLLIN, 0};
+        if (usePidfdSetns) {
+            const int alive = poll(&lifetime, 1, 0);
+            if (alive < 0) { reply.error = errno; break; }
+            if (alive != 0) { reply.error = ESRCH; break; }
+            if (setns(targetProcess.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
+            entered = true;
+            if (!currentNamespaceId(ownNsDir.get(), &targetId)) { reply.error = errno; break; }
+            if (setns(ownNamespace.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
+            entered = false;
+            if (sameNamespace(targetId, parentNamespace) || sameNamespace(targetId, ownId)) {
+                reply.error = EPERM; break;
+            }
+        } else {
+            NamespaceId actualId{};
+            Fd actualNamespace(openTaskMountNamespace(request.pid));
+            if (!namespaceId(targetNamespace.get(), &targetId) ||
+                !namespaceId(actualNamespace.get(), &actualId)) { reply.error = errno; break; }
+            if (sameNamespace(targetId, parentNamespace) || sameNamespace(targetId, ownId) ||
+                !sameNamespace(targetId, actualId)) { reply.error = EPERM; break; }
+        }
+        if (!namespaceExclusiveTo(request.pid, targetId, ownNsDir.get(),
+                                  ownNamespace.get(), usePidfdSetns)) { reply.error = errno; break; }
         if (__system_property_foreach(enumerateForPlan, &plan) != 0) {
             reply.error = EIO; break;
         }
@@ -820,8 +971,20 @@ void companionWork(int socket) {
             reply.areas[i] = plan.areas[i].file;
         }
         if (reply.error) break;
-        if (setns(targetNamespace.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
-        entered = true;
+        if (usePidfdSetns) {
+            const int alive = poll(&lifetime, 1, 0);
+            if (alive < 0) { reply.error = errno; break; }
+            if (alive != 0) { reply.error = ESRCH; break; }
+            if (setns(targetProcess.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
+            entered = true;
+            NamespaceId enteredId{};
+            if (!currentNamespaceId(ownNsDir.get(), &enteredId) || !sameNamespace(enteredId, targetId)) {
+                reply.error = EPERM; break;
+            }
+        } else {
+            if (setns(targetNamespace.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
+            entered = true;
+        }
         // Detach propagation on /dev (and any property submount) with
         // non-recursive MS_SLAVE so bind mounts stay local without stripping
         // master peer-group tags from /dev or unrelated /dev/* submounts.
@@ -858,8 +1021,9 @@ void companionWork(int socket) {
     // metadata only; let zygote open its own O_RDONLY descriptors after receiving it.
     const bool delivered = sendPacket(socket, &reply, sizeof(reply), nullptr, 0);
     __android_log_print(delivered ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
-                        "companion metadata reply: sent=%s areas=%u patches=%u reply_fds=0 status=%d mode=%s",
+                        "companion metadata reply: sent=%s areas=%u patches=%u reply_fds=0 status=%d ns=%s mode=%s",
                         delivered ? "yes" : "no", reply.count, reply.patches, reply.error,
+                        usePidfdSetns ? "pidfd" : "task",
                         kViewMode == ViewMode::LocalManufacturer ? "local" : "relay");
     if (!delivered && !reply.error && entered) {
         while (mounted > 0) umount2(plan.areas[--mounted].file.path, MNT_DETACH);
@@ -884,19 +1048,37 @@ void companionWork(int socket) {
             if (alive < 0) { reply.error = errno; break; }
             if (alive != 0) { reply.error = ESRCH; break; }
             if (!processHasUid(request.pid, static_cast<uid_t>(request.uid))) { reply.error = errno; break; }
-            char path[80];
-            snprintf(path, sizeof(path), "/proc/%d/ns/mnt", request.pid);
-            Fd finalNamespace(open(path, O_RDONLY | O_CLOEXEC));
             NamespaceId finalId{}, ownId{};
-            if (!namespaceId(finalNamespace.get(), &finalId) ||
-                !namespaceId(ownNamespace.get(), &ownId)) { reply.error = errno; break; }
-            if (sameNamespace(finalId, ownId) || sameNamespace(finalId, request.parentNamespace)) {
-                reply.error = EPERM; break;
+            if (!namespaceId(ownNamespace.get(), &ownId)) { reply.error = errno; break; }
+            if (usePidfdSetns) {
+                if (setns(targetProcess.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
+                entered = true;
+                if (!currentNamespaceId(ownNsDir.get(), &finalId)) { reply.error = errno; break; }
+                if (setns(ownNamespace.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
+                entered = false;
+                if (sameNamespace(finalId, ownId) || sameNamespace(finalId, parentNamespace)) {
+                    reply.error = EPERM; break;
+                }
+                if (!namespaceExclusiveTo(request.pid, finalId, ownNsDir.get(),
+                                          ownNamespace.get(), usePidfdSetns)) { reply.error = errno; break; }
+                if (poll(&lifetime, 1, 0) != 0) { reply.error = ESRCH; break; }
+                if (setns(targetProcess.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
+                entered = true;
+                NamespaceId enteredFinalId{};
+                if (!currentNamespaceId(ownNsDir.get(), &enteredFinalId) ||
+                    !sameNamespace(enteredFinalId, finalId)) { reply.error = EPERM; break; }
+            } else {
+                Fd finalNamespace(openTaskMountNamespace(request.pid));
+                if (!namespaceId(finalNamespace.get(), &finalId)) { reply.error = errno; break; }
+                if (sameNamespace(finalId, ownId) || sameNamespace(finalId, parentNamespace)) {
+                    reply.error = EPERM; break;
+                }
+                if (!namespaceExclusiveTo(request.pid, finalId, ownNsDir.get(),
+                                          ownNamespace.get(), false)) { reply.error = errno; break; }
+                if (poll(&lifetime, 1, 0) != 0) { reply.error = ESRCH; break; }
+                if (setns(finalNamespace.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
+                entered = true;
             }
-            if (!namespaceExclusiveTo(request.pid, finalId)) { reply.error = errno; break; }
-            if (poll(&lifetime, 1, 0) != 0) { reply.error = ESRCH; break; }
-            if (setns(finalNamespace.get(), CLONE_NEWNS) != 0) { reply.error = errno; break; }
-            entered = true;
             if (detachPropertyMountPropagation(reply.areas, reply.count) != 0) {
                 reply.error = errno; break;
             }
@@ -1130,7 +1312,7 @@ bool preparePropertyView(zygisk::Api* api, int targetUid, const char* package, v
     const bool scopeReceived = receivePacket(socket.get(), &scopeReply, sizeof(scopeReply), unused, &unusedCount);
     for (size_t i = 0; i < unusedCount; ++i) close(unused[i]);
     if (!scopeReceived || unusedCount || scopeReply.protocol != kProtocol || scopeReply.error ||
-        scopeReply.debugLog > 1 ||
+        scopeReply.debugLog > 1 || scopeReply.usePidfdSetns > 1 ||
         (scopeReply.mode != static_cast<uint32_t>(ViewMode::RelayFull) &&
          scopeReply.mode != static_cast<uint32_t>(ViewMode::LocalManufacturer))) return false;
     kRuntimeProfile = scopeReply.profile;
@@ -1162,24 +1344,36 @@ bool preparePropertyView(zygisk::Api* api, int targetUid, const char* package, v
         return false;
     }
     status.get()->protocol = kProtocol;
-    Fd parentNamespace(open("/proc/thread-self/ns/mnt", O_RDONLY | O_CLOEXEC));
     Request request{};
     request.protocol = kProtocol;
     request.pid = getpid();
     request.uid = targetUid;
-    if (!namespaceId(parentNamespace.get(), &request.parentNamespace) || unshare(CLONE_NEWNS) != 0) {
-        MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag, "private namespace failed: %s", strerror(errno));
-        return false;
-    }
-    Fd targetNamespace(open("/proc/thread-self/ns/mnt", O_RDONLY | O_CLOEXEC));
-    if (targetNamespace.get() < 0) {
-        MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag, "target namespace open failed: %s", strerror(errno));
-        return false;
-    }
-    const int requestFds[] = {targetNamespace.get(), stateFd.get()};
-    if (!sendPacket(socket.get(), &request, sizeof(request), requestFds, 2, true)) {
-        MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag, "companion request failed: %s", strerror(errno));
-        return false;
+    if (scopeReply.usePidfdSetns == 1) {
+        if (unshare(CLONE_NEWNS) != 0) {
+            MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag, "private namespace failed: %s", strerror(errno));
+            return false;
+        }
+        const int requestFds[] = {stateFd.get()};
+        if (!sendPacket(socket.get(), &request, sizeof(request), requestFds, 1, true)) {
+            MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag, "companion request failed: %s", strerror(errno));
+            return false;
+        }
+    } else {
+        Fd parentNamespace(open("/proc/thread-self/ns/mnt", O_RDONLY | O_CLOEXEC));
+        if (!namespaceId(parentNamespace.get(), &request.parentNamespace) || unshare(CLONE_NEWNS) != 0) {
+            MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag, "private namespace failed: %s", strerror(errno));
+            return false;
+        }
+        Fd targetNamespace(open("/proc/thread-self/ns/mnt", O_RDONLY | O_CLOEXEC));
+        if (targetNamespace.get() < 0) {
+            MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag, "target namespace open failed: %s", strerror(errno));
+            return false;
+        }
+        const int requestFds[] = {targetNamespace.get(), stateFd.get()};
+        if (!sendPacket(socket.get(), &request, sizeof(request), requestFds, 2, true)) {
+            MASKCPU_APP_LOG(ANDROID_LOG_ERROR, kTag, "companion request failed: %s", strerror(errno));
+            return false;
+        }
     }
     Reply reply{};
     int snapshots[kMaxAreas];
