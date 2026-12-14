@@ -1,3 +1,9 @@
+Ommega 2.5.5
+
+- A 加固：作用域调用方的畸形 Parcel 不再落到系统 keystore2；isolated 委托可在 hidepid 下核对被授权方；generateKey/importKey 按算法校验枚举；守护进程常态轮询开销降低。
+- A/B WebUI 新增「精简」与「液态玻璃」两种界面风格（设置 → 界面风格），底栏切页更流畅，输入法弹出时底栏不再跟随移动。
+- A 请整包更新并重启；B 仅 WebUI 变化，可按需更新；Server 无需更新。
+
 Ommega 2.5.3
 
 - 修复启用设备属性视图后触发 Duck Detector 挂载红卡（/proc/self/ns/mnt ctime 负漂移）：cpu-mask companion 优先改用 pidfd + setns 切换并校验挂载命名空间，旧内核回退至 task 级路径，不再提前实例化目标进程与其他进程的 /proc/<pid>/ns/mnt。

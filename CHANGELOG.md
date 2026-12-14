@@ -10,6 +10,38 @@
 README 不再内嵌逐版本更新要点：发版时只更新版本号，并在这里追加条目。发布步骤见
 [RELEASING.md](RELEASING.md)。
 
+## 2.5.5 — 2026-12-14
+
+本版涉及 A 端（原生与 WebUI）和 B 端 WebUI。B 端服务、Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号，行为不变；随包 AProbe 未更新。
+
+### A 端加固与守护进程开销（[#126](https://github.com/Andrea-lyz/ommega/pull/126)）
+
+- **作用域调用方的畸形 Parcel 不再落到系统 `keystore2`**：对已知的 `IKeystoreService`、`IKeystoreSecurityLevel` 与 Ommega 接管的 `IKeystoreOperation` 事务，解析失败时阻断系统 `keystore2`，并返回与 AOSP 一致的 Binder 错误（`EX_NULL_POINTER` 或原始 `status_t`）。委托给 isolated 进程的作用域在解析前判定，同样失败即拒；未纳入作用域的调用方与未知事务码保持透传。
+- **isolated 委托的 `/proc` 查询与 `grant()` 边界**：注入器识别 `isolated_*`（如 `isolated_compute_app`）与 `app_zygote` 域（仍以 isolated UID 为前提）；`keymint` 补充组加入 `AID_READPROC`（3009），`sepolicy.rule` 为 `keystore` 增加对 `isolated_app_all` 与 `app_zygote` 的 `/proc` 读取规则，使 `hidepid=2,gid=3009` 下也能核对 isolated 被授权方。读不到其 `/proc` 时，`grant()` 按 AOSP 语义照常成功、记为无作用域并输出警告，委托作用域仍失败即拒。
+- **`generateKey` / `importKey` 按算法校验枚举**：与 2.5.2 的 `begin()` 一致，与所声明算法和用途无关的标签上的域外枚举整数被忽略；畸形 union、无效的 `ALGORITHM` / `PURPOSE` 以及相关标签上的域外值仍严格拒绝。
+- **降低守护进程常态轮询开销**：`daemon` 启动稳定后轮询间隔由 2 秒放宽到 5 秒；`daemon-injector` 缓存注入器与已注入 PID，常态检查改用 shell 内建（`kill -0`、读取 `/proc/$pid/comm`），不再每次拉起 `pidof` / `awk` / `grep` / `chmod` / `chcon` / `date`，间隔放宽到 10 秒；`soterta.sh` 新增每 3 秒一次的轻量检查，完整收敛检查改为 30 秒心跳。
+
+### A / B 端 WebUI：精简与液态玻璃双风格（[#127](https://github.com/Andrea-lyz/ommega/pull/127)）
+
+- 「设置 → 界面风格」提供两种风格：默认「精简」不启用 WebGL、SVG 折射与背景模糊；「液态玻璃」使用 WebGL2，支持自动降级、减少透明度与减少动态效果。切换无需重载页面，并记住选择。
+- 统一概览状态图标、底栏、搜索、菜单、开关、设置弹窗与二级页面；原有页面、表单、返回与焦点逻辑不变。全局作用域保存并回读后立即更新应用行标签。
+- 底栏切页新增与底栏镜头同参数的页面过渡；设备读取、组件挂载与地址栏更新顺延到动效结束。点按底栏不再转移焦点，设置行图标与设置搜索框跨页面复用，应用列表屏外行不再运行加载动画。A 端实机每次切页丢帧由约 13.4 帧降至约 7.5 帧，超过 20 ms 的长帧由 3.3 个降至 1.9 个。
+- 输入法弹出时底栏留在原位由键盘遮挡，不再随键盘移动。
+- 「最近请求异常」的清除改为卡片内的胶囊按钮；应用图标恢复彩色。
+- 界面资源随两个模块各自离线分发，不联网加载。
+
+### 升级说明
+
+- A 端请整包更新并重启。
+- B 端只有 WebUI 变化，服务行为不变；不急于使用新界面可暂不更新。
+- Server 无需更新。
+
+### 验证情况
+
+- PR #126、#127 CI 全部通过（A、B、两个 APK、两种 Server 构建与界面检查）。
+- #126：`cargo fmt`、`clippy`（`-D warnings`）通过；作用域阻断、委托作用域、密钥创建枚举与补充组等单元测试在 A 端实机（Android 17）运行通过；A 端热更新后确认 `keymint` 补充组为 `3003 3009`、`keystore2` 注入正常、无 AVC 拒绝，守护进程与 `soterta-svc` 运行正常。
+- #127：双端资源一致性检查与 `editions` 冒烟测试通过；A 端 Android 17 / WebView 158 实机验证底栏切页、输入法、搜索、弹窗返回与两种风格切换。未在 B 端设备上部署或测试 WebUI。
+
 ## 2.5.3 — 2026-12-08
 
 本版仅涉及 A 端。B 端、Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号，行为不变；随包 AProbe 未更新。

@@ -12,6 +12,27 @@ running Server and does not install the optional APKs.
 The README no longer embeds per-version notes: a release only bumps the version
 and appends an entry here. See [RELEASING.md](RELEASING.md) for the steps.
 
+## 2.5.5 — 2026-12-14
+
+This release changes A (native and WebUI) and the B WebUI. B services, Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version and behave the same. The bundled AProbe is unchanged.
+
+- **A hardening and lower daemon overhead ([#126](https://github.com/Andrea-lyz/ommega/pull/126)).**
+  - For scoped callers, malformed Parcels on known `IKeystoreService`, `IKeystoreSecurityLevel` and Ommega-routed `IKeystoreOperation` transactions now block System `keystore2` and return the AOSP-equivalent Binder error (`EX_NULL_POINTER` or a raw `status_t`) instead of falling through. Delegated isolated-caller scope is evaluated before parsing and fails closed the same way; unscoped callers and unknown transaction codes still pass through.
+  - The injector recognizes `isolated_*` (for example `isolated_compute_app`) and `app_zygote` domains (still gated on an isolated UID). `keymint` gains `AID_READPROC` (3009) as a supplementary group and `sepolicy.rule` lets `keystore` read `/proc` of `isolated_app_all` and `app_zygote`, so isolated grantees can be inspected under `hidepid=2,gid=3009`. When their `/proc` still cannot be read, `grant()` keeps AOSP semantics: it succeeds with no scope and logs a warning, while delegated scope stays fail-closed.
+  - `generateKey` / `importKey` validate enums per algorithm, as `begin()` does since 2.5.2: out-of-domain enum integers on tags irrelevant to the declared algorithm and purpose are ignored, while malformed unions, invalid `ALGORITHM` / `PURPOSE`, and out-of-domain values on relevant tags are still rejected.
+  - `daemon` backs off its steady-state poll from 2 s to 5 s once boot settles. `daemon-injector` caches the injector and injected PID, checks with shell builtins (`kill -0`, reading `/proc/$pid/comm`) instead of spawning `pidof` / `awk` / `grep` / `chmod` / `chcon` / `date`, and backs off to 10 s. `soterta.sh` adds a lightweight check every 3 s with a full converge every 30 s.
+- **A / B WebUI: Simple and Liquid Glass styles ([#127](https://github.com/Andrea-lyz/ommega/pull/127)).**
+  - Settings → Interface style offers the default Simple style (no WebGL, SVG refraction or backdrop blur) and Liquid Glass (WebGL2, with fallback, reduced transparency and reduced motion). Switching needs no reload and is remembered.
+  - The overview status emblem, dock, search, menus, switches, settings sheets and sub-pages are unified; existing pages, forms, back navigation and focus handling are unchanged. App rows update their scope label as soon as the global scope is saved and read back.
+  - Dock page switches gain a transition that uses the dock lens's spring; device reads, control mounting and URL updates wait for the motion to end. Tapping the dock no longer moves focus, settings row icons and the settings search persist across pages, and off-screen app rows no longer run loading animations. On the A test device, dropped frames per page switch fell from about 13.4 to about 7.5, and frames over 20 ms from 3.3 to 1.9.
+  - While the keyboard is up, the dock stays in place behind it instead of moving with it.
+  - The Clear action under Recent request failures is a capsule inside the card, and app icons are shown in color again.
+  - UI assets ship offline inside each module.
+
+Upgrade: update A with the full package and reboot. B only changes its WebUI and its services behave the same; you can skip updating B until you want the new interface. Server does not need updating.
+
+Validation: CI passed for PRs #126 and #127 (A, B, both APKs, both Server builds and UI checks). For #126, `cargo fmt` and `clippy` (`-D warnings`) passed, the scope-blocking, delegated-scope, key-creation enum and supplementary-group unit tests ran on the A device (Android 17), and a hot update on A confirmed `keymint` groups `3003 3009`, a healthy `keystore2` injection, no AVC denials, and running daemons and `soterta-svc`. For #127, the cross-module asset checks and the editions smoke test passed, and the dock, keyboard, search, sheet return and style switching were verified on A (Android 17 / WebView 158). The WebUI was not deployed or tested on a B device.
+
 ## 2.5.3 — 2026-12-08
 
 This release only changes A. B, Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version and behave the same. The bundled AProbe is unchanged.
