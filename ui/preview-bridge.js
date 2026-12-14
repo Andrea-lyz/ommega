@@ -125,6 +125,7 @@ window.ksu = {
     }
     else if (command.includes('ommega_status_config=')) stdout='url: https://relay.example.com:8443\ndevice_id: dedicated-b\nremote: true\ntls_insecure: false\n';
     else if (command.includes('ommega_status_url=')) stdout=JSON.stringify(window.__OM_B_STATUS__ || {status:'ok',online_b_devices:[{device_id:'dedicated-b',battery_percent:76,battery_charging:true,battery_updated_at_ms:Date.now()}]});
+    else if (command === 'command -v curl 2>/dev/null') stdout = '/system/bin/curl';
     else if (command.includes('[HEALTH]')) stdout = '\n[HEALTH]\n'+(window.__OM_HEALTH__ || JSON.stringify({last_ok_unix:now-120,last_error_unix:now-3600,last_status:500,last_kind:'error',last_message:JSON.stringify({error:'all fulfilment layers failed for device op11-b: no key for alias ommega-remote-c83964f4bf8534c1 (call attest first)'}),last_verdict:'ok'}))+'\n[SOTER]\n'+JSON.stringify({enabled:1,running:1,ledger:1,updated:now})+'\n[VERSION]\nversion=1.8.0-preview\n[DAEMON]\n1924\n[PROFILE]\n'+JSON.stringify({profile:cpuProfile,last_b_latency_ms:100})+'\n[REMOTE_DEVICE]\ndedicated-b\n[TARGET]\npresent\ncom.example.wallet\ncom.example.checker\n[END]\n';
     else if (command.includes('PIDS=')) stdout = 'PIDS=14680\nSPL=2026-08-01\nOS=16\nVERSION=2.0.0-preview\n';
     else if (command.includes('payload=$(base64')) stdout = window.__OM_FIXTURE__.digest+'\n'+window.__OM_FIXTURE__.raw+'\n';
@@ -137,6 +138,11 @@ window.ksu = {
       ? '1.8.0-preview\n'
       : 'name=Ommega\nversion=1.8.0-preview\nversionCode=28\n';
     else if (command.includes('getprop')) stdout = '17\n';
+    if (typeof stdout === 'string' && stdout.trimStart().startsWith('[HEALTH]')) {
+      // Both browser fixtures must satisfy the complete section contract of the packaged UI.
+      stdout = window.previewSummary?.(stdout) ?? stdout.replace('\n[TARGET]\n',
+        '\n[MODE]\nremote: true\nurl: https://relay.example.invalid\ndevice_id: dedicated-b\n[REMOTE]\n[KEYBOX_TEE]\n[KEYBOX_STRONGBOX]\n[ACTIVITY]\n[TARGET]\n');
+    }
     setTimeout(()=>window[callback]?.(errno,stdout,errno?'Preview is read only':''),20);
   },
   listPackages: type => JSON.stringify(apps.filter(app=>type==='user'?!app.isSystem:type==='system'?app.isSystem:true).map(app=>app.packageName)),

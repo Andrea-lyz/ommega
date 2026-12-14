@@ -8,7 +8,7 @@ if (args.some(arg => arg !== '--check' && !/^--side=(a|b|all)$/.test(arg))) thro
 const check = args.includes('--check');
 const selectedSide = args.find(arg => arg.startsWith('--side='))?.slice(7) || 'all';
 const sides = selectedSide === 'all' ? ['a', 'b'] : [selectedSide];
-for (const side of sides) for (const name of ['ui-kit.js', 'modern.css', 'material-you.css', 'icons.js']) {
+for (const side of sides) for (const name of ['ui-kit.js', 'modern.css', 'material-you.css', 'icons.js', 'editions.js', 'editions.css']) {
   const source = Buffer.from((await readFile(new URL(`ui/shared/${name}`, root), 'utf8')).replaceAll('\r\n', '\n'));
   const destination = new URL(`${side}-side/source/template/webroot/${name}`, root);
   if (check) {
@@ -17,9 +17,6 @@ for (const side of sides) for (const name of ['ui-kit.js', 'modern.css', 'materi
   } else await writeFile(destination, source);
 }
 console.log(`Shared UI assets ${check ? 'verified' : 'copied'}: ${sides.join(', ')}.`);
-if (!sides.includes('a')) process.exit(0);
-const indexPath = new URL('a-side/source/template/webroot/index.html', root);
-const original = await readFile(indexPath, 'utf8');
 // Set the legacy translation preference before its deferred bundle starts.
 // Asset versions come from file content so a WebView cache refreshes on every
 // build, matching the values scripts/webui-patch.py writes into the bundle tag.
@@ -33,6 +30,24 @@ const versionOf = async relative => {
   if (bytes.includes('\r\n')) throw new Error(`Use LF line endings before hashing ${relative}`);
   return createHash('sha256').update(bytes).digest('hex').slice(0, 10);
 };
+async function withEditions(html,side) {
+  const root = `${side}-side/source/template/webroot/`;
+  const css = await versionOf(root+'editions.css');
+  const js = await versionOf(root+'editions.js');
+  return html.replace(/<!--ommega-editions-->[\s\S]*?<!--\/ommega-editions-->/g,'')
+    .replace('</head>',`<!--ommega-editions--><link id="om-editions-css" rel="stylesheet" href="./editions.css?v=${css}"><!--/ommega-editions--></head>`)
+    .replace('</body>',`<!--ommega-editions--><script type="module" src="./editions.js?v=${js}"></script><!--/ommega-editions--></body>`);
+}
+if (sides.includes('b')) {
+  const page = new URL('b-side/source/template/webroot/index.html', root);
+  const source = await readFile(page,'utf8');
+  const built = await withEditions(source,'b');
+  if (check && built !== source) throw Error('B WebUI shell is stale. Run node ui/build.mjs --side=b');
+  if (!check) await writeFile(page,built);
+}
+if (!sides.includes('a')) process.exit(0);
+const indexPath = new URL('a-side/source/template/webroot/index.html', root);
+const original = await readFile(indexPath, 'utf8');
 const assetVersion = await versionOf('a-side/source/template/webroot/modern.js');
 const cssVersions = {
   'modern.css': await versionOf('a-side/source/template/webroot/modern.css'),
@@ -74,6 +89,7 @@ clean = clean.replace(/<!--ommega-app-search-->[\s\S]*?<!--\/ommega-app-search--
 let integrated = clean.replace('</head>', integration + '</head>')
   .replace(/<body\b[^>]*>/, match => match + search)
   .replace('</body>', legacySettings + '</body>');
+integrated = await withEditions(integrated,'a');
 // Hash every real local shell resource, including vendor CSS and the bundle.
 // --check compares only; neither missing files nor stale queries are accepted.
 for (const match of [...integrated.matchAll(/\b(?:src|href)=["'](\.\/[^"'?]+\.(?:js|css))(?:\?[^"']*)?["']/g)]) {

@@ -51,6 +51,8 @@ export function liquidGlassIndex(offset, slots) {
 }
 
 function supportsRefraction() {
+  // The dual-edition renderer owns all optics; keep the existing dock gestures.
+  if (document.getElementById('om-editions-css') || document.documentElement.hasAttribute('data-edition')) return false;
   const ua = navigator.userAgent || '';
   if (!/Chrome\/\d+/.test(ua) || /Firefox|Edg\//.test(ua)) return false;
   return !!globalThis.CSS?.supports?.('backdrop-filter', 'url(#a)');
@@ -148,12 +150,13 @@ export function installLiquidGlass(nav, {onSelect = () => {}} = {}) {
   let pointer = null;
   new MutationObserver(() => {
     active = Math.max(0, Number(nav.dataset.active) || 0);
-    if (!pointer) placeIndex(active);
-  }).observe(nav, {attributes: true, attributeFilter: ['data-active']});
+    if (!pointer && !nav.hasAttribute('data-lg-dock')) placeIndex(active);
+  }).observe(nav, {attributes: true, attributeFilter: ['data-active', 'data-lg-dock']});
 
   let mapFrame = 0;
   const refreshMap = () => {
     mapFrame = 0;
+    if (nav.hasAttribute('data-lg-dock')) return;
     measure(); if (!pointer) placeIndex(active);
     if (!refraction || !phone.matches) return;
     const width = Math.round(nav.offsetWidth), height = Math.round(nav.offsetHeight);

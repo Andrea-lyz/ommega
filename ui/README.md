@@ -43,11 +43,9 @@ A's relay badge and icon report the recorded outcome of the last request; the re
 
 A runs its root commands through `ksu.spawn` when the manager answers a one-time `true` probe with a clean exit within 3 seconds; otherwise it keeps `ksu.exec`. `ksu.exec` executes the whole command inside the JavaScript call and freezes taps and scrolling for its full duration, while spawn returns after a fixed start cost and streams output lines that are joined exactly as exec returns them. Spawned commands still run one at a time in issue order, and each waits until no finger is down and scrolling has been quiet for 160 ms, or until it has waited 600 ms. Spawn reports only zero or non-zero exit status, which is all the WebUI distinguishes.
 
-On phones, A's bottom dock is liquid glass: on Chromium WebViews an SVG displacement filter (`backdrop-filter: url()`) refracts the page at the rounded edge with slight chromatic dispersion; other engines keep a frosted blur. A tint and an icon/label halo keep the controls legible over busy content in light and dark themes. The selection pill follows a finger dragged along the dock and the view changes when the finger lifts, without waiting for the click or hashchange task. While another view is shown, the app list is hidden with `content-visibility: hidden` rather than `display: none`, so returning to Apps reuses its cached style and layout.
+Both module WebUIs default to Solid. Settings > Interface style switches immediately to Liquid Glass and back without reloading the page. Only the choice (ommega.ui.edition) is saved. Solid uses native controls without WebGL, SVG refraction or backdrop blur. Liquid Glass enhances the same pages with WebGL2 where available; a failed/lost context keeps readable CSS and native controls. Reduced transparency forces opaque rendering without changing the saved choice.
 
-A's cards, the global scope card, icon tiles, the brand mark, top bar buttons, the search field, badges and buttons use glass styling that never samples the backdrop: a fixed ambient layer of soft colour fields sits behind the page on its own compositor layer, cards are translucent with a lit upper rim, a shaded lower rim, an inner glow and a top sheen, icon tiles and top bar buttons are raised beads, the search field and switch tracks are recessed, primary buttons stay tinted with a glossy top, and secondary buttons and choice cards are clear glass. Scrolling therefore stays a pure composite. Dialogs, including the legacy md-dialog surfaces, are frosted glass with a backdrop blur; the page behind an open dialog is static, so the blur is computed when it opens. Every switch shares one clean design: a slim pale track that turns soft mint green when on and a white 20 px thumb; while pressed the thumb stretches towards its travel into a lens that refracts the track through a filter sized to the thumb, on Chromium only. With reduced transparency the ambient layer, translucency, blur, lens and dock refraction give way to solid surfaces.
-
-App icons in the list, the app detail page and the recent failures card wear a glass mask: the system icon bitmap is scaled past its uneven transparent margin and clipped to one rounded tile, under a specular sheen and a glass rim. The A page scrolls inside `body` while the document root never scrolls, because Android's native overscroll stretch distorts the whole WebView, fixed dock included, and CSS `overscroll-behavior` does not reach it; there is therefore no overscroll bounce. `body` extends 1px past the viewport so Chromium does not promote it to an implicit root scroller, and the app detail page saves and restores the list position on `body`. On phones the dock rests 5px above the bottom inset, leaving about the same visible gap above the gesture bar as below it once its shadow is taken into account. The diagnostics glue routes the initial view after the whole bundle has been evaluated, so opening the WebUI on the overview always builds the recent failures card.
+The A page scrolls inside `body` while the document root never scrolls, because Android's native overscroll stretch distorts the whole WebView, fixed dock included, and CSS `overscroll-behavior` does not reach it; there is therefore no overscroll bounce. `body` extends 1px past the viewport so Chromium does not promote it to an implicit root scroller, and the app detail page saves and restores the list position on `body`. On phones the dock rests 5px above the bottom inset, leaving about the same visible gap above the gesture bar as below it once its shadow is taken into account. The diagnostics glue routes the initial view after the whole bundle has been evaluated, so opening the WebUI on the overview always builds the recent failures card.
 
 The side rail and desktop navigation start at 761px; narrower WebViews keep the bottom dock. The B connection log controls stack in one column so their level selects stay readable beside the rail.
 
@@ -62,12 +60,18 @@ B SPL and OS values can only increase. Their minimum is the highest of the devic
 ## Build and previews
 
 ```sh
-node ui/build.mjs
+npm ci --prefix ui/liquid-preview --ignore-scripts --no-audit --no-fund
+npm run --prefix ui/liquid-preview build:webui
+npm run --prefix ui/liquid-preview check:webui
+node ui/build.mjs --check
+node ui/build.mjs --side=a  # or --side=b
 node --test ui/tests/*.test.mjs
 npm ci --prefix ui
 npm run --prefix ui design:build
 node ui/preview.mjs
 ```
+
+`build:webui` regenerates the checked-in, dependency-free `ui/shared/editions.js` and `editions.css`, then updates both module webroots. `check:webui` and `node ui/build.mjs --check` are read-only consistency checks. `node ui/build.mjs --side=a` or `--side=b` copies the checked-in generated bundles offline without npm. The fixed upstream Git-blob cache under `ui/liquid-preview/.glass` is needed only when regenerating the shared edition bundle. Only the production `module.jsx` entry ships in A/B; the separate `npm run --prefix ui/liquid-preview build` output remains the standalone preview and is not part of either module. `node ui/tests/editions-smoke.mjs` checks the packaged A/B pages against the local `node ui/preview.mjs` mock server after installing the locked `ui/liquid-preview` dependencies; it blocks external requests and does not touch any device.
 
 Open `http://127.0.0.1:4179/a/`, `/b/`, or `/openui/`. The A/B previews use inert fixtures and block mutation commands; no device is connected. The OpenUI preview uses actual `@openuidev/react-ui` Card, Button and ThemeProvider components and local sample data. It is a development artifact and is not included in either device module. OpenUI primitives work without an LLM; no cloud/model endpoint is required by these previews.
 

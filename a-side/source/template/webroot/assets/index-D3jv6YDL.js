@@ -2192,6 +2192,8 @@ async function ommegaApplyGlobalScope() {
   } finally {
     ommegaGlobalScopePending = false;
     ommegaScopeSync();
+    // Refresh the visible row labels after readback, not on a polling timer.
+    if (typeof ommegaUpdateAppScope === "function") document.querySelectorAll?.("#apps-list .card[data-package]").forEach(ommegaUpdateAppScope);
   }
 }
 

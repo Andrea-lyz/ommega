@@ -1,7 +1,7 @@
-import {applyAppearance, appearanceControls, bindAppearance, createBridge, formatTime, freshness, healthMessage, icon, installDialogGuard, language, parseJson, pollWhenVisible, setText, text} from './ui-kit.js?v=material-ui-39';
+import {applyAppearance, appearanceControls, bindAppearance, createBridge, formatTime, freshness, healthMessage, icon, installDialogGuard, language, parseJson, pollWhenVisible, setText, text} from './ui-kit.js?v=material-ui-40';
 import {installAppSearch,prepareSearchEditor} from './app-search.js?v=app-search-3';
-import {mountSoter, soterShow} from './soter.js?v=material-ui-39';
-import {installGlassLens, installLiquidGlass} from './liquid-glass.js?v=liquid-glass-9';
+import {mountSoter, soterShow} from './soter.js?v=material-ui-40';
+import {installGlassLens, installLiquidGlass} from './liquid-glass.js?v=liquid-glass-11';
 
 if (typeof document !== 'undefined') {
   const style = document.createElement('link');
@@ -1118,13 +1118,31 @@ function install() {
     if (view === 'apps') prepareSearchEditor();
     // Keep the user's navigation focus. A route change is not an edit action.
   }
-  document.querySelectorAll('[data-om-view]').forEach(button => button.onclick = () => { location.replace('#om-' + button.dataset.omView); });
   // The dock routes synchronously when the finger lifts: the hashchange task can
   // queue behind bridge callbacks for tens of milliseconds. Its later event is
   // then skipped because the view already matches.
   let routed = {raw: null, at: 0};
   const routeTo = raw => { routed = {raw, at: performance.now()}; navigate(raw); };
-  installLiquidGlass(document.querySelector('.om-nav'), {onSelect: view => { location.replace('#om-' + view); routeTo(view); }});
+  const dockViews = ['overview','apps','settings'];
+  // Updating the URL costs 10-25 ms in this WebView; the editions' transition
+  // (when loaded) swaps the views in step with the dock and writes it after.
+  const dockTo = view => {
+    const transition = window.ommegaPageTransition;
+    if (!transition) { routed = {raw: view, at: performance.now()}; location.replace('#om-' + view); routeTo(view); return; }
+    // By now the target section is shown: a fragment navigation would scroll
+    // to it and clear the focus the route just restored. Change only the URL;
+    // the other hashchange listeners still hear about it.
+    const settleUrl = () => {
+      if (document.body.dataset.omView !== view || location.hash === '#om-' + view) return;
+      const oldURL = location.href;
+      routed = {raw: view, at: performance.now()};
+      history.replaceState(history.state, '', '#om-' + view);
+      window.dispatchEvent(new HashChangeEvent('hashchange', {oldURL, newURL: location.href}));
+    };
+    transition.go(dockViews.indexOf(view), () => routeTo(view), settleUrl);
+  };
+  document.querySelectorAll('[data-om-view]').forEach(button => button.onclick = () => dockTo(button.dataset.omView));
+  installLiquidGlass(document.querySelector('.om-nav'), {onSelect: dockTo});
   installGlassLens();
   window.addEventListener('hashchange', () => {
     const raw = location.hash.startsWith('#om-') ? location.hash.slice(4) : 'overview';

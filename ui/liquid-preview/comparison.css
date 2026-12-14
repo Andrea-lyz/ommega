@@ -1,0 +1,35 @@
+.pr-sky {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -10;
+  background: var(--pr-bg);
+  overflow: hidden;
+}
+
+.pr-sky svg {
+  position: absolute;
+  top: 35%;
+  left: -60%;
+  width: 220%;
+  height: 130px;
+  opacity: 0;
+  max-width: none;
+}
+
+[data-preview-flow=true] .pr-sky svg {
+  opacity: .76;
+  animation: pr-slide 12s ease-in-out infinite alternate;
+}
+
+@keyframes pr-slide {
+  from { transform: translateX(-21%); }
+  to { transform: translateX(21%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pr-sky svg {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+}

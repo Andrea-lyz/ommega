@@ -1,6 +1,6 @@
 import {KEYS, LEVELS, parseConfig, validateConfig, serializeConfig, readCommand, parseSnapshot, saveCommand} from './relay-config.js?v=material-ui-7';
-import {applyAppearance, appearanceControls, bindAppearance, icon, installDialogGuard, parseProperties, pollWhenVisible, setText, text} from './ui-kit.js?v=material-ui-7';
-import {t, translatePage} from './i18n.js?v=material-ui-7';
+import {applyAppearance, appearanceControls, bindAppearance, icon, installDialogGuard, parseProperties, pollWhenVisible, setText, text} from './ui-kit.js?v=material-ui-8';
+import {t, translatePage} from './i18n.js?v=material-ui-8';
 
 applyAppearance();
 translatePage();
@@ -480,15 +480,28 @@ function requestRefresh(options = {}) {
 }
 const refresh = pollWhenVisible(forced => queueAction(() => refreshData(forced)), 10000, $('runtime-refresh'));
 $('runtime-refresh').onclick = refresh;
+const views = ['overview','connection','settings'];
+let currentView = null;
 function navigate(view, focus = false) {
-  if (!['overview','connection','settings'].includes(view)) view = 'overview';
-  for (const id of ['overview','connection','settings']) $(id + '-view').hidden = id !== view;
+  if (!views.includes(view)) view = 'overview';
+  currentView = view;
+  for (const id of views) $(id + '-view').hidden = id !== view;
   document.querySelectorAll('[data-view]').forEach(el => el.setAttribute('aria-current',el.dataset.view === view ? 'page' : 'false'));
-  document.querySelector('.om-nav').dataset.active = String(['overview','connection','settings'].indexOf(view));
+  document.querySelector('.om-nav').dataset.active = String(views.indexOf(view));
   if (focus) $('main').focus({preventScroll:true});
 }
-document.querySelectorAll('[data-view]').forEach(el => { el.onclick = () => { location.hash = el.dataset.view; }; });
-window.addEventListener('hashchange',() => navigate(location.hash.slice(1),true));
+// The editions' transition (when loaded) swaps the views in step with the
+// dock and writes the URL once the motion has settled.
+document.querySelectorAll('[data-view]').forEach(el => { el.onclick = () => {
+  const view = el.dataset.view;
+  const transition = window.ommegaPageTransition;
+  if (!transition) { location.hash = view; return; }
+  transition.go(views.indexOf(view), () => navigate(view, true), () => { if (currentView === view && location.hash.slice(1) !== view) location.hash = view; });
+}; });
+window.addEventListener('hashchange',() => {
+  const view = location.hash.slice(1);
+  if (view !== currentView) navigate(view,true);
+});
 navigate(location.hash.slice(1));
 for (const [id, dialog] of [['appearance','appearance-dialog'], ['spl','spl-dialog'], ['about','about-dialog']]) {
   $(id + '-open').onclick = () => {

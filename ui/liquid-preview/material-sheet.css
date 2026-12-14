@@ -1,0 +1,22 @@
+.scrim { background:var(--ed-scrim); }
+dialog::backdrop { background:transparent; backdrop-filter:var(--ed-sheet-blur); -webkit-backdrop-filter:var(--ed-sheet-blur); }
+.headline md-divider, .actions md-divider { display:none!important; }
+dialog { width:min(540px,calc(100% - 40px)); max-width:540px; max-height:min(840px,calc(100dvh - 48px)); border-radius:var(--ed-sheet-radius); color:var(--pr-fg); font-family:var(--pr-body); }
+.container { background:var(--pr-surface); border-radius:inherit; box-shadow:var(--ed-sheet-shadow); backdrop-filter:none; -webkit-backdrop-filter:none; overflow:clip; }
+.container::before { background:var(--pr-surface) !important; }
+.headline { flex:none; align-items:stretch; padding:16px var(--ed-sheet-space) 10px; }
+.headline h2 { box-sizing:border-box; display:flex; align-items:center; min-height:46px; width:100%; padding:0 52px 0 0; margin:0; text-align:start; font:var(--ed-sheet-title); letter-spacing:-.028em; color:var(--pr-fg); }
+.om-sheet-close { isolation:isolate; position:absolute; right:var(--ed-sheet-space); top:16px; width:46px; height:46px; box-sizing:border-box; padding:0; color:var(--pr-fg); background:var(--ed-control); --glass-tint:var(--ed-action-tint); cursor:pointer; }
+.om-sheet-close[data-glass-ready] { background:transparent!important; box-shadow:none!important; }
+.om-sheet-close:focus-visible { outline:2px solid var(--ed-accent); outline-offset:3px; }
+.om-sheet-close svg { width:19px; height:19px; }
+.scroller { min-height:0; overscroll-behavior:contain; overflow-x:hidden; mask-image:linear-gradient(#000 calc(100% - 12px),transparent); }
+.content { padding:0 var(--ed-sheet-space); }
+.actions { display:flex; padding:14px var(--ed-sheet-space) calc(18px + env(safe-area-inset-bottom,0px)); border-top:var(--ed-line); }
+@media(max-width:760px) {
+  dialog { max-height:90dvh!important; border-radius:var(--ed-sheet-radius) var(--ed-sheet-radius) 0 0!important; }
+  .headline { padding-top:10px; }
+  .headline::before { width:36px; height:4px; background:var(--pr-edge); margin:0 auto 9px; flex:none; }
+  .om-sheet-close { top:23px; }
+}
+@media(prefers-reduced-motion:reduce) { .container,.headline,.actions,.scroller,.scrim { transition:none!important; animation:none!important; } }
