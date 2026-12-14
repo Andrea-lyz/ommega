@@ -48,11 +48,28 @@ function Tabs({nav}) {
     const Icon = {overview:Grid2X2,apps:Layers,connection:Link2,settings:Settings}[value];
     return {value, icon:<Icon strokeWidth={1.8} size={21}/>, label:<span data-kit-page={value}>{action.textContent.trim()}</span>, 'aria-label':action.textContent.trim()};
   });
-  const current = Math.max(0, actions.findIndex(a => a.getAttribute('aria-current') === 'page'));
+  const current = items[Math.max(0, actions.findIndex(a => a.getAttribute('aria-current') === 'page'))].value;
+  // The lens sets off with the tap; the shell swaps views later (transition.js).
+  const [chosen, choose] = useState(null);
+  useLayoutEffect(() => {
+    if (chosen === null) return;
+    if (chosen === current) { choose(null); return; }
+    // A route the shell refused must not leave the lens on the wrong tab.
+    const timer = setTimeout(() => choose(null), 1500);
+    return () => clearTimeout(timer);
+  }, [chosen, current]);
   const orientation = matchMedia('(max-width:760px)').matches ? 'horizontal' : 'vertical';
   return <GlassTabs className="lg-tabs" orientation={orientation} size="lg" highlightClassName="lg-current" aria-label={nav.getAttribute('aria-label') || text('主导航','Main navigation')}
-    value={items[current].value} options={items} onValueChange={next => actions[items.findIndex(item => item.value === next)]?.click()}/>;
+    value={chosen ?? current} options={items} onValueChange={next => {
+      const action = actions[items.findIndex(item => item.value === next)];
+      if (!action) return;
+      choose(next);
+      action.click();
+    }}/>;
 }
+
+const dockSignature = nav => matchMedia('(max-width:760px)').matches + '|' + nav.getAttribute('aria-label') + '|' +
+  many(':scope > button', nav).map(a => `${a.getAttribute('aria-current')}:${a.textContent.trim()}`).join('|');
 
 function Actions({source}) {
   const popup = one('#menu-options',source);
@@ -155,7 +172,8 @@ function Toggle({input, line}) {
   </span>;
 }
 
-function island(parent, kind, render, {before, replace, cleanup, reuse = false} = {}) {
+function island(parent, kind, render, {before, replace, cleanup, reuse = false, signature} = {}) {
+  let rendered;
   const slot = reuse ? parent : document.createElement('div');
   slot.dataset.lg = kind;
   if (!reuse) parent.insertBefore(slot, before || null);
@@ -167,7 +185,14 @@ function island(parent, kind, render, {before, replace, cleanup, reuse = false} 
   }
   return {
     slot,
-    update() { root.render(render()); },
+    update() {
+      // React 19 rewrites each controlled radio's name on every update; skip
+      // renders that cannot change what an island shows.
+      const next = signature?.();
+      if (next !== undefined && next === rendered) return;
+      rendered = next;
+      root.render(render());
+    },
     destroy() {
       const focused = slot.contains(document.activeElement);
       root.unmount();
@@ -268,7 +293,7 @@ export function installKit() {
   const settings = one('#om-settings,#settings-view');
   const menu = one('#om-app-operations > .menu');
   const filter = one('.om-app-search-control');
-  let queued = 0;
+  let queued = 0, later = 0;
   let toggleLoad, togglesReady = false;
   function schedule() {
     if (abort.signal.aborted) return;
@@ -286,12 +311,25 @@ export function installKit() {
       if (!instances.has(key)) instances.set(key,create());
       instances.get(key).update();
     }
+    use(nav, () => island(nav,'dock',() => <Tabs nav={nav}/>,{signature:() => dockSignature(nav)}));
+    // Mounting the incoming page's controls (React roots and canvases) waits
+    // for the page transition; the dock itself keeps up with the route.
+    const moving = (Number(globalThis.ommegaMotionUntil) || 0) - performance.now();
+    if (moving > 0) {
+      clearTimeout(later);
+      later = setTimeout(schedule, moving);
+      return;
+    }
     use(tools, () => island(tools.parentElement,'tools',() => <Toolbar source={tools}/>,{replace:tools}));
-    use(nav, () => island(nav,'dock',() => <Tabs nav={nav}/>));
     if (menu) use(menu,() => island(menu.parentElement,'menu',() => <Actions source={menu}/>,{replace:menu}));
     // Production swaps the parsed input for a fresh WebView editor on first entry.
     if (filter && (instances.has(filter) || document.body.dataset.omView === 'apps')) use(filter,()=>filterIsland(filter));
-    if (!settings.hidden) use(settings, () => island(settings,'find',() => <FindSettings settings={settings}/>,{before:one('.edition-picker',settings)}));
+    // The settings search is mounted once, while Settings is still away, and
+    // kept: entering the page shows it in place instead of mounting it after
+    // the transition and pushing the page down. It re-reads the rows only
+    // while they can be seen.
+    if (!settings.hidden || !instances.has(settings)) use(settings, () => island(settings,'find',() => <FindSettings settings={settings}/>,{before:one('.edition-picker',settings)}));
+    else live.add(settings);
     for (const source of many('dialog[open] :is(#om-theme,#om-language)')) {
       const label = source.parentElement;
       const hadFocus = source === document.activeElement;
@@ -346,7 +384,7 @@ export function installKit() {
   for (const name of ['change','opened','ommega-apps-rendered']) document.addEventListener(name,schedule,{capture:true,signal:abort.signal});
   schedule();
   return {refresh:schedule, destroy(){
-    observer.disconnect(); abort.abort(); cancelAnimationFrame(queued);
+    observer.disconnect(); abort.abort(); cancelAnimationFrame(queued); clearTimeout(later);
     for (const instance of instances.values()) instance.destroy();
     instances.clear();
   }};

@@ -56,10 +56,14 @@ const stripVersionQuery = {
     const heightOnly = innerWidth === viewportWidth
     viewportWidth = innerWidth
     if (heightOnly && touch.matches && document.documentElement.hasAttribute('data-edition')) {
-      viewportTimer = window.setTimeout(() => {
-        for (const v of views) if (v.visible) v.repaint = true
-        wake()
-      }, 100)
+      // Each view repaints its own picture of the page: one per frame, not
+      // every visible view in the frame after the keyboard lands.
+      const next = (queue: GlassView[]) => {
+        const v = queue.shift()
+        if (v?.visible) { v.repaint = true; wake() }
+        if (queue.length) viewportTimer = window.setTimeout(() => next(queue), 24)
+      }
+      viewportTimer = window.setTimeout(() => next([...views].filter(v => v.visible)), 100)
     } else invalidateAll()
   }, { passive: true })
   window.addEventListener('pagehide', cancelViewport)
@@ -105,6 +109,7 @@ const stripVersionQuery = {
       // Avoid rasterizing the source row's press animation under a modal scrim.
       contents = contents.replace(intersect, `const rowIcon = host.dataset.kitButton === 'icon' && host.closest('#om-settings,#settings-view') && !host.closest('dialog,md-dialog,[role=dialog]')
     let intersecting = false
+    let shown = false
     const syncVisibility = (changes?: MutationRecord[]) => {
       const visible = intersecting && (!rowIcon || !document.body.classList.contains('om-dialog-open'))
       if (rowIcon && changes?.every(record => record.target === document.body)) {
@@ -115,7 +120,18 @@ const stripVersionQuery = {
         engine.wake()
         return
       }
+      // Back in view after a page switch or a scroll, a settings icon shows what
+      // it drew: it changes by resize, content, theme or press, all of which
+      // dirty it themselves. Its small canvas is CPU-backed, so each redraw from
+      // the WebGL canvas costs a synchronous GPU readback when it is painted.
+      if (rowIcon && !changes && shown) {
+        if (view.visible === visible) return
+        view.visible = visible
+        engine.wake()
+        return
+      }
       view.visible = visible
+      if (visible) shown = true
       dirty()
     }
     const io = new IntersectionObserver(([entry]) => {

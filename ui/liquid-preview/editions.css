@@ -211,9 +211,12 @@
   :root[data-edition] .readouts #om-b-battery { font-size:14px; }
 }
 @media(max-width:760px) {
-  :root[data-edition] body.om-modern:has(:is(#om-overview,#overview-view)[hidden]) .om-topbar { min-height:68px; padding-top:calc(13px + env(safe-area-inset-top,0px)); padding-bottom:8px; }
-  :root[data-edition] body.om-modern:has(:is(#om-overview,#overview-view)[hidden]) .om-topbar .om-brand>div { display:flex; align-items:baseline; flex-wrap:wrap; gap:0 8px; }
-  :root[data-edition] body.om-modern:has(:is(#om-overview,#overview-view)[hidden]) .om-topbar .om-title { font-size:21px; }
+  /* data-om-tab mirrors the dock (editions.jsx). A :has() on body would make every
+     change a :has() argument can see (canvas sizes, glass readiness, inserted
+     nodes) restyle the whole document. */
+  :root[data-edition][data-om-tab]:not([data-om-tab="0"]) body.om-modern .om-topbar { min-height:68px; padding-top:calc(13px + env(safe-area-inset-top,0px)); padding-bottom:8px; }
+  :root[data-edition][data-om-tab]:not([data-om-tab="0"]) body.om-modern .om-topbar .om-brand>div { display:flex; align-items:baseline; flex-wrap:wrap; gap:0 8px; }
+  :root[data-edition][data-om-tab]:not([data-om-tab="0"]) body.om-modern .om-topbar .om-title { font-size:21px; }
 }
 @media(min-width:761px) {
   :root[data-edition] body.om-modern .om-rail-brand .om-logo { display:none; }

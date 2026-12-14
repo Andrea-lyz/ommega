@@ -240,7 +240,6 @@
 
 [data-om-finish] .om-modern :is(#apps-list .app-icon-container, #om-detail-icon, .om-diag-icon-glass) {
   box-shadow: none;
-  filter: grayscale(1);
 }
 
 [data-om-finish] .om-modern :is(#apps-list .app-icon-container, #om-detail-icon, .om-diag-icon-glass)::after { display: none; }
@@ -537,9 +536,12 @@
   :root[data-edition] .readouts #om-b-battery { font-size:14px; }
 }
 @media(max-width:760px) {
-  :root[data-edition] body.om-modern:has(:is(#om-overview,#overview-view)[hidden]) .om-topbar { min-height:68px; padding-top:calc(13px + env(safe-area-inset-top,0px)); padding-bottom:8px; }
-  :root[data-edition] body.om-modern:has(:is(#om-overview,#overview-view)[hidden]) .om-topbar .om-brand>div { display:flex; align-items:baseline; flex-wrap:wrap; gap:0 8px; }
-  :root[data-edition] body.om-modern:has(:is(#om-overview,#overview-view)[hidden]) .om-topbar .om-title { font-size:21px; }
+  /* data-om-tab mirrors the dock (editions.jsx). A :has() on body would make every
+     change a :has() argument can see (canvas sizes, glass readiness, inserted
+     nodes) restyle the whole document. */
+  :root[data-edition][data-om-tab]:not([data-om-tab="0"]) body.om-modern .om-topbar { min-height:68px; padding-top:calc(13px + env(safe-area-inset-top,0px)); padding-bottom:8px; }
+  :root[data-edition][data-om-tab]:not([data-om-tab="0"]) body.om-modern .om-topbar .om-brand>div { display:flex; align-items:baseline; flex-wrap:wrap; gap:0 8px; }
+  :root[data-edition][data-om-tab]:not([data-om-tab="0"]) body.om-modern .om-topbar .om-title { font-size:21px; }
 }
 @media(min-width:761px) {
   :root[data-edition] body.om-modern .om-rail-brand .om-logo { display:none; }
@@ -645,6 +647,18 @@
   :root[data-edition] .om-view:not([hidden])>.dashboard-grid>.panel { animation:ed-intro .29s cubic-bezier(.2,.76,.3,1) backwards; }
   :root[data-edition] .dashboard-grid>.panel:nth-child(2) { animation-delay:45ms; }
 }
+/* The shell pulls its flat text button into the card's corner; as a glass
+   control it sits inside the padding instead, a capsule beside the heading. */
+:root[data-edition] body.om-modern .om-diag-overview-header .text-button { margin:0; min-height:34px; height:34px; padding:0 15px; border-radius:999px; font-size:14px; font-weight:600; line-height:1; }
+/* transition.js already moves a view the dock brought in. */
+:root[data-edition] body.om-modern .om-view[data-om-entered]:not([hidden]),
+:root[data-edition] .om-view[data-om-entered]:not([hidden])>.dashboard-grid>.panel { animation:none; }
+/* Rows skipped by content-visibility keep their old style: a placeholder hidden
+   after its icon loaded kept a main-thread background-position animation, and
+   a frame every vsync, running for each off-screen row. */
+:root[data-edition] body.om-modern #apps-list .loader { animation:none; }
+/* While text is edited the dock stays where it rests; the keyboard covers it. */
+:root[data-edition] body.om-modern .om-nav[data-om-pinned] { top:var(--om-dock-rest-top) !important; bottom:auto !important; }
 @keyframes ed-intro { from { opacity:0; translate:0 6px; } }
 @keyframes ed-turn { to { rotate:360deg; } }
 @keyframes ed-sheet { from { opacity:0; translate:0 22px; } }

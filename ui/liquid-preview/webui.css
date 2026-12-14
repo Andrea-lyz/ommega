@@ -237,7 +237,6 @@
 
 [data-om-finish] .om-modern :is(#apps-list .app-icon-container, #om-detail-icon, .om-diag-icon-glass) {
   box-shadow: none;
-  filter: grayscale(1);
 }
 
 [data-om-finish] .om-modern :is(#apps-list .app-icon-container, #om-detail-icon, .om-diag-icon-glass)::after { display: none; }

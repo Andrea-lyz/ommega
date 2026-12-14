@@ -124,6 +124,8 @@ try {
     await tab(p,'overview');
     await p.locator('.status-panel .lg-pane[data-glass-ready]').waitFor();
     await p.locator('.ed-seal[data-glass-ready]').waitFor();
+    // The shells write the URL once the page transition has settled.
+    await p.waitForFunction(hash=>location.hash===hash,side==='a'?'#om-overview':'#overview');
     await p.reload({waitUntil:'domcontentloaded'});
     await finish(p,'webgl2');
     await p.locator('.ed-seal[data-glass-ready]').waitFor();

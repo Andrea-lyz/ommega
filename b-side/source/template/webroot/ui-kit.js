@@ -143,11 +143,14 @@ function bridgeEnqueue(job) {
 // Start the next command once input has been quiet for 160 ms, or after the
 // head has waited 600 ms so a long scroll cannot starve reads or a write the
 // user just confirmed. Each start is its own task, so frames run in between.
+// A page transition publishes `ommegaMotionUntil` (performance.now() time):
+// a 20-30 ms spawn start would otherwise land on the moving dock and page.
 function bridgePump() {
   if (bridgeBusy || bridgeTimer || !bridgeQueue.length) return;
   const now = performance.now();
   if (!bridgeHeadSince) bridgeHeadSince = now;
-  if ((bridgePointers || now - bridgeLastInput < 160) && now - bridgeHeadSince < 600) {
+  const moving = now < (Number(globalThis.ommegaMotionUntil) || 0);
+  if ((bridgePointers || moving || now - bridgeLastInput < 160) && now - bridgeHeadSince < 600) {
     bridgeTimer = setTimeout(() => { bridgeTimer = 0; bridgePump(); }, 50);
     return;
   }

@@ -4,6 +4,7 @@ import {Blend, Check, CircleQuestionMark, ClockAlert, Cpu, History, Rows2, Searc
 import {GlassLayer, GlassSwap} from './.glass/glass-layer';
 import {GlassLens} from './.glass/glass-lens';
 import {mountPanels} from './panels';
+import {installKeyboardDock, installPageTransition} from './transition';
 
 const sealOptics = {
   rim:.52, inner:.12, bevel:.52, light:.34, cursorLight:false,
@@ -132,7 +133,11 @@ export function mountEdition(choose, helpNote) {
   // The fixed dock is already composited above the page. Never blur it again
   // inside a card's snapshot or feed it back into its own lens.
   nav.setAttribute('data-glass-skip','');
+  // Both shells route dock changes through this when present (see modern.js, app.js).
+  window.ommegaPageTransition = installPageTransition(nav);
+  installKeyboardDock(nav);
   let active = nav.dataset.active;
+  document.documentElement.dataset.omTab = active;
   let pageMoved = false;
   document.addEventListener('scroll', event => {
     if (event.target === document.body || event.target === document) pageMoved = true;
@@ -140,6 +145,7 @@ export function mountEdition(choose, helpNote) {
   new MutationObserver(() => {
     if (active === nav.dataset.active) return;
     active = nav.dataset.active;
+    document.documentElement.dataset.omTab = active;
     // Even setting zero on an unscrolled list synchronously lays out the new tab.
     if (!pageMoved) return;
     pageMoved = false;
