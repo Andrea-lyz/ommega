@@ -57,6 +57,32 @@ pub(super) enum OmmegaMigratePrecompute {
     Reply(PrecomputedMaintenanceReply),
 }
 
+pub(super) enum PrecomputedRawReply {
+    Parcel(Box<OutboundReply>),
+    StatusCode(StatusCode),
+}
+
+impl PrecomputedRawReply {
+    pub(super) fn from_parse_error(error: &anyhow::Error) -> Self {
+        let status = parse_error_status_code(error);
+        if status == StatusCode::UnexpectedNull {
+            match parcel::build_status_reply(&Status::from(status)) {
+                Ok(reply) => Self::Parcel(Box::new(reply)),
+                Err(_) => Self::StatusCode(status),
+            }
+        } else {
+            Self::StatusCode(status)
+        }
+    }
+}
+
+pub(super) struct PendingParseErrorCall {
+    pub(super) interface: &'static str,
+    pub(super) code: u32,
+    pub(super) caller: CallerInfo,
+    pub(super) reply: Option<PrecomputedRawReply>,
+}
+
 pub(super) enum PendingCall {
     Authorization(PendingAuthorizationCall),
     Maintenance(PendingMaintenanceCall),
@@ -66,6 +92,7 @@ pub(super) enum PendingCall {
     SecurityLevel(PendingSecurityLevelCall),
     PrecomputedSecurityLevel(PendingSecurityLevelCall, Box<Option<OutboundReply>>),
     Operation(PendingOperationCall),
+    PrecomputedParseError(PendingParseErrorCall),
 }
 
 struct PendingReplyFrame {
@@ -105,6 +132,12 @@ impl PendingCall {
             Self::Operation(call) => (
                 "operation",
                 format!("{:?}", call.request.method()),
+                call.caller.uid,
+                call.caller.pid,
+            ),
+            Self::PrecomputedParseError(call) => (
+                call.interface,
+                format!("code=0x{:x}", call.code),
                 call.caller.uid,
                 call.caller.pid,
             ),
@@ -214,6 +247,45 @@ pub(in crate::hook) unsafe fn handle_bc_reply(
             );
             build_operation_reply_rewrite(call)
         }
+        PendingCall::PrecomputedParseError(call) => {
+            let reply = call.reply.take();
+            match reply {
+                Some(PrecomputedRawReply::Parcel(reply)) => Ok(Some(*reply)),
+                Some(PrecomputedRawReply::StatusCode(status)) => {
+                    match parcel::build_raw_i32_reply(status.into()) {
+                        Ok(raw_status) => {
+                            let (kind, method, uid, pid) = (
+                                call.interface,
+                                format!("code=0x{:x}", call.code),
+                                call.caller.uid,
+                                call.caller.pid,
+                            );
+                            install_outbound_status_reply(connection, tr, raw_status);
+                            info!(
+                                "event=reply rewrote {} {} parse-error status={} for uid={} pid={} original={{flags=0x{:x}, data_size={}, offsets_size={}, objects={}}} rewritten={{flags=0x{:x}, data_size={}, offsets_size={}}}",
+                                kind,
+                                method,
+                                status,
+                                uid,
+                                pid,
+                                original_flags,
+                                original_data_size,
+                                original_offsets_size,
+                                original_objects,
+                                tr.flags,
+                                tr.data_size,
+                                tr.offsets_size,
+                            );
+                            return Some(frame_id);
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                None => Err(anyhow::anyhow!(
+                    "precomputed parse-error reply already consumed"
+                )),
+            }
+        }
     };
 
     match result {
@@ -276,6 +348,7 @@ fn pending_preserves_system_on_rewrite_failure(pending: &PendingCall) -> bool {
         PendingCall::PrecomputedSecurityLevel(_, _) => false,
         PendingCall::Operation(call) => lookup_operation_target(call.target)
             .is_some_and(|target| target.route == RouteTarget::System),
+        PendingCall::PrecomputedParseError(_) => false,
     }
 }
 
@@ -300,6 +373,23 @@ unsafe fn install_outbound_reply(
         } else {
             reply.offsets.as_ptr() as libc::c_ulong
         };
+    });
+}
+
+unsafe fn install_outbound_status_reply(
+    connection: BinderStateKey,
+    tr: &mut binder_transaction_data,
+    reply: OutboundReply,
+) {
+    OUTBOUND_REPLY_BUFFERS.with(|slot| {
+        let mut buffers = slot.borrow_mut();
+        buffers.push((connection, reply));
+        let reply = &buffers.last().expect("outbound reply buffer just pushed").1;
+        tr.flags |= super::super::binder::TF_STATUS_CODE;
+        tr.data_size = reply.data_size();
+        tr.offsets_size = 0;
+        tr.data.ptr.buffer = reply.data_ptr() as libc::c_ulong;
+        tr.data.ptr.offsets = 0;
     });
 }
 

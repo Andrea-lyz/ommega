@@ -25,8 +25,12 @@ fn error_status_code(error: &anyhow::Error) -> Option<StatusCode> {
         .find_map(|cause| cause.downcast_ref::<StatusCode>().copied())
 }
 
-fn synthetic_parse_error_status_code(error: &anyhow::Error) -> StatusCode {
+pub(in crate::hook::rewrite) fn parse_error_status_code(error: &anyhow::Error) -> StatusCode {
     error_status_code(error).unwrap_or(StatusCode::BadValue)
+}
+
+fn synthetic_parse_error_status_code(error: &anyhow::Error) -> StatusCode {
+    parse_error_status_code(error)
 }
 
 fn synthetic_parse_error_reply(status: StatusCode) -> anyhow::Result<SyntheticReply> {

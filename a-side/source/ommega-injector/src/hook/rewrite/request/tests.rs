@@ -732,3 +732,85 @@ fn poisoned_authorization_mirror_preserves_system_lock_request() {
     };
     assert!(pending.mirror_update.is_none());
 }
+
+#[test]
+fn scoped_service_parse_error_blocks_system_fallback_with_aosp_status() {
+    let _guard = route_state_test_guard();
+    let mut cfg = config::InjectorConfig::default();
+    cfg.filter.enabled = false;
+    let _cfg_guard = config::set_for_test(cfg);
+
+    let target = LocalBinderTarget {
+        ptr: 0x3210,
+        cookie: 0x4321,
+    };
+
+    // 1. Required null KeyDescriptor -> EX_NULL_POINTER parcel reply (no TF_STATUS_CODE).
+    let mut null_req = request_parcel(identify::KEYSTORE_SERVICE_INTERFACE);
+    null_req.write(&rsbinder::NULL_PARCELABLE_FLAG).unwrap();
+    let mut tr = transaction_for_parcel(target, service_tx::r#getKeyEntry, &null_req);
+    tr.sender_euid = 10_123;
+    let fd = 61;
+    assert!(unsafe { handle_br_transaction(fd, &mut tr, None, "BR_TRANSACTION") });
+    assert_eq!(tr.code, u32::MAX);
+
+    let mut reply_tr: binder_transaction_data = unsafe { std::mem::zeroed() };
+    let frame_id = unsafe { handle_bc_reply(fd, &mut reply_tr) };
+    assert!(frame_id.is_some());
+    assert_eq!(reply_tr.flags & crate::hook::binder::TF_STATUS_CODE, 0);
+    let parsed = unsafe {
+        parcel::parse_reply_status(
+            reply_tr.data.ptr.buffer as *mut u8,
+            reply_tr.data_size,
+            reply_tr.data.ptr.offsets as *mut usize,
+            reply_tr.offsets_size,
+        )
+    }
+    .expect("null-parcelable reply should decode as Binder Status");
+    assert_eq!(
+        parsed.exception_code(),
+        rsbinder::ExceptionCode::NullPointer
+    );
+    commit_bc_reply(fd, frame_id, unsafe { reply_tr.data.ptr.buffer as usize });
+
+    // 2. Truncated getKeyEntry parcel -> raw transport TF_STATUS_CODE (NOT_ENOUGH_DATA).
+    let truncated_req = request_parcel(identify::KEYSTORE_SERVICE_INTERFACE);
+    let mut tr = transaction_for_parcel(target, service_tx::r#getKeyEntry, &truncated_req);
+    tr.sender_euid = 10_123;
+    let fd = 62;
+    assert!(unsafe { handle_br_transaction(fd, &mut tr, None, "BR_TRANSACTION") });
+    assert_eq!(tr.code, u32::MAX);
+
+    let mut reply_tr: binder_transaction_data = unsafe { std::mem::zeroed() };
+    let frame_id = unsafe { handle_bc_reply(fd, &mut reply_tr) };
+    assert!(frame_id.is_some());
+    assert_ne!(reply_tr.flags & crate::hook::binder::TF_STATUS_CODE, 0);
+    assert_eq!(reply_tr.data_size, size_of::<i32>());
+    let status_val = unsafe { std::ptr::read_unaligned(reply_tr.data.ptr.buffer as *const i32) };
+    assert_eq!(status_val, i32::from(StatusCode::NotEnoughData));
+    commit_bc_reply(fd, frame_id, unsafe { reply_tr.data.ptr.buffer as usize });
+
+    // 3. Unknown / AIDL metadata transaction code still passes through to system keystore2.
+    let meta_req = request_parcel(identify::KEYSTORE_SERVICE_INTERFACE);
+    let mut tr = transaction_for_parcel(
+        target,
+        kmr_common::consts::AIDL_GET_INTERFACE_VERSION_TRANSACTION,
+        &meta_req,
+    );
+    tr.sender_euid = 10_123;
+    let fd = 63;
+    assert!(!unsafe { handle_br_transaction(fd, &mut tr, None, "BR_TRANSACTION") });
+    assert_eq!(
+        tr.code,
+        kmr_common::consts::AIDL_GET_INTERFACE_VERSION_TRANSACTION
+    );
+    let _ = take_top_pending(fd);
+
+    // 4. Unscoped (non-app UID) caller still passes through to system keystore2.
+    let mut tr = transaction_for_parcel(target, service_tx::r#getKeyEntry, &truncated_req);
+    tr.sender_euid = 1000;
+    let fd = 64;
+    assert!(!unsafe { handle_br_transaction(fd, &mut tr, None, "BR_TRANSACTION") });
+    assert_eq!(tr.code, service_tx::r#getKeyEntry);
+    let _ = take_top_pending(fd);
+}

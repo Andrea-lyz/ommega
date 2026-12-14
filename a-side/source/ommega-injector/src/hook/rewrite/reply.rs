@@ -8,8 +8,8 @@ mod operation;
 
 use operation::*;
 
-pub(super) use dispatch::can_execute_one_way;
 pub(in crate::hook) use dispatch::handle_synthetic_br_transaction;
+pub(super) use dispatch::{can_execute_one_way, parse_error_status_code};
 pub(super) use operation::{
     build_no_carrier_create_operation_reply, build_operation_reply_rewrite,
 };
