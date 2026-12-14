@@ -1,0 +1,4 @@
+node_modules/
+.glass/
+dist/
+.checks/

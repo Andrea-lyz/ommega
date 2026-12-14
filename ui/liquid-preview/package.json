@@ -1,0 +1,29 @@
+{
+  "name": "ommega-liquid-preview",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node vendor.mjs && node build.mjs",
+    "preview": "node serve.mjs",
+    "smoke": "node smoke.mjs",
+    "build:webui": "node vendor.mjs && node release.mjs && node ../build.mjs",
+    "check:webui": "node release.mjs --check && node ../build.mjs --check"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "5.3.1",
+    "@fontsource-variable/geist-mono": "5.3.1",
+    "@fontsource/cal-sans": "5.3.1",
+    "@radix-ui/react-radio-group": "1.3.8",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
+    "lucide-react": "0.562.0",
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "@tailwindcss/oxide": "4.3.3",
+    "esbuild": "0.25.12",
+    "playwright-core": "1.56.1",
+    "tailwindcss": "4.3.3"
+  }
+}
