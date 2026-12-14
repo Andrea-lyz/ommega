@@ -84,6 +84,7 @@ while true; do
   "$TARGET" "$@" &
   child_pid=$!
 
+  _steady_ticks=0
   while kill -0 "$child_pid" 2>/dev/null; do
     if consume_restart_request; then
       echo "[keymint-daemon] restart requested"
@@ -94,7 +95,12 @@ while true; do
       fi
       break
     fi
-    sleep 2
+    if [ "$_steady_ticks" -lt 30 ]; then
+      _steady_ticks=$((_steady_ticks + 1))
+      sleep 2
+    else
+      sleep 5
+    fi
   done
 
   wait "$child_pid"
