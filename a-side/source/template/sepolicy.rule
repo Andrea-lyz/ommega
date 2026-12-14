@@ -15,6 +15,10 @@ allow keystore engineermode_app file { getattr open read }
 # Bind an explicit isolated grantee to its live /proc process instance.
 allow keystore isolated_app dir { getattr search }
 allow keystore isolated_app file { getattr open read }
+allow keystore isolated_app_all dir { getattr search }
+allow keystore isolated_app_all file { getattr open read }
+allow keystore app_zygote dir { getattr search }
+allow keystore app_zygote file { getattr open read }
 allow keystore proc_random file { getattr open read }
 
 # EngineerMode unique-ID attestation (Attestation Key ID Modify).

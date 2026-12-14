@@ -5,7 +5,7 @@ use std::panic;
 use std::sync::Arc;
 use std::{ffi::CString, os::unix::fs::PermissionsExt, path::Path};
 
-use kmr_common::consts::{AID_INET, KEYSTORE_GID, KEYSTORE_UID};
+use kmr_common::consts::{AID_INET, AID_READPROC, KEYSTORE_GID, KEYSTORE_UID};
 use kmr_common::rpc;
 use kmr_common::selinux::{clear_sockcreate_con, set_sockcreate_con};
 use log::{debug, error, info, warn};
@@ -192,13 +192,14 @@ fn create_rpc_server() -> Result<Arc<RpcServer>> {
     Ok(server)
 }
 
-fn keystore_supplementary_groups() -> [libc::gid_t; 1] {
-    [AID_INET as libc::gid_t]
+fn keystore_supplementary_groups() -> [libc::gid_t; 2] {
+    [AID_INET as libc::gid_t, AID_READPROC as libc::gid_t]
 }
 
 fn set_keystore_identity() -> Result<()> {
     let supplementary_groups = keystore_supplementary_groups();
-    // Netd DNS requires the inet group for relay clients built after the UID drop.
+    // Netd DNS requires AID_INET for relay clients, and isolated-grant process
+    // binding reads /proc/<pid> under Android's hidepid=2,gid=3009 mount.
     let failed = unsafe {
         libc::setgroups(supplementary_groups.len(), supplementary_groups.as_ptr()) != 0
             || libc::setgid(KEYSTORE_GID) != 0
@@ -459,8 +460,8 @@ mod tests {
     }
 
     #[test]
-    fn keystore_supplementary_groups_include_only_inet() {
-        assert_eq!(keystore_supplementary_groups(), [3003]);
+    fn keystore_supplementary_groups_include_inet_and_readproc() {
+        assert_eq!(keystore_supplementary_groups(), [3003, 3009]);
     }
 
     #[test]

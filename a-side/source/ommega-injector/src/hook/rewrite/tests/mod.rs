@@ -400,6 +400,7 @@ fn delegated_scope_does_not_include_core_sandbox_or_forged_process_contexts() {
         (1017, "u:r:keystore:s0"),
         (20_000, "u:r:sdk_sandbox:s0"),
         (99_014, "u:r:untrusted_app:s0"),
+        (90_014, "u:r:untrusted_app_32:s0"),
     ] {
         let caller = CallerInfo {
             uid,
@@ -416,6 +417,34 @@ fn delegated_scope_does_not_include_core_sandbox_or_forged_process_contexts() {
         })
         .unwrap();
         assert!(!decision.allowed);
+    }
+
+    // Derived isolated domains and app_zygote with an isolated UID are allowed to probe delegation.
+    for (uid, sid) in [
+        (90_000, "u:r:app_zygote:s0"),
+        (90_001, "u:r:isolated_app_29:s0"),
+        (99_014, "u:r:isolated_compute_app:s0"),
+        (99_015, "u:r:isolated_oem_app:s0"),
+    ] {
+        let caller = CallerInfo {
+            uid,
+            pid: 4242,
+            sid: sid.into(),
+        };
+        let mut decision = filter::FilterDecision {
+            allowed: false,
+            reason: FilterReason::RejectedNonApplicationUid,
+            packages: Vec::new(),
+        };
+        let mut probed = false;
+        apply_delegated_caller_scope_with_probe(&mut decision, &caller, &cfg, |_| {
+            probed = true;
+            Ok(true)
+        })
+        .unwrap();
+        assert!(probed, "expected delegation probe for {sid}");
+        assert!(decision.allowed);
+        assert_eq!(decision.reason, FilterReason::AllowedDelegatedGrant);
     }
 }
 
