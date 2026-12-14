@@ -78,7 +78,14 @@ impl ProcessIdentity {
             }))
         })();
         match result {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
             result => result,
         }
     }

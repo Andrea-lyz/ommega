@@ -668,6 +668,148 @@ fn begin_key_parameters_to_km(
     })
 }
 
+/// Convert AIDL `generateKey()` / `importKey()` parameters into internal `KeyParam`s.
+///
+/// Mirrors `begin_key_parameters_to_km` for key-creation endpoints:
+/// - Malformed AIDL union variants, invalid `ALGORITHM`, and invalid `PURPOSE`
+///   are always rejected immediately.
+/// - Enum tags relevant to the declared algorithm (and purpose, for EC/ML-DSA
+///   digests) remain strictly validated.
+/// - Out-of-domain enum integers on tags irrelevant to the declared algorithm
+///   (e.g. `Tag::BLOCK_MODE = 0x7FFFFFFF` on an EC or RSA key) are skipped
+///   instead of failing eagerly at the Rust `kmr_hal` wrapper boundary, matching
+///   commercial C/C++ KeyMint HAL behavior.
+fn key_creation_parameters_to_km(
+    params: &[KeyParameter],
+    version_number: i32,
+) -> std::result::Result<Vec<KeyParam>, ValueNotRecognized> {
+    let mut declared_algorithm = None;
+    let mut has_sign_or_verify = false;
+    for param in params {
+        match param.r#tag {
+            Tag::ALGORITHM => match &param.r#value {
+                KeyParameterValue::Algorithm(v) => {
+                    let algorithm = kmr_wire::keymint::Algorithm::try_from(v.0)?;
+                    if version_number < KeyMintDevice::KEY_MINT_V5
+                        && algorithm == kmr_wire::keymint::Algorithm::MlDsa
+                    {
+                        return Err(ValueNotRecognized::Algorithm);
+                    }
+                    declared_algorithm = Some(algorithm);
+                }
+                _ => return Err(ValueNotRecognized::Algorithm),
+            },
+            Tag::PURPOSE => match &param.r#value {
+                KeyParameterValue::KeyPurpose(v) => {
+                    let purpose = kmr_wire::keymint::KeyPurpose::try_from(v.0)?;
+                    if matches!(
+                        purpose,
+                        kmr_wire::keymint::KeyPurpose::Sign | kmr_wire::keymint::KeyPurpose::Verify
+                    ) {
+                        has_sign_or_verify = true;
+                    }
+                }
+                _ => return Err(ValueNotRecognized::KeyPurpose),
+            },
+            _ => {}
+        }
+    }
+
+    let Some(algorithm) = declared_algorithm else {
+        return key_parameters_to_km(params, version_number);
+    };
+
+    let requires_block_mode = matches!(
+        algorithm,
+        kmr_wire::keymint::Algorithm::Aes | kmr_wire::keymint::Algorithm::TripleDes
+    );
+    let requires_padding = matches!(
+        algorithm,
+        kmr_wire::keymint::Algorithm::Aes
+            | kmr_wire::keymint::Algorithm::TripleDes
+            | kmr_wire::keymint::Algorithm::Rsa
+    );
+    let requires_digest = match algorithm {
+        kmr_wire::keymint::Algorithm::Rsa | kmr_wire::keymint::Algorithm::Hmac => true,
+        kmr_wire::keymint::Algorithm::Ec | kmr_wire::keymint::Algorithm::MlDsa => {
+            has_sign_or_verify
+        }
+        kmr_wire::keymint::Algorithm::Aes | kmr_wire::keymint::Algorithm::TripleDes => false,
+    };
+    let requires_mgf_digest = matches!(algorithm, kmr_wire::keymint::Algorithm::Rsa);
+    let requires_ec_curve = matches!(algorithm, kmr_wire::keymint::Algorithm::Ec);
+    let requires_mldsa_variant = matches!(algorithm, kmr_wire::keymint::Algorithm::MlDsa);
+
+    let mut km_params = Vec::with_capacity(params.len());
+    for param in params {
+        match param.r#tag {
+            Tag::BLOCK_MODE if !requires_block_mode => match &param.r#value {
+                KeyParameterValue::BlockMode(v) => {
+                    if let Ok(mode) = kmr_wire::keymint::BlockMode::try_from(v.0) {
+                        km_params.push(KeyParam::BlockMode(mode));
+                    }
+                }
+                _ => return Err(ValueNotRecognized::BlockMode),
+            },
+            Tag::PADDING if !requires_padding => match &param.r#value {
+                KeyParameterValue::PaddingMode(v) => {
+                    if let Ok(mode) = kmr_wire::keymint::PaddingMode::try_from(v.0) {
+                        km_params.push(KeyParam::Padding(mode));
+                    }
+                }
+                _ => return Err(ValueNotRecognized::PaddingMode),
+            },
+            Tag::DIGEST if !requires_digest => match &param.r#value {
+                KeyParameterValue::Digest(v) => {
+                    if let Ok(digest) = kmr_wire::keymint::Digest::try_from(v.0) {
+                        km_params.push(KeyParam::Digest(digest));
+                    }
+                }
+                _ => return Err(ValueNotRecognized::Digest),
+            },
+            Tag::RSA_OAEP_MGF_DIGEST if !requires_mgf_digest => match &param.r#value {
+                KeyParameterValue::Digest(v) => {
+                    if let Ok(digest) = kmr_wire::keymint::Digest::try_from(v.0) {
+                        km_params.push(KeyParam::RsaOaepMgfDigest(digest));
+                    }
+                }
+                _ => return Err(ValueNotRecognized::Digest),
+            },
+            Tag::EC_CURVE if !requires_ec_curve => match &param.r#value {
+                KeyParameterValue::EcCurve(v) => {
+                    if let Ok(curve) = kmr_wire::keymint::EcCurve::try_from(v.0) {
+                        if version_number >= KeyMintDevice::KEY_MINT_V2
+                            || curve != kmr_wire::keymint::EcCurve::Curve25519
+                        {
+                            km_params.push(KeyParam::EcCurve(curve));
+                        }
+                    }
+                }
+                _ => return Err(ValueNotRecognized::EcCurve),
+            },
+            Tag::ML_DSA_VARIANT if !requires_mldsa_variant => {
+                if version_number < KeyMintDevice::KEY_MINT_V5 {
+                    continue;
+                }
+                match &param.r#value {
+                    KeyParameterValue::MlDsaVariant(v) => {
+                        if let Ok(variant) = kmr_wire::keymint::MlDsaVariant::try_from(v.0) {
+                            km_params.push(KeyParam::MlDsaVariant(variant));
+                        }
+                    }
+                    _ => return Err(ValueNotRecognized::MlDsaVariant),
+                }
+            }
+            _ => {
+                if let Some(km_param) = param.clone().to_km_optional(version_number)? {
+                    km_params.push(km_param);
+                }
+            }
+        }
+    }
+    Ok(km_params)
+}
+
 #[allow(non_snake_case)]
 impl IKeyMintDevice for KeyMintWrapper {
     fn begin(
@@ -780,7 +922,7 @@ impl IKeyMintDevice for KeyMintWrapper {
         crate::android::hardware::security::keymint::KeyCreationResult::KeyCreationResult,
     > {
         let version_number = resolve_hardware_profile(self.security_level).version_number;
-        let key_parameters = key_parameters_to_km(key_params, version_number)
+        let key_parameters = key_creation_parameters_to_km(key_params, version_number)
             .map_err(key_parameter_conversion_status)?;
         let attestation_key = if let Some(ak) = attestation_key {
             let key_parameters = key_parameters_to_km(&ak.attestKeyParams, version_number)
@@ -1069,7 +1211,7 @@ impl KeyMintWrapper {
         crate::android::hardware::security::keymint::KeyCreationResult::KeyCreationResult,
     > {
         let version_number = resolve_hardware_profile(self.security_level).version_number;
-        let key_parameters = key_parameters_to_km(key_params, version_number)
+        let key_parameters = key_creation_parameters_to_km(key_params, version_number)
             .map_err(key_parameter_conversion_status)?;
         let attestation_key = if let Some(ak) = attestation_key {
             let key_parameters = key_parameters_to_km(&ak.attestKeyParams, version_number)
@@ -2136,6 +2278,113 @@ mod tests {
             &unrecognized,
         );
         assert_eq!(aes_begin.error_code, ErrorCode::UNSUPPORTED_BLOCK_MODE.0);
+    }
+
+    #[test]
+    fn key_creation_params_ignore_irrelevant_out_of_domain_enums_and_reject_relevant_ones() {
+        use crate::android::hardware::security::keymint::{
+            Algorithm::Algorithm, BlockMode::BlockMode, Digest::Digest, EcCurve::EcCurve,
+            MlDsaVariant::MlDsaVariant, PaddingMode::PaddingMode,
+        };
+
+        // EC SIGN ignores out-of-domain BLOCK_MODE, PADDING, RSA_OAEP_MGF_DIGEST, ML_DSA_VARIANT.
+        let ec_sign = vec![
+            param(Tag::ALGORITHM, KeyParameterValue::Algorithm(Algorithm::EC)),
+            param(
+                Tag::PURPOSE,
+                KeyParameterValue::KeyPurpose(KeyPurpose::SIGN),
+            ),
+            param(Tag::EC_CURVE, KeyParameterValue::EcCurve(EcCurve::P_256)),
+            param(Tag::DIGEST, KeyParameterValue::Digest(Digest::SHA_2_256)),
+            param(
+                Tag::BLOCK_MODE,
+                KeyParameterValue::BlockMode(BlockMode(i32::MAX)),
+            ),
+            param(
+                Tag::PADDING,
+                KeyParameterValue::PaddingMode(PaddingMode(i32::MAX)),
+            ),
+            param(
+                Tag::RSA_OAEP_MGF_DIGEST,
+                KeyParameterValue::Digest(Digest(i32::MAX)),
+            ),
+            param(
+                Tag::ML_DSA_VARIANT,
+                KeyParameterValue::MlDsaVariant(MlDsaVariant(i32::MAX)),
+            ),
+        ];
+        let converted =
+            key_creation_parameters_to_km(&ec_sign, KeyMintDevice::KEY_MINT_V5).unwrap();
+        assert!(converted
+            .iter()
+            .any(|p| matches!(p, KeyParam::Algorithm(kmr_wire::keymint::Algorithm::Ec))));
+        assert!(!converted
+            .iter()
+            .any(|p| matches!(p, KeyParam::BlockMode(_) | KeyParam::Padding(_))));
+
+        // EC SIGN still rejects out-of-domain DIGEST and EC_CURVE.
+        let mut ec_bad_digest = ec_sign.clone();
+        ec_bad_digest.push(param(Tag::DIGEST, KeyParameterValue::Digest(Digest(999))));
+        assert!(matches!(
+            key_creation_parameters_to_km(&ec_bad_digest, KeyMintDevice::KEY_MINT_V5),
+            Err(ValueNotRecognized::Digest)
+        ));
+
+        // EC AGREE_KEY (no SIGN/VERIFY) ignores out-of-domain DIGEST.
+        let ec_agree = vec![
+            param(Tag::ALGORITHM, KeyParameterValue::Algorithm(Algorithm::EC)),
+            param(
+                Tag::PURPOSE,
+                KeyParameterValue::KeyPurpose(KeyPurpose::AGREE_KEY),
+            ),
+            param(Tag::EC_CURVE, KeyParameterValue::EcCurve(EcCurve::P_256)),
+            param(Tag::DIGEST, KeyParameterValue::Digest(Digest(i32::MAX))),
+        ];
+        assert!(key_creation_parameters_to_km(&ec_agree, KeyMintDevice::KEY_MINT_V5).is_ok());
+
+        // AES still rejects out-of-domain BLOCK_MODE, but ignores out-of-domain EC_CURVE / DIGEST.
+        let aes_ok = vec![
+            param(Tag::ALGORITHM, KeyParameterValue::Algorithm(Algorithm::AES)),
+            param(
+                Tag::PURPOSE,
+                KeyParameterValue::KeyPurpose(KeyPurpose::ENCRYPT),
+            ),
+            param(
+                Tag::BLOCK_MODE,
+                KeyParameterValue::BlockMode(BlockMode::CBC),
+            ),
+            param(
+                Tag::PADDING,
+                KeyParameterValue::PaddingMode(PaddingMode::PKCS7),
+            ),
+            param(Tag::EC_CURVE, KeyParameterValue::EcCurve(EcCurve(i32::MAX))),
+            param(Tag::DIGEST, KeyParameterValue::Digest(Digest(i32::MAX))),
+        ];
+        assert!(key_creation_parameters_to_km(&aes_ok, KeyMintDevice::KEY_MINT_V5).is_ok());
+
+        let mut aes_bad_bm = aes_ok.clone();
+        aes_bad_bm.push(param(
+            Tag::BLOCK_MODE,
+            KeyParameterValue::BlockMode(BlockMode(i32::MAX)),
+        ));
+        assert!(matches!(
+            key_creation_parameters_to_km(&aes_bad_bm, KeyMintDevice::KEY_MINT_V5),
+            Err(ValueNotRecognized::BlockMode)
+        ));
+
+        // Malformed AIDL union variant is always rejected even on irrelevant tags.
+        let ec_bad_union = vec![
+            param(Tag::ALGORITHM, KeyParameterValue::Algorithm(Algorithm::EC)),
+            param(
+                Tag::PURPOSE,
+                KeyParameterValue::KeyPurpose(KeyPurpose::SIGN),
+            ),
+            param(Tag::BLOCK_MODE, KeyParameterValue::Integer(i32::MAX)),
+        ];
+        assert!(matches!(
+            key_creation_parameters_to_km(&ec_bad_union, KeyMintDevice::KEY_MINT_V5),
+            Err(ValueNotRecognized::BlockMode)
+        ));
     }
 
     fn test_crypto() -> kmr_common::crypto::Implementation {

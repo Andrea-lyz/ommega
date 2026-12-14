@@ -145,6 +145,17 @@ fn evaluate_caller(
     filter::evaluate(&cfg.scoop, &cfg.filter, uid, package_resolution)
 }
 
+fn is_isolated_selinux_domain(sid: &str) -> bool {
+    let Some(domain) = sid.split(':').nth(2) else {
+        return false;
+    };
+    domain == "app_zygote"
+        || (domain.starts_with("isolated_")
+            && domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
 fn apply_delegated_caller_scope_with_probe(
     decision: &mut filter::FilterDecision,
     caller: &CallerInfo,
@@ -160,10 +171,7 @@ fn apply_delegated_caller_scope_with_probe(
                 | FilterReason::RejectedNotInScope
         )
         || !u32::try_from(caller.uid).is_ok_and(kmr_common::consts::is_isolated_uid)
-        || !matches!(
-            caller.sid.split(':').nth(2),
-            Some("isolated_app" | "isolated_compute_app")
-        )
+        || !is_isolated_selinux_domain(&caller.sid)
     {
         return Ok(());
     }

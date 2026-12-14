@@ -637,10 +637,16 @@ impl KeystoreService {
             .get_credential_encrypted_key_by_user_id(caller_uid.owning_user());
 
         let scope = if u32::try_from(grantee_uid).is_ok_and(is_isolated_uid) {
-            Some(
-                ProcessIdentity::for_uid(i64::from(grantee_uid))
-                    .context("Cannot bind grant to a live isolated grantee.")?,
-            )
+            match ProcessIdentity::for_uid(i64::from(grantee_uid)) {
+                Ok(identity) => Some(identity),
+                Err(error) => {
+                    log::warn!(
+                        "isolated grant for uid={} could not bind live /proc identity ({error}); recording grant without delegated scope",
+                        grantee_uid
+                    );
+                    None
+                }
+            }
         } else {
             None
         };

@@ -435,17 +435,46 @@ pub(in crate::hook) unsafe fn handle_br_transaction(
             &cfg,
             probe_ommega_delegated_scope,
         );
-        let mut request =
-            match parcel::parse_service_request(data, data_size, offsets, offsets_size, tr.code) {
-                Ok(request) => request,
-                Err(error) => {
-                    debug!(
-                        "event=decision failed to parse IKeystoreService request code=0x{:x}: {:#}",
-                        tr.code, error
-                    );
-                    return false;
+        let mut request = match parcel::parse_service_request(
+            data,
+            data_size,
+            offsets,
+            offsets_size,
+            tr.code,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                if decision.allowed
+                    && identify::is_ommega_service_route_enabled(&cfg.intercept)
+                    && identify::service_method_from_code(tr.code).is_some()
+                {
+                    let original_code = tr.code;
+                    let status = parse_error_status_code(&error);
+                    warn!(
+                            "event=decision failed to parse scoped IKeystoreService request code=0x{:x} uid={} pid={}: {:#}; blocking system fallback and returning {}",
+                            original_code, caller.uid, caller.pid, error, status
+                        );
+                    block_system_request(tr);
+                    if expects_reply {
+                        replace_top_pending(
+                            connection,
+                            PendingCall::PrecomputedParseError(PendingParseErrorCall {
+                                interface: "service",
+                                code: original_code,
+                                caller,
+                                reply: Some(PrecomputedRawReply::from_parse_error(&error)),
+                            }),
+                        );
+                    }
+                    return true;
                 }
-            };
+                debug!(
+                    "event=decision failed to parse IKeystoreService request code=0x{:x}: {:#}",
+                    tr.code, error
+                );
+                return false;
+            }
+        };
 
         let method = request.method();
         let original_code = tr.code;
@@ -673,6 +702,12 @@ pub(in crate::hook) unsafe fn handle_br_transaction(
             return false;
         };
 
+        let delegation_result = apply_delegated_caller_scope_with_probe(
+            &mut decision,
+            &caller,
+            &cfg,
+            probe_ommega_delegated_scope,
+        );
         let request = match parcel::parse_security_level_request(
             data,
             data_size,
@@ -682,6 +717,30 @@ pub(in crate::hook) unsafe fn handle_br_transaction(
         ) {
             Ok(request) => request,
             Err(error) => {
+                if decision.allowed
+                    && security_level_scoop_enabled(&cfg.intercept)
+                    && identify::security_level_method_from_code(tr.code).is_some()
+                {
+                    let original_code = tr.code;
+                    let status = parse_error_status_code(&error);
+                    warn!(
+                        "event=decision failed to parse scoped IKeystoreSecurityLevel request code=0x{:x} uid={} pid={}: {:#}; blocking system fallback and returning {}",
+                        original_code, caller.uid, caller.pid, error, status
+                    );
+                    block_system_request(tr);
+                    if expects_reply {
+                        replace_top_pending(
+                            connection,
+                            PendingCall::PrecomputedParseError(PendingParseErrorCall {
+                                interface: "security-level",
+                                code: original_code,
+                                caller,
+                                reply: Some(PrecomputedRawReply::from_parse_error(&error)),
+                            }),
+                        );
+                    }
+                    return true;
+                }
                 debug!(
                     "event=decision failed to parse IKeystoreSecurityLevel request code=0x{:x}: {:#}",
                     tr.code, error
@@ -691,12 +750,6 @@ pub(in crate::hook) unsafe fn handle_br_transaction(
         };
 
         let method = request.method();
-        let delegation_result = apply_delegated_caller_scope_with_probe(
-            &mut decision,
-            &caller,
-            &cfg,
-            probe_ommega_delegated_scope,
-        );
         let allow_unknown_ommega_route = match delegation_result.and_then(|()| {
             should_allow_ommega_grant_security_level_request_with_probe(
                 &request,
@@ -839,6 +892,29 @@ pub(in crate::hook) unsafe fn handle_br_transaction(
         ) {
             Ok(request) => request,
             Err(error) => {
+                if operation_target.route == RouteTarget::Ommega
+                    && identify::operation_method_from_code(tr.code).is_some()
+                {
+                    let original_code = tr.code;
+                    let status = parse_error_status_code(&error);
+                    warn!(
+                        "event=decision failed to parse ommega IKeystoreOperation request code=0x{:x} uid={} pid={}: {:#}; blocking system fallback and returning {}",
+                        original_code, caller.uid, caller.pid, error, status
+                    );
+                    block_system_request(tr);
+                    if expects_reply {
+                        replace_top_pending(
+                            connection,
+                            PendingCall::PrecomputedParseError(PendingParseErrorCall {
+                                interface: "operation",
+                                code: original_code,
+                                caller,
+                                reply: Some(PrecomputedRawReply::from_parse_error(&error)),
+                            }),
+                        );
+                    }
+                    return true;
+                }
                 debug!(
                     "event=decision failed to parse IKeystoreOperation request code=0x{:x}: {:#}",
                     tr.code, error

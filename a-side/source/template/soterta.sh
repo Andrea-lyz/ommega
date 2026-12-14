@@ -496,12 +496,34 @@ write_status() {
   printf '%s\n' "$body"
 }
 
+# Fast builtin check used between full converge passes so an idle watchdog
+# does not fork pgrep/service/getprop/sed every two seconds.
+settled_state_intact() {
+  if [ "$g_failures" -gt 0 ]; then
+    return 1
+  fi
+  if [ "$g_enabled" = 0 ]; then
+    [ ! -f "$FLAG" ] && [ ! -f "$MARKER" ] && [ "$g_running" = 0 ] && [ "$g_owner" != us ]
+    return $?
+  fi
+  [ -f "$FLAG" ] && [ "$g_running" = 1 ] && [ "$g_owner" = us ] &&
+    [ "$g_pid" -gt 0 ] 2>/dev/null && kill -0 "$g_pid" 2>/dev/null
+}
+
 supervise() {
   g_last_body=
   g_last_write=0
   trap 'log "watchdog stopping; rolling back"; restore_hal; write_status >/dev/null 2>&1; exit 0' INT TERM EXIT
-  log "watchdog up (poll ${POLL}s, flag $FLAG)"
+  log "watchdog up (poll ${POLL}s, heartbeat ${HEARTBEAT}s, flag $FLAG)"
+  _idle_elapsed=0
+  _settled=0
   while :; do
+    if [ "$_settled" = 1 ] && [ "$_idle_elapsed" -lt "$HEARTBEAT" ] && settled_state_intact; then
+      sleep 3
+      _idle_elapsed=$((_idle_elapsed + 3))
+      continue
+    fi
+    _idle_elapsed=0
     # Publish the requested state before a long transition, so the WebUI never
     # has to wait for a takeover to finish before it can show the switch move.
     snapshot_state
@@ -510,8 +532,14 @@ supervise() {
     snapshot_state
     write_status >/dev/null
     if [ "$g_failures" -gt 0 ]; then
+      _settled=0
       sleep 10
+    elif settled_state_intact; then
+      _settled=1
+      sleep 3
+      _idle_elapsed=3
     else
+      _settled=0
       sleep "$POLL"
     fi
   done

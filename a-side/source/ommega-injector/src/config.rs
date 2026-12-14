@@ -901,4 +901,30 @@ impl InjectorConfig {
 }
 
 #[cfg(test)]
+pub struct TestConfigGuard {
+    previous: Arc<InjectorConfig>,
+}
+
+#[cfg(test)]
+impl Drop for TestConfigGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = CONFIG.get() {
+            if let Ok(mut guard) = lock.write() {
+                *guard = Arc::clone(&self.previous);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn set_for_test(config: InjectorConfig) -> TestConfigGuard {
+    let lock = CONFIG.get_or_init(|| RwLock::new(Arc::new(InjectorConfig::default())));
+    let _ = WATCHER_STARTED.set(());
+    let mut guard = lock.write().expect("injector config lock poisoned");
+    let previous = Arc::clone(&guard);
+    *guard = Arc::new(config);
+    TestConfigGuard { previous }
+}
+
+#[cfg(test)]
 mod tests;
