@@ -23,24 +23,47 @@ before the root manager mounts module overlays and before Zygote starts,
 `ommega-capability-policy prepare` prepares:
 
 1. `system/etc/permissions/ommega-capability-mask.xml` with `<unavailable-feature>`
-   entries so Android's `SystemConfig` removes the selected features before
-   publishing capabilities and process feature caches.
+   entries when needed—specifically for `android.software.device_id_attestation`,
+   or as a fallback for `android.hardware.strongbox_keystore` when partition
+   overlays could not eliminate every on-disk StrongBox declaration (for example
+   a standalone `/odm` partition under Magisk). When partition overlays already
+   remove every StrongBox declaration cleanly and `device_id_attestation` is
+   off, `ommega-capability-mask.xml` is omitted so no `<unavailable-feature>`
+   mask file is exposed in `/system/etc/permissions/`.
 2. Targeted overlays under `/vendor` and `/odm` (placed under top-level `vendor/`
    and `odm/` on KernelSU/APatch—and mirrored into `/data/adb/metamodule/mnt/<id>`
    when `meta-overlayfs` uses a dual-directory content tree—or `system/vendor/`
    and `system/odm/` on Magisk), preserving each target file's SELinux label:
    - OEM permissions XML files under `/vendor/etc/permissions` and
-     `/odm/etc/permissions` have only the masked `<feature>` nodes removed.
+     `/odm/etc/permissions` have the masked `<feature>` nodes (and, when
+     StrongBox masking is enabled, any StrongBox-identifying XML comments)
+     removed. Files whose filename contains `strongbox` and whose remaining
+     elements are empty or already declared in non-StrongBox permissions XML
+     files are hidden with a `0,0` character-device whiteout (the standard
+     OverlayFS / Magic Mount / NoMount whiteout convention, falling back to an
+     in-place XML rewrite if device-node creation is unavailable). When a
+     whiteouted `*strongbox*` permissions XML contains a non-redundant
+     `<feature>` (such as `android.hardware.keystore.app_attest_key` when not
+     declared elsewhere), a clean sibling XML preserves that feature.
    - When StrongBox masking is enabled, VINTF device manifests
      (`<manifest ... type="device">`) under `/vendor/etc/vintf` and
-     `/odm/etc/vintf` have only `strongbox` instances removed from KeyMint,
-     SharedSecret, Keymaster, and vendor KeyMint extension HAL entries.
-     Standalone StrongBox fragments become valid empty device manifests
-     (`<manifest version="1.0" type="device"/>`); merged manifests keep every
-     `default` TEE and unrelated HAL entry intact. A manifest whose pruning
-     would leave an instance-less `override="true"` HAL is left unchanged,
-     because libvintf treats such an entry as disabling every same-name HAL.
-     Compatibility matrices and framework manifests are never touched.
+     `/odm/etc/vintf` have only `strongbox` instances (and StrongBox-identifying
+     comments) removed from KeyMint, SharedSecret, Keymaster, and vendor KeyMint
+     extension HAL entries. Emptied fragment files under `*/etc/vintf/manifest/`
+     are hidden with a `0,0` whiteout (with an empty device manifest fallback);
+     merged manifests keep every `default` TEE and unrelated HAL entry intact
+     and preserve original file timestamps. A manifest whose pruning would leave
+     an instance-less `override="true"` HAL is left unchanged, because libvintf
+     treats such an entry as disabling every same-name HAL. Compatibility
+     matrices and framework manifests are never touched.
+   - When StrongBox masking is enabled, isolated StrongBox-only init `.rc` files
+     under `/vendor/etc/init` and `/odm/etc/init` (filename containing
+     `strongbox` and defining only StrongBox HAL service(s) with no TEE-default
+     or protected subsystem co-hosting) are hidden with a `0,0` whiteout after
+     `prepare` snapshots the pre-mount init service definitions for this boot.
+     Android `init` has already parsed `.rc` files prior to `post-fs-data`, and
+     post-boot `hal-apply` / `status` merge the pre-mount snapshot so StrongBox
+     HAL ownership classification and stop/restore remain intact.
    - Overlays are written as a recoverable batch: the module's overlay manifest
      lists every file before it is written, so an interrupted run is cleaned up
      by the next one. A file whose overlay or SELinux label cannot be written is
@@ -68,7 +91,8 @@ change takes effect after the next restart.
 
 No LSPosed or Zygisk component is used by this feature. Vendor hard-coded feature
 answers may bypass `SystemConfig` and need firmware-specific validation. Read-only
-`ro.strongbox.*` system properties are left unchanged.
+`ro.strongbox.*` system properties are left unchanged because deleting them via
+`resetprop --delete` leaves trie holes in `/dev/__properties__/`.
 
 When StrongBox masking is active in the current boot, Ommega aligns the
 PackageManager, Keystore2 and VINTF surfaces—and, when the HAL stop sub-option is

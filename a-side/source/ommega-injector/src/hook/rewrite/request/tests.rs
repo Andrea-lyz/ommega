@@ -814,3 +814,30 @@ fn scoped_service_parse_error_blocks_system_fallback_with_aosp_status() {
     assert_eq!(tr.code, service_tx::r#getKeyEntry);
     let _ = take_top_pending(fd);
 }
+
+#[test]
+fn strongbox_unavailable_reply_includes_aosp_error_message() {
+    let PrecomputedServiceReply::Error(status) = strongbox_unavailable_reply() else {
+        panic!("expected service-specific error status");
+    };
+    assert_eq!(
+        status.exception_code(),
+        rsbinder::ExceptionCode::ServiceSpecific
+    );
+    assert_eq!(
+        status.service_specific_error(),
+        crate::android::hardware::security::keymint::ErrorCode::ErrorCode::HARDWARE_TYPE_UNAVAILABLE
+            .0
+    );
+    let msg = status.to_string();
+    assert!(
+        msg.contains("system/security/keystore2/src/service.rs"),
+        "expected AOSP service.rs provenance in status description, got: {msg}"
+    );
+    let reply = parcel::build_status_reply(&status).unwrap();
+    assert!(
+        reply.data_size() > 24,
+        "GetSecurityLevel(STRONGBOX) error parcel must carry non-empty message body, got {} bytes",
+        reply.data_size()
+    );
+}

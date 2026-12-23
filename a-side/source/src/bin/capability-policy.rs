@@ -5,14 +5,18 @@ use anyhow::{anyhow, Context, Result};
 use kmr_common::capability_mask::{
     hal::{
         classify_strongbox_hal, has_strongbox_registered, has_tee_registered,
-        is_strongbox_instance_name, is_valid_init_service_name, scan_init_rc_services, HalDecision,
-        HalEnvironment, HalRuntimeState, LiveProcess, ServiceRegistry, HAL_STATE_PATH,
+        is_strongbox_instance_name, is_valid_init_service_name, merge_service_definitions,
+        scan_init_rc_services, scan_visible_strongbox_init_rc, HalDecision, HalEnvironment,
+        HalRuntimeState, InitServiceDef, LiveProcess, ServiceRegistry, HAL_STATE_PATH,
         OVERLAY_MANIFEST_NAME, PREPARE_SUMMARY_PATH, STATUS_RESTORED_TEMPORARILY,
         STATUS_RESTORE_FAILED, STATUS_STOPPED, STATUS_STOPPING, STATUS_STOP_INCOMPLETE,
         STRONGBOX_KEYMINT_SERVICE,
     },
-    mounted_config_from_path,
-    xml::{discover_overlay_candidates, scan_visible_strongbox_vintf, OverlayKind},
+    xml::{
+        discover_overlay_candidates, has_unmasked_strongbox_feature_outside_overlays,
+        scan_visible_strongbox_permissions, scan_visible_strongbox_vintf, OverlayContent,
+        OverlayKind,
+    },
     Config, CONFIG_PATH, MAX_CONFIG, MOUNTED_XML_PATH, XML_PATH,
 };
 use kmr_common::runtime::fs::{
@@ -86,8 +90,17 @@ struct PrepareSummary {
     device_id_attestation: bool,
     /// Boot-time snapshot of the opt-in StrongBox HAL stop.
     strongbox_hal_stop: bool,
+    /// True when partition overlays eliminated every on-disk StrongBox
+    /// feature declaration, allowing `<unavailable-feature>` to be omitted
+    /// from `/system/etc/permissions/ommega-capability-mask.xml`.
+    strongbox_via_partition_overlay: bool,
     vintf_overlays: Vec<String>,
     permission_overlays: Vec<String>,
+    init_rc_overlays: Vec<String>,
+    /// Pre-mount snapshot of init `.rc` service definitions captured at
+    /// `post-fs-data` before StrongBox `.rc` whiteouts are mounted, so
+    /// post-boot `hal-apply` and `status` still see the StrongBox init service.
+    init_services: Vec<InitServiceDef>,
     layout: String,
     /// `not_used`, `mirrored`, `missing` (meta-overlayfs mount tree absent
     /// during post-fs-data) or `failed`.
@@ -102,8 +115,10 @@ struct PrepareSummary {
 struct TreeOutcome {
     vintf_overlays: Vec<String>,
     permission_overlays: Vec<String>,
+    init_rc_overlays: Vec<String>,
     unsupported_overlays: Vec<String>,
     overlay_errors: Vec<String>,
+    strongbox_via_partition_overlay: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,6 +457,149 @@ fn write_system_xml(
     Ok(())
 }
 
+fn remove_system_xml(module_root: &Path) {
+    let rel = Path::new(XML_PATH);
+    let path = module_root.join(rel);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            eprintln!("warning: failed to remove {}: {error}", path.display());
+            return;
+        }
+    }
+    let mut cur = rel.parent();
+    while let Some(dir_rel) = cur {
+        if dir_rel.as_os_str().is_empty() {
+            break;
+        }
+        if fs::remove_dir(module_root.join(dir_rel)).is_err() {
+            break;
+        }
+        cur = dir_rel.parent();
+    }
+}
+
+#[cfg(unix)]
+fn write_whiteout_node(path: &Path, owner_uid: u32, owner_gid: u32) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("whiteout");
+    let temp_path = parent.join(format!(".{file_name}.wo-{}", std::process::id()));
+    let _ = fs::remove_file(&temp_path);
+    let c_temp = CString::new(temp_path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+    let rc = unsafe { libc::mknod(c_temp.as_ptr(), libc::S_IFCHR, 0 as libc::dev_t) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = (|| {
+        if unsafe { libc::lchown(c_temp.as_ptr(), owner_uid, owner_gid) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        fs::rename(&temp_path, path)?;
+        fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn write_whiteout_node(_path: &Path, _owner_uid: u32, _owner_gid: u32) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "whiteout nodes require unix",
+    ))
+}
+
+#[cfg(unix)]
+fn copy_timestamps_from_original(target: &Path, original: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(original) else {
+        return;
+    };
+    let Ok(c_target) = CString::new(target.as_os_str().as_bytes()) else {
+        return;
+    };
+    let times = [
+        libc::timespec {
+            tv_sec: meta.atime() as libc::time_t,
+            tv_nsec: meta.atime_nsec() as libc::c_long,
+        },
+        libc::timespec {
+            tv_sec: meta.mtime() as libc::time_t,
+            tv_nsec: meta.mtime_nsec() as libc::c_long,
+        },
+    ];
+    unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_target.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn copy_timestamps_from_original(_target: &Path, _original: &Path) {}
+
+struct OverlayWriteContext<'a> {
+    module_root: &'a Path,
+    device_root: &'a Path,
+    owner: (u32, u32),
+    require_labels: bool,
+    fallback_ctx: &'a [u8],
+}
+
+fn write_and_label_xml(
+    ctx: &OverlayWriteContext<'_>,
+    mod_rel: &Path,
+    original_path: &Path,
+    xml: &str,
+) -> bool {
+    let target_path = ctx.module_root.join(mod_rel);
+    if let Err(error) = atomic_replace_preserving_metadata(
+        &target_path,
+        xml.as_bytes(),
+        0o644,
+        ctx.owner.0,
+        ctx.owner.1,
+    ) {
+        eprintln!(
+            "warning: failed to write capability overlay {}: {error:#}",
+            target_path.display()
+        );
+        return false;
+    }
+    let file_labelled =
+        apply_selinux_context_for_file(&target_path, original_path, ctx.fallback_ctx);
+    let dirs_labelled = apply_selinux_context_for_ancestors(
+        ctx.module_root,
+        mod_rel,
+        ctx.device_root,
+        ctx.fallback_ctx,
+    );
+    if ctx.require_labels && !(file_labelled && dirs_labelled) {
+        eprintln!(
+            "warning: failed to label capability overlay {}",
+            target_path.display()
+        );
+        return false;
+    }
+    copy_timestamps_from_original(&target_path, original_path);
+    true
+}
+
 /// Write the module's partition overlays as a recoverable batch: the overlay
 /// manifest lists every file that may exist before that file is touched, so an
 /// interrupted run is fully cleaned up by the next one.
@@ -454,10 +612,9 @@ fn write_module_tree(
     require_labels: bool,
 ) -> Result<TreeOutcome> {
     let (owner_uid, owner_gid) = owner;
-    write_system_xml(module_root, config, owner_uid, owner_gid)?;
-
     let previous = read_overlay_manifest(module_root);
     let mut outcome = TreeOutcome::default();
+    let mut permission_overlay_issues = false;
     let mut planned = Vec::new();
     for candidate in discover_overlay_candidates(device_root, config) {
         let device_display = format!(
@@ -468,52 +625,137 @@ fn write_module_tree(
             module_overlay_relative_path(device_root, &candidate.relative_path, layout)
                 .filter(|rel| is_safe_manifest_entry(rel))
         else {
+            if candidate.kind == OverlayKind::OemPermissions {
+                permission_overlay_issues = true;
+            }
             outcome.unsupported_overlays.push(device_display);
             continue;
         };
         let entry = mod_rel.to_string_lossy().replace('\\', "/");
-        planned.push((entry, mod_rel, device_display, candidate));
+        let companion_plan = match &candidate.content {
+            OverlayContent::Whiteout {
+                companion: Some(comp),
+                ..
+            } => module_overlay_relative_path(device_root, &comp.relative_path, layout)
+                .filter(|rel| is_safe_manifest_entry(rel))
+                .map(|rel| {
+                    let comp_entry = rel.to_string_lossy().replace('\\', "/");
+                    (comp_entry, rel)
+                }),
+            _ => None,
+        };
+        planned.push((entry, mod_rel, device_display, companion_plan, candidate));
     }
 
     let mut journal = previous;
-    journal.extend(planned.iter().map(|(entry, ..)| entry.clone()));
+    for (entry, _, _, companion_plan, _) in &planned {
+        journal.insert(entry.clone());
+        if let Some((comp_entry, _)) = companion_plan {
+            journal.insert(comp_entry.clone());
+        }
+    }
     write_overlay_manifest(module_root, &journal, owner_uid, owner_gid)?;
 
     let fallback_ctx = b"u:object_r:vendor_configs_file:s0\0";
+    let write_ctx = OverlayWriteContext {
+        module_root,
+        device_root,
+        owner,
+        require_labels,
+        fallback_ctx,
+    };
     let mut written = BTreeSet::new();
-    for (entry, mod_rel, device_display, candidate) in planned {
+    for (entry, mod_rel, device_display, companion_plan, candidate) in planned {
         let target_path = module_root.join(&mod_rel);
         let original_path = device_root.join(&candidate.relative_path);
-        if let Err(error) = atomic_replace_preserving_metadata(
-            &target_path,
-            candidate.rewritten_xml.as_bytes(),
-            0o644,
-            owner_uid,
-            owner_gid,
-        ) {
-            eprintln!(
-                "warning: failed to write capability overlay {}: {error:#}",
-                target_path.display()
-            );
+        let ok = match candidate.content {
+            OverlayContent::Xml(xml) => {
+                if write_and_label_xml(&write_ctx, &mod_rel, &original_path, &xml) {
+                    written.insert(entry);
+                    true
+                } else {
+                    false
+                }
+            }
+            OverlayContent::Whiteout {
+                fallback_xml,
+                companion,
+            } => {
+                let whiteout_allowed = companion.is_none() || companion_plan.is_some();
+                let whiteout_ok = if whiteout_allowed {
+                    match write_whiteout_node(&target_path, owner_uid, owner_gid) {
+                        Ok(()) => {
+                            let file_labelled = apply_selinux_context_for_file(
+                                &target_path,
+                                &original_path,
+                                fallback_ctx,
+                            );
+                            let dirs_labelled = apply_selinux_context_for_ancestors(
+                                module_root,
+                                &mod_rel,
+                                device_root,
+                                fallback_ctx,
+                            );
+                            if require_labels && !(file_labelled && dirs_labelled) {
+                                eprintln!(
+                                    "warning: failed to label capability whiteout {}",
+                                    target_path.display()
+                                );
+                                false
+                            } else if let (Some(comp), Some((comp_entry, comp_mod_rel))) =
+                                (companion, companion_plan)
+                            {
+                                if write_and_label_xml(
+                                    &write_ctx,
+                                    &comp_mod_rel,
+                                    &original_path,
+                                    &comp.xml,
+                                ) {
+                                    written.insert(comp_entry);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                true
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "warning: failed to create capability whiteout {} ({error:#}); falling back to XML rewrite",
+                                target_path.display()
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+
+                if whiteout_ok
+                    || fallback_xml.as_deref().is_some_and(|xml| {
+                        write_and_label_xml(&write_ctx, &mod_rel, &original_path, xml)
+                    })
+                {
+                    written.insert(entry);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if !ok {
+            if candidate.kind == OverlayKind::OemPermissions {
+                permission_overlay_issues = true;
+            }
             outcome.overlay_errors.push(device_display);
             continue;
         }
-        let file_labelled =
-            apply_selinux_context_for_file(&target_path, &original_path, fallback_ctx);
-        let dirs_labelled =
-            apply_selinux_context_for_ancestors(module_root, &mod_rel, device_root, fallback_ctx);
-        if require_labels && !(file_labelled && dirs_labelled) {
-            eprintln!(
-                "warning: failed to label capability overlay {}",
-                target_path.display()
-            );
-            outcome.overlay_errors.push(device_display);
-            continue;
-        }
-        written.insert(entry);
         match candidate.kind {
             OverlayKind::VintfDeviceManifest => outcome.vintf_overlays.push(device_display),
             OverlayKind::OemPermissions => outcome.permission_overlays.push(device_display),
+            OverlayKind::InitRc => outcome.init_rc_overlays.push(device_display),
         }
     }
 
@@ -521,6 +763,31 @@ fn write_module_tree(
     let mut recorded = remove_overlay_entries(module_root, stale);
     recorded.extend(written);
     write_overlay_manifest(module_root, &recorded, owner_uid, owner_gid)?;
+
+    // When partition overlays already eliminated every on-disk
+    // `android.hardware.strongbox_keystore` feature declaration (with zero
+    // unsupported/failed permissions overlays), omit `<unavailable-feature>`
+    // for StrongBox so `/system/etc/permissions/ommega-capability-mask.xml`
+    // does not expose an explicit feature-mask marker to untrusted apps.
+    let strongbox_covered = config.strongbox
+        && !permission_overlay_issues
+        && !has_unmasked_strongbox_feature_outside_overlays(
+            device_root,
+            &outcome.permission_overlays,
+        );
+    outcome.strongbox_via_partition_overlay = strongbox_covered;
+
+    let system_xml_config = Config {
+        strongbox: config.strongbox && !strongbox_covered,
+        device_id_attestation: config.device_id_attestation,
+        strongbox_hal_stop: false,
+    };
+    if system_xml_config.strongbox || system_xml_config.device_id_attestation {
+        write_system_xml(module_root, system_xml_config, owner_uid, owner_gid)?;
+    } else {
+        remove_system_xml(module_root);
+    }
+
     Ok(outcome)
 }
 
@@ -587,18 +854,32 @@ fn prepare(module: &Path) -> Result<()> {
     // Never leave a previous boot's mask behind when a hand-edited policy is invalid.
     let config = desired.as_ref().copied().unwrap_or_default();
 
-    if read_prepare_summary_for_current_boot().is_some() {
+    if let Some(summary) = read_prepare_summary_for_current_boot() {
         // Lifecycle replay inside the same kernel boot: the module tree is
         // already mounted, so /vendor and /odm show the overlays themselves.
         // Rewriting or cleaning them now would read the overlay view and
         // modify mounted lower files. Partition overlays change on the next
         // cold boot only.
-        write_system_xml(module, config, 0, 0)?;
+        let system_xml_config = Config {
+            strongbox: config.strongbox && !summary.strongbox_via_partition_overlay,
+            device_id_attestation: config.device_id_attestation,
+            strongbox_hal_stop: false,
+        };
+        if system_xml_config.strongbox || system_xml_config.device_id_attestation {
+            write_system_xml(module, system_xml_config, 0, 0)?;
+        } else {
+            remove_system_xml(module);
+        }
         desired?;
         return Ok(());
     }
 
     let device_root = Path::new("/");
+    let init_services = if config.strongbox {
+        scan_init_rc_services(device_root)
+    } else {
+        Vec::new()
+    };
     let layout = detect_overlay_layout(device_root);
     let mut outcome = write_module_tree(module, device_root, config, layout, (0, 0), true)?;
 
@@ -627,8 +908,11 @@ fn prepare(module: &Path) -> Result<()> {
         strongbox: config.strongbox,
         device_id_attestation: config.device_id_attestation,
         strongbox_hal_stop: config.hal_stop_enabled(),
+        strongbox_via_partition_overlay: outcome.strongbox_via_partition_overlay,
         vintf_overlays: outcome.vintf_overlays,
         permission_overlays: outcome.permission_overlays,
+        init_rc_overlays: outcome.init_rc_overlays,
+        init_services,
         layout: layout.as_str().to_string(),
         metamodule_mirror: metamodule_mirror.to_string(),
         unsupported_overlays: outcome.unsupported_overlays,
@@ -797,7 +1081,13 @@ fn read_live_process(pid: u32) -> Option<LiveProcess> {
 }
 
 fn collect_hal_environment() -> HalEnvironment {
-    let services = scan_init_rc_services(Path::new("/"));
+    let mut services = scan_init_rc_services(Path::new("/"));
+    if let Some(summary) = read_prepare_summary_for_current_boot() {
+        if !summary.init_services.is_empty() {
+            services.extend(summary.init_services);
+            services = merge_service_definitions(services);
+        }
+    }
     let mut service_states = BTreeMap::new();
     let mut init_pids = BTreeMap::new();
     for svc in &services {
@@ -1106,14 +1396,56 @@ enum ApplyMode {
     Resume,
 }
 
+/// Resolve the capability mask that is provably active in this boot.
+///
+/// When `prepare` omitted `<unavailable-feature name="android.hardware.strongbox_keystore" />`
+/// because partition overlays removed every OEM StrongBox declaration, StrongBox
+/// masking is counted as mounted only after verifying live on disk that no
+/// StrongBox permissions file/declaration remains visible.
+fn resolve_mounted_config(
+    prepare_summary: Option<&PrepareSummary>,
+    visible_permissions: &[String],
+) -> (Option<Config>, Option<String>) {
+    let (mut mounted, mount_error) = match fs::read_to_string(MOUNTED_XML_PATH) {
+        Ok(xml) => match Config::from_xml(&xml) {
+            Ok(active) => (Some(active), None),
+            Err(error) => (None, Some(error.to_owned())),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+
+    if let Some(summary) = prepare_summary {
+        if summary.strongbox && summary.strongbox_via_partition_overlay {
+            if visible_permissions.is_empty() && mount_error.is_none() {
+                let mut active = mounted.unwrap_or_default();
+                active.strongbox = true;
+                mounted = Some(active);
+            }
+        } else if !summary.strongbox
+            && !summary.device_id_attestation
+            && mounted.is_none()
+            && mount_error.is_none()
+        {
+            mounted = Some(Config::default());
+        }
+    }
+
+    (mounted, mount_error)
+}
+
 fn hal_apply(mode: ApplyMode) -> Result<i32> {
     let boot_id = read_boot_id();
 
-    // Never stop StrongBox HAL unless the active boot's mounted permissions XML
-    // confirms StrongBox masking is enabled. Saving a draft in WebUI only edits
-    // the persisted config and never alters the mounted XML before reboot.
-    let prepared_strongbox = read_prepare_summary_for_current_boot().is_some_and(|s| s.strongbox);
-    match mounted_config_from_path(Path::new(MOUNTED_XML_PATH)) {
+    // Never stop StrongBox HAL unless the active boot confirms StrongBox
+    // masking is mounted (via system XML or verified partition overlays).
+    // Saving a draft in WebUI only edits the persisted config and never alters
+    // the active boot before reboot.
+    let prepare_summary = read_prepare_summary_for_current_boot();
+    let prepared_strongbox = prepare_summary.as_ref().is_some_and(|s| s.strongbox);
+    let visible_permissions = scan_visible_strongbox_permissions(Path::new("/"));
+    let (mounted_cfg, _) = resolve_mounted_config(prepare_summary.as_ref(), &visible_permissions);
+    match mounted_cfg {
         Some(cfg) if cfg.strongbox => {}
         None if prepared_strongbox && mode == ApplyMode::Boot => {
             let _lock = acquire_hal_lock()?;
@@ -1123,7 +1455,7 @@ fn hal_apply(mode: ApplyMode) -> Result<i32> {
                 false,
                 "skipped_unmounted",
                 false,
-                "System capability mask XML is not mounted in this boot; keeping StrongBox HAL running",
+                "System capability mask overlay is not mounted in this boot; keeping StrongBox HAL running",
             ))?;
             return Ok(EXIT_OK);
         }
@@ -1436,24 +1768,24 @@ fn hal_restore(temporary: bool) -> Result<i32> {
 fn build_status_json() -> Result<Value> {
     let original = read_config()?;
     let config = parse_config(original.as_deref())?;
-    let mounted = fs::read_to_string(format!("/{XML_PATH}"));
-    let (mounted_config, mount_error) = match mounted {
-        Ok(xml) => match Config::from_xml(&xml) {
-            Ok(active) => (Some(config_json(active)), None),
-            Err(error) => (None, Some(error.to_owned())),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
-        Err(error) => (None, Some(error.to_string())),
-    };
-
-    let prepare_summary = read_prepare_summary_for_current_boot().unwrap_or_default();
-    let hal_stop_active = prepare_summary.strongbox && prepare_summary.strongbox_hal_stop;
+    let current_prepare = read_prepare_summary_for_current_boot();
     let visible_vintf = scan_visible_strongbox_vintf(Path::new("/"));
+    let visible_permissions = scan_visible_strongbox_permissions(Path::new("/"));
+    let visible_init_rc = scan_visible_strongbox_init_rc(Path::new("/"));
+    let (resolved_mounted, mount_error) =
+        resolve_mounted_config(current_prepare.as_ref(), &visible_permissions);
+    let mounted_config = resolved_mounted.map(config_json);
+
+    let prepare_summary = current_prepare.unwrap_or_default();
+    let hal_stop_active = prepare_summary.strongbox && prepare_summary.strongbox_hal_stop;
     let vintf_json = json!({
         "declared_on_disk": !visible_vintf.is_empty(),
         "visible_paths": visible_vintf,
+        "visible_permissions": visible_permissions,
+        "visible_init_rc": visible_init_rc,
         "overlaid_vintf": prepare_summary.vintf_overlays,
         "overlaid_permissions": prepare_summary.permission_overlays,
+        "overlaid_init_rc": prepare_summary.init_rc_overlays,
         "unsupported_overlays": prepare_summary.unsupported_overlays,
         "overlay_errors": prepare_summary.overlay_errors,
         "metamodule_mirror": prepare_summary.metamodule_mirror,
@@ -1680,13 +2012,34 @@ mod tests {
             outcome.permission_overlays,
             vec!["/odm/etc/permissions/sb-feature.xml"]
         );
-        assert!(module_root
-            .join("odm/etc/vintf/manifest/keymint-sb.xml")
-            .is_file());
+        assert!(outcome.strongbox_via_partition_overlay);
+        assert!(
+            !module_root.join(XML_PATH).exists(),
+            "system capability mask XML must be omitted when partition overlays cover StrongBox"
+        );
+        assert!(
+            fs::symlink_metadata(module_root.join("odm/etc/vintf/manifest/keymint-sb.xml")).is_ok()
+        );
         assert!(module_root
             .join("odm/etc/permissions/sb-feature.xml")
             .is_file());
         assert!(module_root.join(OVERLAY_MANIFEST_NAME).is_file());
+
+        // Under Magisk, standalone /odm cannot be mounted, so system XML fallback is written.
+        let magisk_outcome = write_module_tree(
+            &module_root,
+            &device_root,
+            enabled,
+            OverlayLayout::MagiskUnderSystem,
+            (uid, gid),
+            false,
+        )
+        .unwrap();
+        assert!(!magisk_outcome.strongbox_via_partition_overlay);
+        assert!(!magisk_outcome.unsupported_overlays.is_empty());
+        assert!(module_root.join(XML_PATH).is_file());
+        let magisk_xml = fs::read_to_string(module_root.join(XML_PATH)).unwrap();
+        assert!(magisk_xml.contains("android.hardware.strongbox_keystore"));
 
         // A file left behind by an interrupted run is still recorded, so the
         // next run removes it even when the switch is now off.
@@ -1694,6 +2047,7 @@ mod tests {
         let mut journal = read_overlay_manifest(&module_root);
         journal.insert(orphan.to_string());
         write_overlay_manifest(&module_root, &journal, uid, gid).unwrap();
+        fs::create_dir_all(module_root.join("odm/etc/vintf/manifest")).unwrap();
         fs::write(module_root.join(orphan), "<manifest/>").unwrap();
 
         // Turning the switch off removes all generated overlays and prunes empty dirs.
@@ -1711,7 +2065,136 @@ mod tests {
         assert!(!module_root.join(orphan).exists());
         assert!(!module_root.join("odm").exists());
         assert!(!module_root.join(OVERLAY_MANIFEST_NAME).exists());
-        assert!(module_root.join(XML_PATH).is_file());
+        assert!(!module_root.join(XML_PATH).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_module_tree_whiteouts_strongbox_files_and_cleans_up_on_disable() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let base = std::env::temp_dir().join(format!(
+            "ommega-cap-whiteout-tree-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let device_root = base.join("device");
+        let module_root = base.join("module");
+        fs::create_dir_all(device_root.join("odm/etc/vintf/manifest")).unwrap();
+        fs::create_dir_all(device_root.join("odm/etc/permissions")).unwrap();
+        fs::create_dir_all(device_root.join("odm/etc/init")).unwrap();
+        fs::create_dir_all(&module_root).unwrap();
+
+        let vintf_rel =
+            "odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml";
+        let perm_rel =
+            "odm/etc/permissions/android.hardware.hardware_keystore.jc-strongbox-keymint3.nxp.xml";
+        let init_rc_rel =
+            "odm/etc/init/android.hardware.security.keymint3-service.strongbox.nxp.qcom.rc";
+        let companion_rel = "odm/etc/permissions/android.hardware.hardware_keystore.features.xml";
+
+        fs::write(
+            device_root.join(vintf_rel),
+            r#"<manifest version="1.0" type="device"><hal format="aidl"><name>android.hardware.security.keymint</name><version>3</version><fqname>IKeyMintDevice/strongbox</fqname></hal></manifest>"#,
+        )
+        .unwrap();
+        fs::write(
+            device_root.join(perm_rel),
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<!-- Feature for devices with Keymaster in StrongBox. -->
+<permissions>
+  <feature name="android.hardware.strongbox_keystore" version="300"/>
+  <feature name="android.hardware.keystore.app_attest_key"/>
+</permissions>
+"#,
+        )
+        .unwrap();
+        fs::write(
+            device_root.join(init_rc_rel),
+            r#"service vendor.keymint-strongbox /odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp
+    class early_hal
+"#,
+        )
+        .unwrap();
+
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let enabled = Config {
+            strongbox: true,
+            device_id_attestation: false,
+            ..Config::default()
+        };
+        let outcome = write_module_tree(
+            &module_root,
+            &device_root,
+            enabled,
+            OverlayLayout::KsuTopLevel,
+            (uid, gid),
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.vintf_overlays, vec![format!("/{vintf_rel}")]);
+        assert_eq!(outcome.permission_overlays, vec![format!("/{perm_rel}")]);
+        assert!(outcome.strongbox_via_partition_overlay);
+        assert!(!module_root.join(XML_PATH).exists());
+
+        let vintf_meta = fs::symlink_metadata(module_root.join(vintf_rel)).unwrap();
+        let perm_meta = fs::symlink_metadata(module_root.join(perm_rel)).unwrap();
+        #[cfg(unix)]
+        if uid == 0 {
+            assert_eq!(outcome.init_rc_overlays, vec![format!("/{init_rc_rel}")]);
+            let rc_meta = fs::symlink_metadata(module_root.join(init_rc_rel)).unwrap();
+            assert!(rc_meta.file_type().is_char_device());
+            assert_eq!(rc_meta.rdev(), 0);
+            assert!(vintf_meta.file_type().is_char_device());
+            assert_eq!(vintf_meta.rdev(), 0);
+            assert!(perm_meta.file_type().is_char_device());
+            assert_eq!(perm_meta.rdev(), 0);
+            let comp_text = fs::read_to_string(module_root.join(companion_rel)).unwrap();
+            assert!(comp_text.contains("android.hardware.keystore.app_attest_key"));
+            assert!(!comp_text.to_ascii_lowercase().contains("strongbox"));
+
+            // Replacing a 0,0 whiteout with a regular file must restore mode 0644, not 0000.
+            atomic_replace_preserving_metadata(
+                &module_root.join(vintf_rel),
+                b"<manifest version=\"1.0\" type=\"device\"/>\n",
+                0o644,
+                uid,
+                gid,
+            )
+            .unwrap();
+            let replaced = fs::symlink_metadata(module_root.join(vintf_rel)).unwrap();
+            assert!(replaced.is_file());
+            assert_eq!(replaced.mode() & 0o777, 0o644);
+        } else {
+            assert!(outcome.init_rc_overlays.is_empty());
+            assert!(!module_root.join(init_rc_rel).exists());
+            assert!(vintf_meta.is_file());
+            assert!(perm_meta.is_file());
+            let perm_text = fs::read_to_string(module_root.join(perm_rel)).unwrap();
+            assert!(!perm_text.to_ascii_lowercase().contains("strongbox"));
+        }
+
+        // Disabling removes whiteouts, companions, and empty directories.
+        let off = write_module_tree(
+            &module_root,
+            &device_root,
+            Config::default(),
+            OverlayLayout::KsuTopLevel,
+            (uid, gid),
+            false,
+        )
+        .unwrap();
+        assert!(off.vintf_overlays.is_empty());
+        assert!(off.permission_overlays.is_empty());
+        assert!(off.init_rc_overlays.is_empty());
+        assert!(!module_root.join(vintf_rel).exists());
+        assert!(!module_root.join(perm_rel).exists());
+        assert!(!module_root.join(init_rc_rel).exists());
+        assert!(!module_root.join(companion_rel).exists());
+        assert!(!module_root.join("odm").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

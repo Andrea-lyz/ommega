@@ -62,7 +62,8 @@ const FORBIDDEN_DEFAULT_INTERFACES: &[&str] = &[
     "iremotelyprovisionedcomponent/default",
 ];
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct InitServiceDef {
     pub source_path: PathBuf,
     pub name: String,
@@ -417,6 +418,68 @@ fn is_strongbox_candidate(svc: &InitServiceDef) -> bool {
         || combined.contains("citadel")
         || combined.contains("dauntless");
     is_km && is_se_variant
+}
+
+/// True when an init `.rc` file is dedicated solely to isolated StrongBox
+/// HAL service(s) (filename mentions `strongbox`, at least one service defined,
+/// and every service is a StrongBox candidate with no protected or TEE-default
+/// co-hosting). Safe to hide via whiteout after `init` has already parsed `.rc`
+/// files before `post-fs-data`.
+pub fn is_strongbox_only_init_rc(source_path: &Path, content: &str) -> bool {
+    let is_rc = source_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rc"));
+    let mentions_strongbox = source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().contains("strongbox"));
+    if !is_rc || !mentions_strongbox {
+        return false;
+    }
+    let defs = parse_init_rc(source_path, content);
+    !defs.is_empty()
+        && defs
+            .iter()
+            .all(|svc| is_strongbox_candidate(svc) && forbidden_reason_for_service(svc).is_none())
+}
+
+/// Discover `/vendor/etc/init/*.rc` and `/odm/etc/init/*.rc` files that define
+/// only isolated StrongBox HAL service(s).
+pub fn discover_strongbox_init_rc_paths(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir_rel in ["vendor/etc/init", "odm/etc/init"] {
+        let dir = root.join(dir_rel);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if is_strongbox_only_init_rc(&path, &text) {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Inspect live `/vendor/etc/init` and `/odm/etc/init` under `root` for
+/// visible StrongBox-only `.rc` files.
+pub fn scan_visible_strongbox_init_rc(root: &Path) -> Vec<String> {
+    discover_strongbox_init_rc_paths(root)
+        .into_iter()
+        .map(|rel| format!("/{}", rel.to_string_lossy().replace('\\', "/")))
+        .collect()
 }
 
 fn is_tee_keymint_service(svc: &InitServiceDef) -> bool {
@@ -1200,5 +1263,36 @@ service vendor.keymint-spu /vendor/bin/hw/android.hardware.security.keymint-serv
         };
         assert!(bad.serialize().is_err());
         assert!(HalRuntimeState::parse("version=1\nservice=bad/name\n").is_err());
+    }
+
+    #[test]
+    fn strongbox_only_init_rc_classifier_accepts_isolated_and_rejects_cohosted() {
+        let pjz110_rc = r#"
+service vendor.keymint-strongbox /odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp
+    class early_hal
+    user vendor_nxp_strongbox
+    group vendor_nxp_strongbox nfc drmrpc
+"#;
+        assert!(is_strongbox_only_init_rc(
+            Path::new(
+                "odm/etc/init/android.hardware.security.keymint3-service.strongbox.nxp.qcom.rc"
+            ),
+            pjz110_rc
+        ));
+        assert!(!is_strongbox_only_init_rc(
+            Path::new("vendor/etc/init/android.hardware.security.keymint-service-qti.rc"),
+            pjz110_rc
+        ));
+
+        let cohosted_rc = r#"
+service vendor.keymint-strongbox /odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp
+    class early_hal
+    interface aidl android.hardware.security.keymint.IKeyMintDevice/strongbox
+    interface aidl android.hardware.weaver.IWeaver/default
+"#;
+        assert!(!is_strongbox_only_init_rc(
+            Path::new("odm/etc/init/android.hardware.security.keymint3-service.strongbox.rc"),
+            cohosted_rc
+        ));
     }
 }

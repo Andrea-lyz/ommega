@@ -64,8 +64,11 @@ pub fn atomic_replace_preserving_metadata(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     fs::create_dir_all(parent)?;
 
-    let (mode, uid, gid) = match fs::metadata(path) {
-        Ok(metadata) => (metadata.mode() & 0o7777, metadata.uid(), metadata.gid()),
+    let (mode, uid, gid) = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            (metadata.mode() & 0o7777, metadata.uid(), metadata.gid())
+        }
+        Ok(_) => (default_mode, default_uid, default_gid),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             (default_mode, default_uid, default_gid)
         }
