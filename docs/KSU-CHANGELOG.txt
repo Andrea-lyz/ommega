@@ -1,3 +1,9 @@
+Ommega 2.5.6
+
+- A 端 Keystore2 加固：合成操作句柄 abort/finish 与 StrongBox -68 补齐 AOSP 错误调用栈；规范异源源码路径；修复 TAG_EARLY_BOOT_ONLY 启动后 createOperation(-73)；拆分 update() 微秒级延迟消除高延迟地板；高通 QTI 平台默认 TEE 32 并发槽位。
+- A 端 StrongBox 屏蔽加固：对 *strongbox* OEM permissions、清空的 VINTF 片段与独立 StrongBox init .rc 使用 0,0 whiteout 隐藏并剥离 StrongBox 注释，全覆盖时省略 /system/etc/permissions/ommega-capability-mask.xml，原地改写保留时间戳，挂前快照确保 HAL 停用链路正常。
+- A 请整包更新并重启；B 与 Server 无需更新。
+
 Ommega 2.5.5
 
 - A 加固：作用域调用方的畸形 Parcel 不再落到系统 keystore2；isolated 委托可在 hidepid 下核对被授权方；generateKey/importKey 按算法校验枚举；守护进程常态轮询开销降低。

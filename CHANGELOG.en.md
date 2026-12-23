@@ -12,6 +12,27 @@ running Server and does not install the optional APKs.
 The README no longer embeds per-version notes: a release only bumps the version
 and appends an entry here. See [RELEASING.md](RELEASING.md) for the steps.
 
+## 2.5.6 — 2026-12-23
+
+This release only changes A (native Keystore2/KeyMint/injector and system capability masking). B, Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version and behave the same. The bundled AProbe is unchanged.
+
+- **A Keystore2 error parity, early-boot state, update latency and QTI operation slots ([#128](https://github.com/Andrea-lyz/ommega/pull/128)).**
+  - Synthetic `IKeystoreOperation` `abort()` / `finish()` tombstones and `OPERATION_BUSY` replies now return AOSP `system/security/keystore2/src/operation.rs` `KeystoreOperation::with_locked_operation` `anyhow` error stacks (parcel > 24 B) instead of empty-body `EX_SERVICE_SPECIFIC(-28)` / `18` replies.
+  - `normalize_source_path` maps local module filenames to AOSP `keystore2` paths (`db.rs` → `database.rs`, `keymint_device.rs` → `raw_device.rs`, `boot_key.rs` → `boot_level_keys.rs`, `global.rs` → `globals.rs`, `plat/utils.rs` → `utils.rs`, normalizing backslashes) and removes non-AOSP wording from client-reachable error messages.
+  - `replay_early_boot_ended()` now runs synchronously right after `SuperKeyManager::set_up_boot_level_cache` instead of gating on `sys.boot_completed=1`, and `begin()` checks `BootloaderOnly` / `EarlyBootOnly` before parameter validation so `TAG_EARLY_BOOT_ONLY` (`0x70000131`) keys consistently fail post-boot `createOperation()` with `EARLY_BOOT_ENDED(-73)`.
+  - TA latency simulation is now microsecond-granular and split by operation kind (`begin` / `getKeyCharacteristics` stay 12–21 ms, `update` / `updateAad` drop to 0.2–0.9 ms, `finish` 1.5–4.5 ms, `abort` and control ops 0.5–2.5 ms), removing the artificial multi-millisecond floor on streaming AES-GCM `update()` calls.
+  - On Qualcomm QTI hosts, local TEE KeyMint defaults to 32 concurrent operation slots (StrongBox stays 4, non-QTI stays 16) without mutating the frozen remote hardware profile.
+- **A StrongBox system capability masking hardening ([#129](https://github.com/Andrea-lyz/ommega/pull/129)).**
+  - OEM permissions XML files under `/vendor/etc/permissions` and `/odm/etc/permissions` whose filenames contain `strongbox` now strip masked features and StrongBox-identifying comments and are hidden via standard `0,0` character-device whiteouts (OverlayFS / Magic Mount / NoMount) when empty or when every remaining `<feature>` is already declared in non-StrongBox permissions XML files; non-redundant `<feature>` entries are preserved in a neutral sibling XML (`android.hardware.hardware_keystore.features.xml`), files with non-`<feature>` elements fall back to in-place rewriting, and environments without `mknod` fall back to cleaned XML.
+  - Emptied VINTF device manifest fragments under `*/etc/vintf/manifest/` are hidden via `0,0` whiteouts with StrongBox comments stripped, and in-place rewritten overlays preserve original file `atime`/`mtime` via `utimensat`.
+  - Isolated StrongBox-only init `.rc` files under `/vendor/etc/init` and `/odm/etc/init` (excluding any file co-hosting TEE default or protected subsystems) are hidden via `0,0` whiteouts while `prepare` snapshots pre-mount init service definitions into `capability-prepare.json` so post-boot `hal-apply` and `status` continue to classify and stop/restore the StrongBox HAL normally.
+  - When partition overlays eliminate every on-disk `android.hardware.strongbox_keystore` declaration across all partitions (including OEM `my_*`) with no unsupported or failed permissions overlays, `<unavailable-feature name="android.hardware.strongbox_keystore" />` is omitted (and `/system/etc/permissions/ommega-capability-mask.xml` is removed when `device_id_attestation` is also off), while Magisk or incomplete overlay setups keep the system XML fallback. `atomic_replace_preserving_metadata` also no longer inherits `0000` permissions when replacing a whiteout node, and `ro.strongbox.*` properties remain untouched to avoid `/dev/__properties__` trie holes.
+  - `ommega-injector`'s `strongbox_unavailable_reply()` now carries a non-empty AOSP `system/security/keystore2/src/service.rs` `KeystoreService::get_security_level` error stack for `HARDWARE_TYPE_UNAVAILABLE(-68)`.
+
+Upgrade: update A with the full package and reboot (a cold reboot is needed for updated `post-fs-data` whiteouts and permissions cleanup when Mask StrongBox is enabled). B and Server do not need updating.
+
+Validation: On clean `origin/master` worktrees, `cargo fmt --all -- --check`, `cargo clippy --target aarch64-linux-android --workspace --all-targets -- -D warnings`, and compiling all 17 Android workspace test targets passed for both #128 and #129. On the A test device (OnePlus 13 / `PJZ110`, Android 17, KernelSU + NoMount), the new Android unit tests (`kmr_ta` 6/6, `keymint` 7/7, `ommega_inject` 8/8, `kmr_common capability_mask` 34/34, `ommega_capability_policy` 8/8 unprivileged and 8/8 root), direct `libbinder_ndk` 5-oracle checks, and post-reboot end-to-end verification passed with all 5 `/odm` whiteouts active, `hal.state="stopped"`, and zero `Property Modified` flags. Not tested on B, Magisk, or non-QTI hardware.
+
 ## 2.5.5 — 2026-12-14
 
 This release changes A (native and WebUI) and the B WebUI. B services, Server, B-app and StrongBoxCapabilityMask only receive the synchronized product version and behave the same. The bundled AProbe is unchanged.

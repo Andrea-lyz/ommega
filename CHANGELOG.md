@@ -10,6 +10,36 @@
 README 不再内嵌逐版本更新要点：发版时只更新版本号，并在这里追加条目。发布步骤见
 [RELEASING.md](RELEASING.md)。
 
+## 2.5.6 — 2026-12-23
+
+本版仅涉及 A 端原生与系统能力屏蔽组件。B 端、Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号，行为不变；随包 AProbe 未更新。
+
+### A 端 Keystore2 行为与异常链加固（[#128](https://github.com/Andrea-lyz/ommega/pull/128)）
+
+- **合成操作句柄异常体对齐 AOSP**：`ommega-injector` 在 `abort()` / `finish()` 已终结句柄或 `OPERATION_BUSY` 短路返回时，不再发出空消息体的裸 `EX_SERVICE_SPECIFIC(-28)` / `18`，改为返回带 `system/security/keystore2/src/operation.rs` `KeystoreOperation::with_locked_operation` `anyhow` 调用栈的消息（响应 Parcel > 24 B）。
+- **错误源码路径与文案归一**：`normalize_source_path` 将本地模块名映射为 AOSP `keystore2` 对应源码路径（`db.rs` → `database.rs`、`keymint_device.rs` → `raw_device.rs`、`boot_key.rs` → `boot_level_keys.rs`、`global.rs` → `globals.rs`、`plat/utils.rs` → `utils.rs` 并规范 Windows 反斜杠），并清理客户端可达错误信息中的非 AOSP 标识词。
+- **`TAG_EARLY_BOOT_ONLY` 启动状态机修正**：在 `SuperKeyManager::set_up_boot_level_cache` 完成后立即同步重放 `earlyBootEnded()`（不再受 `sys.boot_completed=1` 条件阻塞），并在 `begin()` 参数校验前优先检查 `BootloaderOnly` / `EarlyBootOnly`，确保启动完成后对 `0x70000131` 密钥调用 `createOperation()` 稳定返回 `EARLY_BOOT_ENDED(-73)`。
+- **拆分流式 `update()` 延迟模型**：将 TA 操作延迟改为微秒级并按操作类型细分（`begin` / `getKeyCharacteristics` 保持 12–21 ms，`update` / `updateAad` 降至 0.2–0.9 ms，`finish` 1.5–4.5 ms，`abort` 与控制类 0.5–2.5 ms），消除高频小块 AES-GCM `update()` 的人为多毫秒延迟地板。
+- **高通 QTI 平台默认 32 并发操作槽位**：检测到高通 QTI SoC 时，本地 TEE KeyMint TA 默认上限由 16 提升至 32（StrongBox 保持 4、非高通保持 16），且不改写远端会话冻结配置，避免远端模式触发重启循环。
+
+### A 端 StrongBox 系统能力屏蔽加固（[#129](https://github.com/Andrea-lyz/ommega/pull/129)）
+
+- **标准 `0,0` 字符设备白名单隐藏（Whiteout）**：对 `/vendor/etc/permissions`、`/odm/etc/permissions` 中文件名含 `strongbox` 的 OEM permissions XML，在剥离掩码特性与含 `strongbox` 注释后检查剩余 `<feature>` 是否已被非 StrongBox 文件覆盖——全部覆盖时生成 `mknod c 0 0` whiteout（OverlayFS / Magic Mount / NoMount 通用）；若含非冗余 `<feature>` 则同目录生成中立伴随 XML（`android.hardware.hardware_keystore.features.xml`）保留；含非 `<feature>` 元素则 fail-closed 原地改写；`mknod` 不可用时自动回退去注释 XML。
+- **VINTF 片段 whiteout、注释剥离与时间戳保留**：对 `*/etc/vintf/manifest/` 中裁剪后为空的 VINTF device manifest 片段（含厂商扩展片段）统一生成 `0,0` whiteout，并剥离 StrongBox 注释；其余原地改写 overlay 通过 `utimensat` 保留原文件 `atime`/`mtime`。
+- **独立 StrongBox init `.rc` 白名单隐藏与挂载前快照**：对 `/vendor/etc/init`、`/odm/etc/init` 中仅定义独立 StrongBox HAL（不含 TEE default 或 Weaver / Gatekeeper / AuthSecret / SecureElement / ConfirmationUI 共宿主）的 `*strongbox*.rc` 文件生成 `0,0` whiteout；`prepare` 在挂载前快照 init `.rc` 服务定义到 `capability-prepare.json`，`hal-apply` 与 `status` 合并快照，确保 StrongBox HAL 识别与启停不受 `.rc` 隐藏影响。
+- **全覆盖时省略 `/system/etc/permissions/ommega-capability-mask.xml`**：扫描全部分区（含 OEM `my_*` 分区）permissions 目录确认分区 overlay 已完全消除 `android.hardware.strongbox_keystore` 声明且无权限覆写失败/不支持项时，不再写入 StrongBox `<unavailable-feature>`（若 `device_id_attestation` 也关闭则直接移除该文件）；Magisk 无法挂载 `/odm` 等场景仍自动回退保留兜底 XML。同时修复 `atomic_replace_preserving_metadata` 覆盖 `0000` whiteout 节点时不再误继承 `0000` 模式，保持 `ro.strongbox.*` 不动以避免 `/dev/__properties__` 空洞。
+- **补齐 `GetSecurityLevel(STRONGBOX)` `-68` 错误消息体**：`ommega-injector` 短路拒绝 StrongBox 时改为返回带 AOSP `system/security/keystore2/src/service.rs` 调用栈的 `EX_SERVICE_SPECIFIC(-68)`。
+
+### 升级说明
+
+- A 端请整包更新并重启（开启「屏蔽 StrongBox」后需冷重启使新的 whiteout 与权限清理在 `post-fs-data` 生效）。
+- B 端与 Server 无需更新。
+
+### 验证范围
+
+- PR #128 与 PR #129 在 `origin/master` 干净工作树下均通过 `cargo fmt --all -- --check`、`cargo clippy --target aarch64-linux-android --workspace --all-targets -- -D warnings` 与全 workspace 17 个 Android 测试产物编译。
+- 在 A 端测试设备（OnePlus 13 / `PJZ110`，Android 17，KernelSU + NoMount）上完成全部新增 Android 单元测试（`kmr_ta` 6/6、`keymint` 7/7、`ommega_inject` 8/8、`kmr_common capability_mask` 34/34、`ommega_capability_policy` 非 root 8/8 + root 8/8）、`libbinder_ndk` 直连 5 项预言机实测与冷重启端到端复验，所有 5 个 `/odm` 节点均生成全局 whiteout、`hal.state="stopped"`、无 `Property Modified` 告警。未在 B 端或 Magisk/非高通设备上做实机复测。
+
 ## 2.5.5 — 2026-12-14
 
 本版涉及 A 端（原生与 WebUI）和 B 端 WebUI。B 端服务、Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号，行为不变；随包 AProbe 未更新。
