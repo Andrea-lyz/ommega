@@ -16,22 +16,24 @@
 //!
 //! ommega services `IKeyMintDevice` from a software TA inside the module process,
 //! so a HAL entry such as `begin()` completes in roughly 3 ms. A hardware TA
-//! spends materially longer per entry: a Binder round trip, an SMCCC entry into
-//! the secure world, the keyblob unwrap with its authorization checks, and the
-//! return path. Stock devices measure `begin()` at 11.93~25.00 ms, and
-//! validators use that floor to separate "the operation ran in a secure world"
-//! from "the operation was served locally by software" (Keystore Killer v1.3
-//! reports it as its `T` criterion, with a 4.8 ms floor and a 9.5 ms band).
+//! spends materially longer on keyblob-unwrapping entries (`begin()`,
+//! `getKeyCharacteristics()`): a Binder round trip, an SMCCC entry into the
+//! secure world, keyblob unwrap with authorization checks, and the return path.
+//! Stock devices measure `begin()` at 11.93~25.00 ms, and validators use that
+//! floor to separate "the operation ran in a secure world" from "the operation
+//! was served locally by software" (Keystore Killer v1.3 reports it as its `T`
+//! criterion, with a 4.8 ms floor and a 9.5 ms band).
 //!
-//! This module charges every TA-backed HAL entry a plausible round-trip cost so
-//! the software path is not observably faster than the hardware it stands in
-//! for. Costs are sampled per call rather than fixed: a constant offset can be
-//! calibrated away by a caller that compares repeated samples, while a spread
-//! behaves like the real thing. Entries of the same class are charged the same
-//! band. Local attestation issuance has additional work beyond ordinary key
-//! generation: identity/root-of-trust authorization, extension encoding and an
-//! issuer-key signature. It pays a separate sampled cost before publication;
-//! otherwise paired challenged/unchallenged generations cancel the common cost.
+//! By contrast, streaming `update()` / `updateAad()` calls operate on an
+//! already-open TA session without unwrapping a keyblob; on real hardware TEEs
+//! a 16 B AES-GCM `update()` completes in ~0.5~2 ms, so charging the 12~21 ms
+//! `begin()` floor on every `update()` creates an artificial latency floor
+//! detectable by repeated small `update()` probes normalized against a no-TA
+//! Binder RTT baseline.
+//!
+//! This module charges each TA-backed HAL entry according to its work class,
+//! with microsecond-granularity jitter so repeated samples behave like a real
+//! secure-world round trip.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,48 +41,58 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Class of TA work a HAL entry performs, by secure-world cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaOp {
-    /// `begin()`, `update()`, `finish()`, `abort()` and
-    /// `getKeyCharacteristics()`: keyblob unwrap, authorization checks and
-    /// in-TA crypto.
+    /// `begin()` and `getKeyCharacteristics()`: keyblob unwrap, authorization
+    /// checks and session initialization.
     Operation,
+    /// `update()` and `updateAad()` on an already-open TA session: SMC round
+    /// trip plus incremental cipher/digest work, without keyblob unwrap.
+    OperationUpdate,
+    /// `finish()` on an already-open TA session: final crypto/signature step
+    /// and slot release.
+    OperationFinish,
     /// `generateKey()`, `importKey()`, `importWrappedKey()`, `upgradeKey()`
     /// and `convertStorageKeyToEphemeral()`: RNG, key generation and sealing.
     KeyGen,
     /// Successful local attestation leaf issuance, in addition to key creation.
     /// Self-signing and remotely issued leaves do not pay this cost.
     Attestation,
-    /// Entries that still cross into the TA but do no key work, such as
-    /// `deleteKey()`, `earlyBootEnded()` and the root-of-trust queries.
+    /// Entries that still cross into the TA with minimal crypto work, such as
+    /// `abort()`, `deleteKey()`, `earlyBootEnded()` and root-of-trust queries.
     Control,
 }
 
-/// Latency added per call in milliseconds, `(min, max)` inclusive.
+/// Latency added per call in microseconds, `(min_us, max_us)` inclusive.
 ///
-/// The `Operation` band is chosen so the software TA lands inside the
-/// 11.93~25.00 ms that stock devices take for `begin()`, after the ~3 ms the
-/// in-process path already spends, and stays clear of the 9.5 ms above which
-/// validators stop treating an operation as served without a secure world.
-fn band(op: TaOp) -> (u64, u64) {
+/// The `Operation` band (`begin()` / `getKeyCharacteristics()`) stays inside
+/// 12~21 ms so the software TA lands in the 11.93~25.00 ms stock `begin()`
+/// range above the 9.5 ms software-serving threshold.
+///
+/// `OperationUpdate` stays in 0.2~0.9 ms so streaming `update()` / `updateAad()`
+/// calls (e.g. 15x16 B AES-GCM updates) mirror real hardware TEE SMC latency
+/// instead of exposing an artificial 9~21 ms floor.
+fn band_us(op: TaOp) -> (u64, u64) {
     match op {
-        TaOp::Operation => (12, 21),
-        TaOp::KeyGen => (6, 16),
-        TaOp::Attestation => (24, 40),
-        TaOp::Control => (1, 4),
+        TaOp::Operation => (12_000, 21_000),
+        TaOp::OperationUpdate => (200, 900),
+        TaOp::OperationFinish => (1_500, 4_500),
+        TaOp::KeyGen => (6_000, 16_000),
+        TaOp::Attestation => (24_000, 40_000),
+        TaOp::Control => (500, 2_500),
     }
 }
 
 /// Charge the calling HAL entry the secure-world round trip a hardware TA would
 /// spend on it.
 pub fn charge(op: TaOp) {
-    let ms = sample_ms(op);
-    if ms > 0 {
-        std::thread::sleep(Duration::from_millis(ms));
+    let us = sample_us(op);
+    if us > 0 {
+        std::thread::sleep(Duration::from_micros(us));
     }
 }
 
-/// One sample from the band of `op`.
-fn sample_ms(op: TaOp) -> u64 {
-    let (min, max) = band(op);
+/// One sample in microseconds from the band of `op`.
+fn sample_us(op: TaOp) -> u64 {
+    let (min, max) = band_us(op);
     if max <= min {
         return min;
     }
@@ -117,8 +129,10 @@ fn next_u64() -> u64 {
 mod tests {
     use super::*;
 
-    const OPS: [TaOp; 4] = [
+    const OPS: [TaOp; 6] = [
         TaOp::Operation,
+        TaOp::OperationUpdate,
+        TaOp::OperationFinish,
         TaOp::KeyGen,
         TaOp::Attestation,
         TaOp::Control,
@@ -127,12 +141,12 @@ mod tests {
     #[test]
     fn samples_stay_inside_the_configured_band() {
         for op in OPS {
-            let (min, max) = band(op);
+            let (min, max) = band_us(op);
             for _ in 0..2000 {
-                let ms = sample_ms(op);
+                let us = sample_us(op);
                 assert!(
-                    ms >= min && ms <= max,
-                    "{op:?} sampled {ms} outside {min}..={max}"
+                    us >= min && us <= max,
+                    "{op:?} sampled {us} us outside {min}..={max}"
                 );
             }
         }
@@ -142,27 +156,39 @@ mod tests {
     fn the_software_ta_stays_above_the_software_serving_floor() {
         // An in-process begin() costs ~3 ms, and validators flag anything below
         // 9.5 ms as an operation that never reached a secure world.
-        let (min, _) = band(TaOp::Operation);
-        assert!(min + 3 > 9, "operation band {min} ms is too small");
+        let (min_us, _) = band_us(TaOp::Operation);
+        assert!(
+            min_us + 3_000 > 9_500,
+            "begin band {min_us} us is too small"
+        );
+    }
+
+    #[test]
+    fn streaming_updates_do_not_expose_an_artificial_begin_floor() {
+        let (min_us, max_us) = band_us(TaOp::OperationUpdate);
+        assert!(
+            min_us > 0 && max_us < 2_000,
+            "update band ({min_us}, {max_us}) us should model an open-session SMC without a multi-ms floor"
+        );
     }
 
     #[test]
     fn local_attestation_has_a_separate_bounded_increment() {
-        let (generation_min, generation_max) = band(TaOp::KeyGen);
-        let (attestation_min, attestation_max) = band(TaOp::Attestation);
+        let (generation_min, generation_max) = band_us(TaOp::KeyGen);
+        let (attestation_min, attestation_max) = band_us(TaOp::Attestation);
         // Independent base samples must not cancel all modeled certificate work.
         assert!(generation_min + attestation_min > generation_max);
         assert!(
-            attestation_max < 100,
+            attestation_max < 100_000,
             "certificate work is not a remote RTT"
         );
     }
 
     #[test]
     fn successive_samples_are_not_identical() {
-        let first = sample_ms(TaOp::Operation);
+        let first = sample_us(TaOp::Operation);
         assert!(
-            (0..64).any(|_| sample_ms(TaOp::Operation) != first),
+            (0..64).any(|_| sample_us(TaOp::Operation) != first),
             "latency is not spread across calls"
         );
     }

@@ -1783,3 +1783,60 @@ fn rate_limited_begin_does_not_consume_max_uses_per_boot() {
         ErrorCode::KeyMaxOpsExceeded,
     );
 }
+
+#[test]
+fn early_boot_only_key_rejects_begin_with_early_boot_ended_after_boot() {
+    let (mut ta, _clock) = test_ta_with_clock();
+    let mut params = key_params(KeyPurpose::Sign);
+    params.push(KeyParam::EarlyBootOnly);
+
+    // Before earlyBootEnded, an EARLY_BOOT_ONLY key can be generated and used.
+    let early_key = ta.generate_key_default(&params, None).unwrap();
+    begin_ec_sign(&mut ta, &early_key.key_blob).unwrap();
+
+    // End early boot.
+    let rsp = ta.process_req(kmr_wire::PerformOpReq::DeviceEarlyBootEnded(
+        kmr_wire::EarlyBootEndedRequest {},
+    ));
+    assert_eq!(rsp.error_code, 0);
+
+    // Per AOSP KeyMint VTS, generating an EARLY_BOOT_ONLY key after early boot
+    // still succeeds, while begin() on both existing and newly generated keys
+    // must fail with EARLY_BOOT_ENDED (-73).
+    let post_boot_key = ta.generate_key_default(&params, None).unwrap();
+    expect_hal_error(
+        begin_ec_sign(&mut ta, &early_key.key_blob),
+        ErrorCode::EarlyBootEnded,
+    );
+    expect_hal_error(
+        begin_ec_sign(&mut ta, &post_boot_key.key_blob),
+        ErrorCode::EarlyBootEnded,
+    );
+    // Even with omitted operation parameters, the lifecycle error (-73) takes
+    // precedence over missing-digest errors.
+    expect_hal_error(
+        ta.begin_operation(KeyPurpose::Sign, &post_boot_key.key_blob, vec![], None)
+            .map(|_| ()),
+        ErrorCode::EarlyBootEnded,
+    );
+}
+
+#[test]
+fn qti_32_slot_profile_survives_17_and_exhausts_before_35() {
+    let (mut ta, _clock) = test_ta_with_clock();
+    ta.set_max_operations(32).unwrap();
+    let key = ta
+        .generate_key_default(&key_params(KeyPurpose::Sign), None)
+        .unwrap();
+
+    for i in 0..32 {
+        begin_ec_sign(&mut ta, &key.key_blob)
+            .unwrap_or_else(|e| panic!("operation #{i} should fit in 32-slot QTI table: {e:?}"));
+    }
+    // Opening a 33rd concurrent operation (< 35) must trigger TOO_MANY_OPERATIONS
+    // so keystore2 prunes the oldest handle between 17 and 35.
+    expect_hal_error(
+        begin_ec_sign(&mut ta, &key.key_blob),
+        ErrorCode::TooManyOperations,
+    );
+}

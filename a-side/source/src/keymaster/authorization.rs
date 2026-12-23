@@ -416,7 +416,7 @@ fn localize_auth_token_for_source(
 ) -> Result<Option<HardwareAuthToken>> {
     let result =
         token_gate::verified_localization(auth_token, validate_auth_token_shape, verify, localize)
-            .context(ks_err!("verifying and localizing auth token for ommega"));
+            .context(ks_err!("In addAuthToken."));
     match result {
         Ok(localized) => Ok(Some(localized)),
         Err(error) if ctx.is_some() => {

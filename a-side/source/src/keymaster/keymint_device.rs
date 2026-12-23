@@ -1361,7 +1361,7 @@ impl KeyMintWrapper {
             auth_token: hardware_auth_token,
             timestamp_token,
         });
-        charge(TaOp::Operation);
+        charge(TaOp::OperationUpdate);
         let result = self.inner.keymint.lock().unwrap().process_req(req);
         let error_code = result.error_code;
         let _result: UpdateAadResponse = match result.rsp {
@@ -1393,7 +1393,7 @@ impl KeyMintWrapper {
             auth_token: hardware_auth_token,
             timestamp_token,
         });
-        charge(TaOp::Operation);
+        charge(TaOp::OperationUpdate);
         let result = self.inner.keymint.lock().unwrap().process_req(req);
         let error_code = result.error_code;
         let result: UpdateResponse = match result.rsp {
@@ -1432,7 +1432,7 @@ impl KeyMintWrapper {
             timestamp_token,
             confirmation_token,
         };
-        charge(TaOp::Operation);
+        charge(TaOp::OperationFinish);
         let result = {
             let mut ta = self.inner.keymint.lock().unwrap();
             match ta.take_unrestricted_remote_sign(&req) {
@@ -1456,7 +1456,7 @@ impl KeyMintWrapper {
 
     pub fn op_abort(&self, op_handle: i64) -> Result<(), Error> {
         let req = PerformOpReq::OperationAbort(AbortRequest { op_handle });
-        charge(TaOp::Operation);
+        charge(TaOp::Control);
         let result = self.inner.keymint.lock().unwrap().process_req(req);
         let error_code = result.error_code;
         let _result: AbortResponse = match result.rsp {
@@ -1723,7 +1723,16 @@ fn init_keymint_ta(security_level: SecurityLevel, config: &Config) -> Result<Key
         dev,
         allowed_aidl_versions,
     );
-    if let Some(limit) = config.main.max_operations.or(remote_max_operations) {
+    let effective_max_operations = config
+        .main
+        .max_operations
+        .or(remote_max_operations)
+        .or_else(|| {
+            get_keymaster_security_level(security_level)
+                .ok()
+                .and_then(crate::plat::keymint_profile::default_local_max_operations)
+        });
+    if let Some(limit) = effective_max_operations {
         ta.set_max_operations(limit)
             .map_err(|error| anyhow::anyhow!("{error:?}"))
             .context(err!("Failed to apply the operation limit"))?;
