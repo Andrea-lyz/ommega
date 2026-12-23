@@ -169,7 +169,7 @@ impl KeystoreService {
 
         if refresh_tee {
             self.register_security_level(SecurityLevel::TRUSTED_ENVIRONMENT)
-                .context(err!("refreshing TEE security level after keybox change"))?;
+                .context(err!("Trying to get security level proxy."))?;
         }
 
         let registered_strongbox_uuid = {

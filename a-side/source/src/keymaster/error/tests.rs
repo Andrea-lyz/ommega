@@ -183,3 +183,39 @@ pub fn check_result_contains_error_string<T>(
         "The string \"{error_str}\" should contain \"{expected_error_string}\""
     );
 }
+
+#[test]
+fn normalize_source_path_maps_local_module_names_to_aosp_keystore2() {
+    let sample = "\
+src\\keymaster\\service.rs:391 while trying to load key info.
+
+Caused by:
+    0: src\\keymaster\\db.rs:2820
+    1: src/keymaster/db.rs:2525
+    2: src\\keymaster\\database\\perboot.rs:42
+    3: src\\keymaster\\keymint_device.rs:316
+    4: src\\keymaster\\boot_key.rs:138
+    5: src\\global.rs:170
+    6: src\\plat\\utils.rs:309
+    7: Error::Rc(ResponseCode(7))";
+
+    let normalized = normalize_source_path(sample);
+    assert!(
+        !normalized.contains("keystore2/src/db.rs")
+            && !normalized.contains("src\\keymaster\\")
+            && !normalized.contains("src/keymaster/")
+            && !normalized.contains("keymint_device.rs")
+            && !normalized.contains("boot_key.rs")
+            && !normalized.contains("src\\global.rs")
+            && !normalized.contains("src\\plat\\utils.rs"),
+        "normalized error still leaked local path: {normalized}"
+    );
+    assert!(normalized.contains("system/security/keystore2/src/service.rs:391"));
+    assert!(normalized.contains("system/security/keystore2/src/database.rs:2820"));
+    assert!(normalized.contains("system/security/keystore2/src/database.rs:2525"));
+    assert!(normalized.contains("system/security/keystore2/src/database/perboot.rs:42"));
+    assert!(normalized.contains("system/security/keystore2/src/raw_device.rs:316"));
+    assert!(normalized.contains("system/security/keystore2/src/boot_level_keys.rs:138"));
+    assert!(normalized.contains("system/security/keystore2/src/globals.rs:170"));
+    assert!(normalized.contains("system/security/keystore2/src/utils.rs:309"));
+}

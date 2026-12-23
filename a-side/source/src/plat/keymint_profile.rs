@@ -1,4 +1,4 @@
-use std::{sync::OnceLock, thread, time::Duration};
+use std::{path::Path, sync::OnceLock, thread, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
 use kmr_common::capability_mask::{
@@ -25,6 +25,14 @@ const KEYMINT_HAL_NAME: &str = "android.hardware.security.keymint";
 const KEYMINT_DEVICE_INTERFACE: &str = "IKeyMintDevice";
 const AOSP_AUTHOR_NAME: &str = "The Android Open Source Project";
 const REMOTE_PROFILE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Qualcomm QTEE KeyMint supports 32 concurrent TEE operation slots (vs.
+/// upstream `kmr_ta`'s 16-slot default). Matching this on QTI hosts keeps
+/// 17-op concurrent probes alive while still pruning by 35 ops.
+const QTI_TEE_MAX_OPERATIONS: usize = 32;
+const QTI_KEYMINT_MARKER_PATHS: &[&str] = &[
+    "/vendor/bin/hw/android.hardware.security.keymint-service-qti",
+    "/vendor/etc/vintf/manifest/android.hardware.security.keymint-service-qti.xml",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeyMintHardwareProfile {
@@ -54,6 +62,65 @@ pub(crate) fn strongbox_feature_globally_hidden() -> bool {
 
 pub(crate) fn strongbox_available() -> bool {
     !strongbox_feature_globally_hidden() && strongbox_keymint_present()
+}
+
+pub(crate) fn default_local_max_operations(security_level: SecurityLevel) -> Option<usize> {
+    default_local_max_operations_with(security_level, resetprop::read_string_property, |path| {
+        Path::new(path).exists()
+    })
+}
+
+fn default_local_max_operations_with(
+    security_level: SecurityLevel,
+    read_property: impl Fn(&str) -> Option<String>,
+    path_exists: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    if security_level != SecurityLevel::TRUSTED_ENVIRONMENT {
+        return None;
+    }
+    if is_qti_soc_with(&read_property, &path_exists) {
+        Some(QTI_TEE_MAX_OPERATIONS)
+    } else {
+        None
+    }
+}
+
+fn is_qti_soc_with(
+    read_property: &impl Fn(&str) -> Option<String>,
+    path_exists: &impl Fn(&str) -> bool,
+) -> bool {
+    if let Some(manufacturer) = read_property("ro.soc.manufacturer").and_then(clean_dynamic_value) {
+        let lower = manufacturer.to_ascii_lowercase();
+        if lower == "qti" || lower.contains("qualcomm") {
+            return true;
+        }
+    }
+    for prop in ["ro.hardware", "ro.boot.hardware"] {
+        if let Some(value) = read_property(prop).and_then(clean_dynamic_value) {
+            if value.eq_ignore_ascii_case("qcom") {
+                return true;
+            }
+        }
+    }
+    for prop in ["ro.hardware.egl", "ro.hardware.vulkan"] {
+        if let Some(value) = read_property(prop).and_then(clean_dynamic_value) {
+            if value.to_ascii_lowercase().contains("adreno") {
+                return true;
+            }
+        }
+    }
+    if let Some(platform) = read_property("ro.board.platform").and_then(clean_dynamic_value) {
+        let lower = platform.to_ascii_lowercase();
+        if ["msm", "sdm", "qcs", "apq"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    QTI_KEYMINT_MARKER_PATHS
+        .iter()
+        .any(|path| path_exists(path))
 }
 
 fn probe_strongbox_system_feature() -> PmFeatureProbe {
@@ -629,6 +696,69 @@ mod tests {
         assert!(ensure_system_hardware_security_level(&info, SecurityLevel::STRONGBOX).is_ok());
         assert!(
             profile_from_system_hardware_info(&info, SecurityLevel::STRONGBOX, KEYMINT_V4).is_err()
+        );
+    }
+
+    #[test]
+    fn qti_soc_defaults_tee_to_32_operations_and_preserves_strongbox_and_non_qti() {
+        let qti_manufacturer = HashMap::from([("ro.soc.manufacturer", "QTI")]);
+        assert_eq!(
+            default_local_max_operations_with(
+                SecurityLevel::TRUSTED_ENVIRONMENT,
+                property_reader(&qti_manufacturer),
+                |_| false,
+            ),
+            Some(32)
+        );
+        assert_eq!(
+            default_local_max_operations_with(
+                SecurityLevel::STRONGBOX,
+                property_reader(&qti_manufacturer),
+                |_| false,
+            ),
+            None
+        );
+
+        let qcom_hw = HashMap::from([("ro.hardware", "qcom")]);
+        assert_eq!(
+            default_local_max_operations_with(
+                SecurityLevel::TRUSTED_ENVIRONMENT,
+                property_reader(&qcom_hw),
+                |_| false,
+            ),
+            Some(32)
+        );
+
+        let adreno_gpu = HashMap::from([("ro.hardware.vulkan", "adreno")]);
+        assert_eq!(
+            default_local_max_operations_with(
+                SecurityLevel::TRUSTED_ENVIRONMENT,
+                property_reader(&adreno_gpu),
+                |_| false,
+            ),
+            Some(32)
+        );
+
+        let mtk = HashMap::from([
+            ("ro.soc.manufacturer", "Mediatek"),
+            ("ro.hardware", "mt6769"),
+            ("ro.board.platform", "mt6768"),
+        ]);
+        assert_eq!(
+            default_local_max_operations_with(
+                SecurityLevel::TRUSTED_ENVIRONMENT,
+                property_reader(&mtk),
+                |_| false,
+            ),
+            None
+        );
+        assert_eq!(
+            default_local_max_operations_with(
+                SecurityLevel::TRUSTED_ENVIRONMENT,
+                property_reader(&mtk),
+                |path| path == QTI_KEYMINT_MARKER_PATHS[0],
+            ),
+            Some(32)
         );
     }
 }

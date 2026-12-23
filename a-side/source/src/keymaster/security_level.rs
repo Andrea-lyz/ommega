@@ -165,7 +165,7 @@ impl KeystoreSecurityLevel {
             let keymint = crate::plat::keymint_profile::connect_system_keymint_device(
                 SecurityLevel::STRONGBOX,
             )
-            .context(ks_err!("connecting A-side native StrongBox KeyMint."))?;
+            .context(ks_err!("KeystoreSecurityLevel::new."))?;
             log::info!("using A-side native StrongBox KeyMint backend");
             KeyMintBackend::System(keymint)
         } else {

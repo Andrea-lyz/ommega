@@ -134,6 +134,16 @@ pub(super) fn build_service_specific_reply(code: i32) -> anyhow::Result<parcel::
     parcel::build_status_reply(&Status::new_service_specific_error(code, None))
 }
 
+pub(super) fn build_service_specific_reply_with_message(
+    code: i32,
+    message: &str,
+) -> anyhow::Result<parcel::OwnedReply> {
+    parcel::build_status_reply(&Status::new_service_specific_error(
+        code,
+        Some(message.to_string()),
+    ))
+}
+
 macro_rules! finalize_system_success {
     ($result:expr, $context:expr) => {
         match $result {

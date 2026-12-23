@@ -56,10 +56,20 @@ pub(super) unsafe fn register_operation_target_from_reply(
 }
 
 fn invalid_operation_handle_reply() -> anyhow::Result<parcel::OwnedReply> {
-    build_service_specific_reply(
-        crate::android::hardware::security::keymint::ErrorCode::ErrorCode::INVALID_OPERATION_HANDLE
-            .0,
-    )
+    let code =
+        crate::android::hardware::security::keymint::ErrorCode::ErrorCode::INVALID_OPERATION_HANDLE;
+    let message = format!(
+        "system/security/keystore2/src/operation.rs:914 KeystoreOperation::with_locked_operation\n\nCaused by:\n    Error::Km({code:?})"
+    );
+    build_service_specific_reply_with_message(code.0, &message)
+}
+
+fn operation_busy_reply() -> anyhow::Result<parcel::OwnedReply> {
+    let code = ResponseCode::OPERATION_BUSY;
+    let message = format!(
+        "system/security/keystore2/src/operation.rs:927 KeystoreOperation::with_locked_operation\n\nCaused by:\n    Error::Rc({code:?})"
+    );
+    build_service_specific_reply_with_message(code.0, &message)
 }
 
 pub(in crate::hook::rewrite) fn build_no_carrier_create_operation_reply(
@@ -153,9 +163,7 @@ pub(in crate::hook::rewrite) fn build_operation_reply_rewrite(
     let _in_flight = match target.in_flight.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
-            return Ok(Some(build_service_specific_reply(
-                ResponseCode::OPERATION_BUSY.0,
-            )?));
+            return Ok(Some(operation_busy_reply()?));
         }
     };
     // A prior call may have finalized the operation after our initial lookup.

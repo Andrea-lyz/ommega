@@ -108,8 +108,11 @@ impl crate::KeyMintTa {
             key_material,
         } = keyblob;
 
-        // Validate parameters.
+        // Validate boot-stage lifecycle before operation parameters so an
+        // EARLY_BOOT_ONLY key always returns EARLY_BOOT_ENDED (-73) once early
+        // boot has ended.
         let key_chars = characteristics_at(&characteristics, self.hw_info.security_level)?;
+        self.check_begin_lifecycle(key_chars)?;
         check_begin_params_with_unrecognized(key_chars, purpose, &params, unrecognized)?;
         let pending_access = self.check_begin_auths(key_chars, key_blob)?;
 
@@ -438,15 +441,8 @@ impl crate::KeyMintTa {
         })
     }
 
-    /// Check TA-specific key authorizations on `begin()`.
-    ///
-    /// Returns the pending MIN_SECONDS_BETWEEN_OPS access record to commit once
-    /// the operation is installed, or `None` when the key does not carry the tag.
-    fn check_begin_auths(
-        &mut self,
-        key_chars: &[KeyParam],
-        key_blob: &[u8],
-    ) -> Result<Option<PendingAccessTime>, Error> {
+    /// Check boot-stage key lifecycle restrictions on `begin()`.
+    fn check_begin_lifecycle(&self, key_chars: &[KeyParam]) -> Result<(), Error> {
         if self.dev.bootloader.done() && get_bool_tag_value!(key_chars, BootloaderOnly)? {
             return Err(km_err!(
                 InvalidKeyBlob,
@@ -459,6 +455,19 @@ impl crate::KeyMintTa {
                 "attempt to use EARLY_BOOT key after early boot"
             ));
         }
+        Ok(())
+    }
+
+    /// Check TA-specific key authorizations on `begin()`.
+    ///
+    /// Returns the pending MIN_SECONDS_BETWEEN_OPS access record to commit once
+    /// the operation is installed, or `None` when the key does not carry the tag.
+    fn check_begin_auths(
+        &mut self,
+        key_chars: &[KeyParam],
+        key_blob: &[u8],
+    ) -> Result<Option<PendingAccessTime>, Error> {
+        self.check_begin_lifecycle(key_chars)?;
 
         let mut pending_access = None;
         if let Some(&min_secs) = get_opt_tag_value!(key_chars, MinSecondsBetweenOps)? {

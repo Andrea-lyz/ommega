@@ -200,15 +200,54 @@ pub fn into_logged_binder(e: anyhow::Error) -> BinderStatus {
 ///
 /// This shadow tree is derived from keystore2 and the `file:line` entries in
 /// an error chain come from those files, but the build host is Windows, so they
-/// render as `src\keymaster\security_level.rs`. Integrity detectors
-/// fingerprint exactly that string: TrustAttestor's `parameter_fingerprint` /
-/// `backend_provenance` match `src/keymaster/security_level.rs` as a
-/// software forwarder and `system/security/keystore2/src/security_level.rs`
-/// as AOSP. Rewriting keeps the text identical to a real device's and stops
-/// exposing our own derivation chain to callers.
+/// render as `src\keymaster\security_level.rs`, and a few files carry local
+/// module names (`db.rs`, `keymint_device.rs`, `boot_key.rs`, `global.rs`,
+/// `plat/utils.rs`) that differ from AOSP (`database.rs`, `raw_device.rs`,
+/// `boot_level_keys.rs`, `globals.rs`, `utils.rs`). Integrity detectors
+/// fingerprint both `src/keymaster/...` and `keystore2/src/db.rs` as
+/// non-AOSP forwarders. Rewriting keeps every client-visible path aligned with
+/// stock AOSP `system/security/keystore2/src/`.
 fn normalize_source_path(text: &str) -> String {
-    text.replace("src\\keymaster\\", "system/security/keystore2/src/")
-        .replace("src/keymaster/", "system/security/keystore2/src/")
+    text.replace(
+        "src\\keymaster\\db.rs",
+        "system/security/keystore2/src/database.rs",
+    )
+    .replace(
+        "src/keymaster/db.rs",
+        "system/security/keystore2/src/database.rs",
+    )
+    .replace(
+        "src\\keymaster\\keymint_device.rs",
+        "system/security/keystore2/src/raw_device.rs",
+    )
+    .replace(
+        "src/keymaster/keymint_device.rs",
+        "system/security/keystore2/src/raw_device.rs",
+    )
+    .replace(
+        "src\\keymaster\\boot_key.rs",
+        "system/security/keystore2/src/boot_level_keys.rs",
+    )
+    .replace(
+        "src/keymaster/boot_key.rs",
+        "system/security/keystore2/src/boot_level_keys.rs",
+    )
+    .replace(
+        "src\\keymaster\\database\\",
+        "system/security/keystore2/src/database/",
+    )
+    .replace("src\\keymaster\\", "system/security/keystore2/src/")
+    .replace("src/keymaster/", "system/security/keystore2/src/")
+    .replace("src\\global.rs", "system/security/keystore2/src/globals.rs")
+    .replace("src/global.rs", "system/security/keystore2/src/globals.rs")
+    .replace(
+        "src\\plat\\utils.rs",
+        "system/security/keystore2/src/utils.rs",
+    )
+    .replace(
+        "src/plat/utils.rs",
+        "system/security/keystore2/src/utils.rs",
+    )
 }
 
 /// This function turns an anyhow error into an optional CString.

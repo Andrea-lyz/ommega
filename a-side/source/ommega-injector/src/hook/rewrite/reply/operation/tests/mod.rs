@@ -76,6 +76,13 @@ fn overlapping_calls_are_busy_without_finalizing_or_blocking_other_operations() 
                         status.service_specific_error(),
                         ResponseCode::OPERATION_BUSY.0
                     );
+                    assert!(size > 24);
+                    let text = status.to_string();
+                    assert!(
+                        text.contains("system/security/keystore2/src/operation.rs")
+                            && text.contains("KeystoreOperation::with_locked_operation"),
+                        "unexpected OPERATION_BUSY status: {text}"
+                    );
                     let current = lookup_operation_target(target).unwrap();
                     assert!(!current.finalized);
                     assert!(current.backend.is_some());

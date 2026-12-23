@@ -365,20 +365,16 @@ fn run() -> Result<()> {
         }
         return Err(error).context("failed to initialize boot-level key cache");
     }
-    let boot_completed =
-        crate::plat::resetprop::read_string_property("sys.boot_completed").as_deref() == Some("1");
-    if boot_completed {
-        crate::keymaster::maintenance::replay_early_boot_ended()
-            .context("failed to replay earlyBootEnded to KeyMint wrappers")?;
-    }
+    // `set_up_boot_level_cache` above is the only early-boot key consumer in
+    // this daemon, and `service.sh` launches us in `late_start` after `vold`
+    // has already called `earlyBootEnded()` on the real hardware TEE. Latch
+    // early-boot-ended unconditionally before starting the RPC server so
+    // `TAG_EARLY_BOOT_ONLY` keys always fail `createOperation` with `-73`
+    // (`EARLY_BOOT_ENDED`) even before `sys.boot_completed` flips to `1`.
+    crate::keymaster::maintenance::replay_early_boot_ended()
+        .context("failed to replay earlyBootEnded to KeyMint wrappers")?;
     std::thread::spawn(move || {
         global::await_boot_completed();
-        if boot_completed {
-            return;
-        }
-        if let Err(error) = crate::keymaster::maintenance::replay_early_boot_ended() {
-            error!("failed to replay earlyBootEnded after boot completed: {error:#}");
-        }
     });
     repair_ommega_data_files();
 
