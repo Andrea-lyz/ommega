@@ -51,6 +51,29 @@ pub enum RewriteOutcome {
 pub enum OverlayKind {
     VintfDeviceManifest,
     OemPermissions,
+    InitRc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompanionXml {
+    /// Absolute device path without leading slash, placed alongside a whiteout
+    /// when a hidden `*strongbox*` permissions XML held non-redundant features.
+    pub relative_path: PathBuf,
+    pub xml: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayContent {
+    /// Replace the target file with rewritten XML.
+    Xml(String),
+    /// Hide the target file via an OverlayFS / Magic Mount / NoMount whiteout
+    /// (`mknod c 0 0`). If creating the device node is unsupported in the
+    /// caller's environment, fall back to writing `fallback_xml` in place when
+    /// provided (or skip safely when `None`, e.g. for init `.rc` files).
+    Whiteout {
+        fallback_xml: Option<String>,
+        companion: Option<CompanionXml>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +82,7 @@ pub struct OverlayCandidate {
     /// Absolute device path without leading slash, e.g.
     /// `odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml`.
     pub relative_path: PathBuf,
-    pub rewritten_xml: String,
+    pub content: OverlayContent,
 }
 
 #[derive(Clone, Debug)]
@@ -593,6 +616,8 @@ pub fn rewrite_vintf_device_manifest(xml: &str) -> Result<RewriteOutcome> {
         return Ok(RewriteOutcome::Unchanged);
     }
 
+    strip_strongbox_comments(&mut doc);
+
     let rewritten = if !doc.root.has_element_children() {
         // Emit canonical empty device manifest (AOSP manifest.empty.xml format)
         // preserving the original root attributes (version, type="device", etc.).
@@ -656,6 +681,40 @@ fn extract_permissions_snapshot(
     Ok(snapshot)
 }
 
+fn strip_strongbox_comments_in_nodes(nodes: &mut Vec<XmlNode>) -> usize {
+    let mut removed = 0usize;
+    let mut out: Vec<XmlNode> = Vec::with_capacity(nodes.len());
+    for node in nodes.drain(..) {
+        match node {
+            XmlNode::Comment(comment)
+                if comment.to_ascii_lowercase().contains(STRONGBOX_INSTANCE) =>
+            {
+                removed += 1;
+                if let Some(XmlNode::Text(prev)) = out.last() {
+                    if prev.chars().all(char::is_whitespace) {
+                        out.pop();
+                    }
+                }
+            }
+            XmlNode::Element(mut el) => {
+                removed += strip_strongbox_comments_in_nodes(&mut el.children);
+                out.push(XmlNode::Element(el));
+            }
+            other => out.push(other),
+        }
+    }
+    *nodes = out;
+    removed
+}
+
+fn strip_strongbox_comments(doc: &mut XmlDocument) -> usize {
+    let mut removed = 0usize;
+    removed += strip_strongbox_comments_in_nodes(&mut doc.leading);
+    removed += strip_strongbox_comments_in_nodes(&mut doc.root.children);
+    removed += strip_strongbox_comments_in_nodes(&mut doc.trailing);
+    removed
+}
+
 /// Remove masked `<feature>` declarations from an OEM `/vendor/etc/permissions`
 /// or `/odm/etc/permissions` XML while preserving every other element.
 pub fn rewrite_permissions_xml(xml: &str, config: Config) -> Result<RewriteOutcome> {
@@ -685,13 +744,20 @@ pub fn rewrite_permissions_xml(xml: &str, config: Config) -> Result<RewriteOutco
         };
         !masked.contains(&name)
     });
+    let removed_comments = if config.strongbox {
+        strip_strongbox_comments(&mut doc)
+    } else {
+        0
+    };
 
-    if removed == 0 {
+    if removed == 0 && removed_comments == 0 {
         return Ok(RewriteOutcome::Unchanged);
     }
 
     if !doc.root.has_element_children() {
         doc.root.children.clear();
+        doc.leading
+            .retain(|n| !matches!(n, XmlNode::Text(t) if t.trim().is_empty()));
         doc.trailing.clear();
     }
     let rewritten = write_xml_document(&doc)?;
@@ -721,6 +787,174 @@ fn is_compatibility_matrix(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.to_ascii_lowercase().contains("compatibility_matrix"))
+}
+
+fn filename_mentions_strongbox(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains(STRONGBOX_INSTANCE))
+}
+
+fn is_vintf_fragment_path(rel: &Path) -> bool {
+    rel.parent().is_some_and(|p| {
+        p == Path::new("vendor/etc/vintf/manifest") || p == Path::new("odm/etc/vintf/manifest")
+    })
+}
+
+fn parse_simple_feature(el: &XmlElement) -> Option<(&str, i64)> {
+    if el.name != "feature" || !el.children.is_empty() {
+        return None;
+    }
+    let mut name: Option<&str> = None;
+    let mut version: i64 = 0;
+    for (k, v) in &el.attrs {
+        match k.as_str() {
+            "name" => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() || name.is_some() {
+                    return None;
+                }
+                name = Some(trimmed);
+            }
+            "version" => {
+                version = v.trim().parse::<i64>().ok()?;
+            }
+            _ => return None,
+        }
+    }
+    Some((name?, version))
+}
+
+fn collect_external_declared_features(root: &Path) -> BTreeMap<String, i64> {
+    let mut declared: BTreeMap<String, i64> = BTreeMap::new();
+    let mut files = Vec::new();
+    for dir in [
+        "system/etc/permissions",
+        "system_ext/etc/permissions",
+        "product/etc/permissions",
+        "vendor/etc/permissions",
+        "odm/etc/permissions",
+    ] {
+        collect_xml_files_in_dir(
+            &root.join(dir),
+            |p| {
+                !filename_mentions_strongbox(p)
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_none_or(|n| n != "ommega-capability-mask.xml")
+            },
+            &mut files,
+        );
+    }
+    for path in files {
+        let Ok(xml) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = parse_xml_document(&xml) else {
+            continue;
+        };
+        if doc.root.name != "permissions" {
+            continue;
+        }
+        for node in &doc.root.children {
+            let XmlNode::Element(el) = node else {
+                continue;
+            };
+            if let Some((name, version)) = parse_simple_feature(el) {
+                declared
+                    .entry(name.to_string())
+                    .and_modify(|cur| *cur = (*cur).max(version))
+                    .or_insert(version);
+            }
+        }
+    }
+    declared
+}
+
+fn pick_companion_permissions_path(
+    root: &Path,
+    dir_rel: &Path,
+    reserved: &mut BTreeSet<PathBuf>,
+) -> PathBuf {
+    for idx in 0usize.. {
+        let name = if idx == 0 {
+            "android.hardware.hardware_keystore.features.xml".to_string()
+        } else {
+            format!("android.hardware.hardware_keystore.features.{idx}.xml")
+        };
+        let rel = dir_rel.join(name);
+        if !root.join(&rel).exists() && !reserved.contains(&rel) {
+            reserved.insert(rel.clone());
+            return rel;
+        }
+    }
+    unreachable!("unbounded candidate index")
+}
+
+fn build_companion_permissions_xml(features: &[XmlElement]) -> Result<String> {
+    let mut children = Vec::with_capacity(features.len() * 2 + 1);
+    for feature in features {
+        children.push(XmlNode::Text("\n    ".to_string()));
+        children.push(XmlNode::Element(feature.clone()));
+    }
+    children.push(XmlNode::Text("\n".to_string()));
+    let doc = XmlDocument {
+        decl: Some(XmlDecl {
+            version: "1.0".to_string(),
+            encoding: Some("utf-8".to_string()),
+            standalone: None,
+        }),
+        leading: vec![XmlNode::Text("\n".to_string())],
+        root: XmlElement {
+            name: "permissions".to_string(),
+            attrs: Vec::new(),
+            children,
+        },
+        trailing: Vec::new(),
+    };
+    write_xml_document(&doc)
+}
+
+fn plan_permissions_whiteout(
+    root: &Path,
+    rel: &Path,
+    fallback_xml: &str,
+    external_features: &BTreeMap<String, i64>,
+    reserved_companions: &mut BTreeSet<PathBuf>,
+) -> Option<OverlayContent> {
+    let doc = parse_xml_document(fallback_xml).ok()?;
+    if doc.root.name != "permissions" {
+        return None;
+    }
+    let mut missing_features = Vec::new();
+    for node in &doc.root.children {
+        let XmlNode::Element(el) = node else {
+            continue;
+        };
+        if el.name != "feature" {
+            return None;
+        }
+        let covered = parse_simple_feature(el).is_some_and(|(name, version)| {
+            external_features
+                .get(name)
+                .is_some_and(|&ext_ver| ext_ver >= version)
+        });
+        if !covered {
+            missing_features.push(el.clone());
+        }
+    }
+    let companion = if missing_features.is_empty() {
+        None
+    } else {
+        let dir_rel = rel.parent()?;
+        let xml = build_companion_permissions_xml(&missing_features).ok()?;
+        let relative_path = pick_companion_permissions_path(root, dir_rel, reserved_companions);
+        Some(CompanionXml { relative_path, xml })
+    };
+    Some(OverlayContent::Whiteout {
+        fallback_xml: Some(fallback_xml.to_string()),
+        companion,
+    })
 }
 
 fn collect_xml_files_in_dir(dir: &Path, predicate: impl Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
@@ -776,16 +1010,54 @@ pub fn discover_overlay_candidates(root: &Path, config: Config) -> Vec<OverlayCa
             let Ok(xml) = fs::read_to_string(&path) else {
                 continue;
             };
-            if !xml.to_ascii_lowercase().contains(STRONGBOX_INSTANCE) {
+            let is_fragment = is_vintf_fragment_path(rel);
+            let sb_name = filename_mentions_strongbox(rel) && is_fragment;
+            if !sb_name && !xml.to_ascii_lowercase().contains(STRONGBOX_INSTANCE) {
                 continue;
             }
             match rewrite_vintf_device_manifest(&xml) {
                 Ok(RewriteOutcome::Rewritten(rewritten_xml)) => {
+                    let emptied = parse_xml_document(&rewritten_xml)
+                        .is_ok_and(|doc| !doc.root.has_element_children());
+                    let content = if is_fragment && emptied {
+                        OverlayContent::Whiteout {
+                            fallback_xml: Some(rewritten_xml),
+                            companion: None,
+                        }
+                    } else {
+                        OverlayContent::Xml(rewritten_xml)
+                    };
                     candidates.push(OverlayCandidate {
                         kind: OverlayKind::VintfDeviceManifest,
                         relative_path: rel.to_path_buf(),
-                        rewritten_xml,
+                        content,
                     });
+                }
+                Ok(RewriteOutcome::Unchanged) if sb_name => {
+                    if let Ok(doc) = parse_xml_document(&xml) {
+                        if doc.root.name == "manifest"
+                            && doc.root.attr("type").map(str::trim) == Some("device")
+                            && !doc.root.has_element_children()
+                        {
+                            let mut cleaned = doc;
+                            strip_strongbox_comments(&mut cleaned);
+                            cleaned.root.children.clear();
+                            cleaned
+                                .leading
+                                .retain(|n| !matches!(n, XmlNode::Text(t) if t.trim().is_empty()));
+                            cleaned.trailing.clear();
+                            if let Ok(fallback_xml) = write_xml_document(&cleaned) {
+                                candidates.push(OverlayCandidate {
+                                    kind: OverlayKind::VintfDeviceManifest,
+                                    relative_path: rel.to_path_buf(),
+                                    content: OverlayContent::Whiteout {
+                                        fallback_xml: Some(fallback_xml),
+                                        companion: None,
+                                    },
+                                });
+                            }
+                        }
+                    }
                 }
                 Ok(RewriteOutcome::Unchanged) => {}
                 Err(error) => {
@@ -799,6 +1071,12 @@ pub fn discover_overlay_candidates(root: &Path, config: Config) -> Vec<OverlayCa
     }
 
     if config.strongbox || config.device_id_attestation {
+        let external_features = if config.strongbox {
+            collect_external_declared_features(root)
+        } else {
+            BTreeMap::new()
+        };
+        let mut reserved_companions = BTreeSet::new();
         let mut perm_files = Vec::new();
         for perm_dir in ["vendor/etc/permissions", "odm/etc/permissions"] {
             collect_xml_files_in_dir(&root.join(perm_dir), |_| true, &mut perm_files);
@@ -813,18 +1091,47 @@ pub fn discover_overlay_candidates(root: &Path, config: Config) -> Vec<OverlayCa
             let Ok(xml) = fs::read_to_string(&path) else {
                 continue;
             };
-            let maybe_match = (config.strongbox && xml.contains(STRONGBOX_FEATURE))
+            let sb_name = config.strongbox && filename_mentions_strongbox(rel);
+            let maybe_match = sb_name
+                || (config.strongbox && xml.to_ascii_lowercase().contains(STRONGBOX_INSTANCE))
                 || (config.device_id_attestation && xml.contains(DEVICE_ID_ATTESTATION_FEATURE));
             if !maybe_match {
                 continue;
             }
             match rewrite_permissions_xml(&xml, config) {
                 Ok(RewriteOutcome::Rewritten(rewritten_xml)) => {
+                    let content = if sb_name {
+                        plan_permissions_whiteout(
+                            root,
+                            rel,
+                            &rewritten_xml,
+                            &external_features,
+                            &mut reserved_companions,
+                        )
+                        .unwrap_or(OverlayContent::Xml(rewritten_xml))
+                    } else {
+                        OverlayContent::Xml(rewritten_xml)
+                    };
                     candidates.push(OverlayCandidate {
                         kind: OverlayKind::OemPermissions,
                         relative_path: rel.to_path_buf(),
-                        rewritten_xml,
+                        content,
                     });
+                }
+                Ok(RewriteOutcome::Unchanged) if sb_name => {
+                    if let Some(content) = plan_permissions_whiteout(
+                        root,
+                        rel,
+                        &xml,
+                        &external_features,
+                        &mut reserved_companions,
+                    ) {
+                        candidates.push(OverlayCandidate {
+                            kind: OverlayKind::OemPermissions,
+                            relative_path: rel.to_path_buf(),
+                            content,
+                        });
+                    }
                 }
                 Ok(RewriteOutcome::Unchanged) => {}
                 Err(error) => {
@@ -837,7 +1144,149 @@ pub fn discover_overlay_candidates(root: &Path, config: Config) -> Vec<OverlayCa
         }
     }
 
+    if config.strongbox {
+        for rel in super::hal::discover_strongbox_init_rc_paths(root) {
+            if seen_rel.insert(rel.clone()) {
+                candidates.push(OverlayCandidate {
+                    kind: OverlayKind::InitRc,
+                    relative_path: rel,
+                    content: OverlayContent::Whiteout {
+                        fallback_xml: None,
+                        companion: None,
+                    },
+                });
+            }
+        }
+    }
+
     candidates
+}
+
+/// Inspect live `/vendor` and `/odm` permissions XML files under `root` to
+/// report whether any StrongBox permissions file, feature declaration, or
+/// StrongBox comment is still visible on disk.
+pub fn scan_visible_strongbox_permissions(root: &Path) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut files = Vec::new();
+    for perm_dir in ["vendor/etc/permissions", "odm/etc/permissions"] {
+        collect_xml_files_in_dir(&root.join(perm_dir), |_| true, &mut files);
+    }
+    let mut seen = BTreeSet::new();
+    for path in files {
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let display = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+        if !seen.insert(display.clone()) {
+            continue;
+        }
+        if filename_mentions_strongbox(rel) {
+            hits.push(display);
+            continue;
+        }
+        let Ok(xml) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if xml.to_ascii_lowercase().contains(STRONGBOX_INSTANCE) {
+            hits.push(display);
+        }
+    }
+    hits
+}
+
+/// Check whether any permissions XML across standard and OEM partitions under
+/// `root`—excluding files already covered by `overlaid_permissions` and
+/// Ommega's own mask XML—still declares `<feature name="android.hardware.strongbox_keystore"/>`.
+///
+/// When this returns `false` (and no permissions overlay failed or was
+/// unsupported), partition overlays already remove the StrongBox feature
+/// completely without needing `<unavailable-feature>` in `/system/etc/permissions/`.
+pub fn has_unmasked_strongbox_feature_outside_overlays(
+    root: &Path,
+    overlaid_permissions: &[String],
+) -> bool {
+    let covered: BTreeSet<&str> = overlaid_permissions.iter().map(String::as_str).collect();
+    let mut perm_dirs: Vec<PathBuf> = [
+        "system/etc/permissions",
+        "system_ext/etc/permissions",
+        "product/etc/permissions",
+        "oem/etc/permissions",
+        "vendor/etc/permissions",
+        "odm/etc/permissions",
+    ]
+    .into_iter()
+    .map(|rel| root.join(rel))
+    .collect();
+
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("my_") {
+                continue;
+            }
+            let base = entry.path();
+            perm_dirs.push(base.join("etc/permissions"));
+            if let Ok(subs) = fs::read_dir(&base) {
+                for sub in subs.flatten() {
+                    let sub_name = sub.file_name();
+                    if sub_name.to_str().is_some_and(|s| s.ends_with("_overlay")) {
+                        perm_dirs.push(sub.path().join("etc/permissions"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    for dir in perm_dirs {
+        collect_xml_files_in_dir(
+            &dir,
+            |p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_none_or(|n| n != "ommega-capability-mask.xml")
+            },
+            &mut files,
+        );
+    }
+
+    for path in files {
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let display = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+        if covered.contains(display.as_str()) {
+            continue;
+        }
+        let Ok(xml) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if !xml.contains(STRONGBOX_FEATURE) {
+            continue;
+        }
+        match parse_xml_document(&xml) {
+            Ok(doc) if doc.root.name == "permissions" => {
+                if doc.root.children.iter().any(|node| {
+                    matches!(
+                        node,
+                        XmlNode::Element(el)
+                            if el.name == "feature"
+                                && el.attr("name").map(str::trim) == Some(STRONGBOX_FEATURE)
+                    )
+                }) {
+                    return true;
+                }
+            }
+            Ok(_) => {}
+            // Fail closed on unparseable files that still mention the feature.
+            Err(_) => return true,
+        }
+    }
+
+    false
 }
 
 /// Inspect live `/vendor` and `/odm` device manifests under `root` to report
@@ -969,12 +1418,11 @@ mod tests {
             else {
                 panic!("expected rewrite");
             };
-            assert!(out.starts_with("<!--\n    Input:"), "comment kept: {out}");
             assert!(
-                out.ends_with("<manifest version=\"8.0\" type=\"device\"/>\n"),
-                "{out}"
+                !out.to_ascii_lowercase().contains("strongbox"),
+                "strongbox comment must be stripped: {out}"
             );
-            assert!(!out.contains("<hal"));
+            assert_eq!(out, "<manifest version=\"8.0\" type=\"device\"/>\n");
             let reparsed = parse_xml_document(&out).unwrap();
             assert_eq!(reparsed.root.name, "manifest");
             assert!(!reparsed.root.has_element_children());
@@ -1242,6 +1690,11 @@ mod tests {
             hits,
             vec!["/odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml"]
         );
+        let perm_hits = scan_visible_strongbox_permissions(&root);
+        assert_eq!(
+            perm_hits,
+            vec!["/odm/etc/permissions/android.hardware.hardware_keystore.jc-strongbox-keymint3.nxp.xml"]
+        );
 
         let found = discover_overlay_candidates(
             &root,
@@ -1256,12 +1709,103 @@ mod tests {
             c.kind == OverlayKind::VintfDeviceManifest
                 && c.relative_path
                     .ends_with("android.hardware.security.keymint3-service.strongbox.nxp.xml")
+                && matches!(
+                    &c.content,
+                    OverlayContent::Whiteout {
+                        companion: None,
+                        ..
+                    }
+                )
         }));
         assert!(found.iter().any(|c| {
             c.kind == OverlayKind::OemPermissions
                 && c.relative_path
                     .ends_with("android.hardware.hardware_keystore.jc-strongbox-keymint3.nxp.xml")
+                && matches!(
+                    &c.content,
+                    OverlayContent::Whiteout {
+                        companion: None,
+                        ..
+                    }
+                )
         }));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strongbox_permissions_whiteout_strips_comments_and_preserves_non_redundant_features() {
+        let root =
+            std::env::temp_dir().join(format!("ommega-cap-perm-whiteout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("vendor/etc/permissions")).unwrap();
+        fs::create_dir_all(root.join("odm/etc/permissions")).unwrap();
+
+        let pjz110_perm = r#"<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (C) 2018 The Android Open Source Project -->
+<!-- Feature for devices with Keymaster in StrongBox. -->
+<permissions>
+    <feature name="android.hardware.strongbox_keystore" version="300"/>
+    <feature name="android.hardware.keystore.app_attest_key"/>
+</permissions>
+"#;
+        // Case 1: app_attest_key is NOT declared elsewhere -> whiteout + neutral companion XML.
+        fs::write(
+            root.join(
+                "odm/etc/permissions/android.hardware.hardware_keystore.jc-strongbox-keymint3.nxp.xml",
+            ),
+            pjz110_perm,
+        )
+        .unwrap();
+
+        let cfg = Config {
+            strongbox: true,
+            device_id_attestation: false,
+            ..Config::default()
+        };
+        let found = discover_overlay_candidates(&root, cfg);
+        assert_eq!(found.len(), 1);
+        match &found[0].content {
+            OverlayContent::Whiteout {
+                fallback_xml: Some(fallback_xml),
+                companion: Some(comp),
+            } => {
+                assert!(!fallback_xml.to_ascii_lowercase().contains("strongbox"));
+                assert!(fallback_xml.contains("Copyright"));
+                assert!(fallback_xml.contains("android.hardware.keystore.app_attest_key"));
+                assert!(!comp
+                    .relative_path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("strongbox"));
+                assert!(comp.relative_path.starts_with("odm/etc/permissions"));
+                assert!(comp
+                    .xml
+                    .contains("android.hardware.keystore.app_attest_key"));
+                assert!(!comp.xml.to_ascii_lowercase().contains("strongbox"));
+            }
+            other => panic!("expected whiteout with companion, got {other:?}"),
+        }
+
+        // Case 2: vendor already declares app_attest_key -> pure whiteout with no companion.
+        fs::write(
+            root.join("vendor/etc/permissions/android.hardware.keystore.app_attest_key.xml"),
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.keystore.app_attest_key"/>
+</permissions>
+"#,
+        )
+        .unwrap();
+        let found_redundant = discover_overlay_candidates(&root, cfg);
+        assert_eq!(found_redundant.len(), 1);
+        assert!(matches!(
+            &found_redundant[0].content,
+            OverlayContent::Whiteout {
+                companion: None,
+                ..
+            }
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

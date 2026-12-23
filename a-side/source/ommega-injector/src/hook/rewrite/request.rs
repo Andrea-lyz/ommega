@@ -59,11 +59,12 @@ impl StrongboxRejectAction {
 }
 
 fn strongbox_unavailable_reply() -> PrecomputedServiceReply {
-    PrecomputedServiceReply::Error(Status::new_service_specific_error(
-        crate::android::hardware::security::keymint::ErrorCode::ErrorCode::HARDWARE_TYPE_UNAVAILABLE
-            .0,
-        None,
-    ))
+    let code =
+        crate::android::hardware::security::keymint::ErrorCode::ErrorCode::HARDWARE_TYPE_UNAVAILABLE;
+    let message = format!(
+        "system/security/keystore2/src/service.rs:235 KeystoreService::get_security_level\n\nCaused by:\n    0: system/security/keystore2/src/service.rs:248: No such security level.\n    1: Error::Km({code:?})"
+    );
+    PrecomputedServiceReply::Error(Status::new_service_specific_error(code.0, Some(message)))
 }
 
 #[cfg(test)]
