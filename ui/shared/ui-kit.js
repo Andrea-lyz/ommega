@@ -44,7 +44,12 @@ export function freshness(seconds, now = Date.now()) {
 export function formatTime(seconds) {
   return Number(seconds) > 1000000000 ? new Intl.DateTimeFormat(language, {dateStyle:'short', timeStyle:'medium'}).format(new Date(seconds * 1000)) : text('暂无记录', 'No record');
 }
-export function setText(id, value) { const element = document.getElementById(id); if (element) element.textContent = String(value ?? '—'); }
+// An unchanged poll must not touch the DOM: every rewrite costs a layout, and a
+// repaint of the glass that samples it.
+export function setText(id, value) {
+  const element = document.getElementById(id), next = String(value ?? '—');
+  if (element && element.textContent !== next) element.textContent = next;
+}
 // The icon set is shared with the design prototype; see icons.js.
 export {icon} from './icons.js?v=icons-2';
 
@@ -54,7 +59,9 @@ export {icon} from './icons.js?v=icons-2';
 // and streams the output back. Spawned commands still run one at a time in the
 // order they were issued, exactly like the synchronous exec they replace, and
 // each one waits until the finger is lifted and scrolling has settled.
-export function createBridge(scope, timeoutMs = 12000, {spawn = false} = {}) {
+// `concurrent: true` is for independent reads: starts are still spaced out, but
+// a slow command no longer holds back the ones issued after it.
+export function createBridge(scope, timeoutMs = 12000, {spawn = false, concurrent = false} = {}) {
   let sequence = 0;
   const unsupported = () => ({errno:1, stdout:'', stderr:text('请从支持 WebUI 的模块管理器打开。', 'Open from a module manager with WebUI support.')});
   return command => new Promise(resolve => {
@@ -98,6 +105,8 @@ export function createBridge(scope, timeoutMs = 12000, {spawn = false} = {}) {
       arm();
       try { window.ksu.spawn(command, '[]', '{}', callback); }
       catch { settle(unsupported()); }
+      // The start itself blocks for 25-35 ms here: leave a frame before the next.
+      if (concurrent) release(16);
     }
   });
 }
@@ -157,17 +166,20 @@ function bridgePump() {
   bridgeHeadSince = 0;
   bridgeBusy = true;
   let released = false;
-  bridgeQueue.shift()(() => {
+  bridgeQueue.shift()((pause = 0) => {
     if (released) return;
     released = true; bridgeBusy = false;
-    bridgeTimer = setTimeout(() => { bridgeTimer = 0; bridgePump(); }, 0);
+    bridgeTimer = setTimeout(() => { bridgeTimer = 0; bridgePump(); }, pause);
   });
 }
-export function pollWhenVisible(refresh, delay = 10000, button = null) {
-  let running = null, queued = null, stopped = false;
+// `quiet: true` keeps the button as it is during repeated background reads. Only
+// the first read and the ones the user asked for show it as busy.
+export function pollWhenVisible(refresh, delay = 10000, button = null, {quiet = false} = {}) {
+  let running = null, queued = null, stopped = false, shown = null, loaded = false;
   const label = button?.getAttribute('aria-label') || text('刷新状态', 'Refresh status');
   const setBusy = value => {
-    if (!button) return;
+    if (!button || quiet && shown === value) return;
+    shown = value;
     button.disabled = value;
     button.setAttribute('aria-busy', String(value));
     const description = value ? text('正在刷新', 'Refreshing') : label;
@@ -185,11 +197,12 @@ export function pollWhenVisible(refresh, delay = 10000, button = null) {
         queued = null;
         return run(true);
       });
+      if (quiet) setBusy(true);
       return queued;
     }
-    setBusy(true);
+    if (forced || !quiet || !loaded) setBusy(true);
     running = Promise.resolve().then(() => refresh(forced)).finally(() => {
-      running = null;
+      running = null; loaded = true;
       if (!queued) setBusy(false);
     });
     return running;

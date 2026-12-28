@@ -72,10 +72,13 @@ export function installPageTransition(nav) {
   /**
    * `commit` swaps the views (the shell's own route), `then` runs after the
    * motion, for work such as the URL. A newer change supersedes `then`.
+   * `lead: false` swaps at once, for a change no tap on the dock started; the
+   * dock then drops a tab it was still travelling to (kit.jsx).
    */
-  function go(to, commit, then) {
+  function go(to, commit, then, {lead: leads = true} = {}) {
     land();
     stop();
+    if (!leads) nav.dispatchEvent(new Event('om-page-return'));
     const from = Number(nav.dataset.active);
     const dir = Math.sign(to - from);
     if (!dir || !Number.isFinite(from) || reduce.matches || document.hidden) {
@@ -83,7 +86,7 @@ export function installPageTransition(nav) {
       settle(then);
       return;
     }
-    const lead = nav.hasAttribute('data-lg-dock') ? LEAD : 0;
+    const lead = leads && nav.hasAttribute('data-lg-dock') ? LEAD : 0;
     hold(lead + SETTLE);
     const swap = exits => {
       commit();
@@ -109,7 +112,7 @@ export function installPageTransition(nav) {
   }
 
   addEventListener('pagehide', () => { land(); stop(); clearTimeout(afterTimer); }, {once: true});
-  return {go};
+  return {go, hold};
 }
 
 const TYPING = 'input:not([type=checkbox],[type=radio],[type=button],[type=submit],[type=reset],[type=range],[type=color],[type=file],[type=image],[type=hidden]),textarea,[contenteditable]:not([contenteditable=false])';

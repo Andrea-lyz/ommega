@@ -58,6 +58,12 @@ function Tabs({nav}) {
     const timer = setTimeout(() => choose(null), 1500);
     return () => clearTimeout(timer);
   }, [chosen, current]);
+  // Back can undo a tap before its page ever became current.
+  useLayoutEffect(() => {
+    const reset = () => choose(null);
+    nav.addEventListener('om-page-return', reset);
+    return () => nav.removeEventListener('om-page-return', reset);
+  }, [nav]);
   const orientation = matchMedia('(max-width:760px)').matches ? 'horizontal' : 'vertical';
   return <GlassTabs className="lg-tabs" orientation={orientation} size="lg" highlightClassName="lg-current" aria-label={nav.getAttribute('aria-label') || text('主导航','Main navigation')}
     value={chosen ?? current} options={items} onValueChange={next => {

@@ -1,5 +1,5 @@
 import {KEYS, LEVELS, parseConfig, validateConfig, serializeConfig, readCommand, parseSnapshot, saveCommand} from './relay-config.js?v=material-ui-7';
-import {applyAppearance, appearanceControls, bindAppearance, icon, installDialogGuard, parseProperties, pollWhenVisible, setText, text} from './ui-kit.js?v=material-ui-8';
+import {applyAppearance, appearanceControls, bindAppearance, createBridge, icon, installDialogGuard, parseProperties, pollWhenVisible, setText, text} from './ui-kit.js?v=material-ui-9';
 import {t, translatePage} from './i18n.js?v=material-ui-8';
 
 applyAppearance();
@@ -25,25 +25,20 @@ paintTheme();
 
 
 const $ = id => document.getElementById(id);
-let seq = 0;
-function exec(command, {read = false} = {}) {
-  return new Promise(resolve => {
-    const callback = `ommega_b_${Date.now()}_${seq++}`;
-    let settled = false, timer;
-    const finish = result => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      delete window[callback];
-      resolve(result);
-    };
-    window[callback] = (errno, stdout, stderr) => finish({errno:Number(errno), stdout:stdout || '', stderr:stderr || ''});
-    // Only stop waiting for READ callbacks. Never time out, cancel or retry a
-    // save/apply operation: it may still be running on the device.
-    if (read) timer = setTimeout(() => finish({errno:1, stdout:'', stderr:t('读取超时，请刷新重试。'), timedOut:true}), 12000);
-    try { window.ksu.exec(command, '{}', callback); }
-    catch { finish({errno:1, stdout:'', stderr:text('请从支持 WebUI 的模块管理器打开此页面。','Open from a module manager with WebUI support.')}); }
-  });
+// ksu.exec blocks this thread until the command ends: one status refresh froze
+// taps, back gestures and frames for 0.7-1.3 s. Both bridges use ksu.spawn when
+// the manager has it. Within one refresh the reads are independent of each other.
+const readBridge = createBridge('b_read', 12000, {spawn:true, concurrent:true});
+// Only stop waiting for READ callbacks. Never time out, cancel or retry a
+// save/apply operation: it may still be running on the device.
+const writeBridge = createBridge('b_write', 0, {spawn:true});
+const exec = (command, {read = false} = {}) => (read ? readBridge : writeBridge)(command);
+// Background polls mostly read what is already shown. Leaving equal values alone
+// spares a layout, and a glass repaint, on every poll.
+function setAttr(element, name, value) { if (element.getAttribute(name) !== value) element.setAttribute(name, value); }
+function setTone(element, className, tone) {
+  if (element.className !== className) element.className = className;
+  if (element.dataset.tone !== tone) element.dataset.tone = tone;
 }
 // All refreshes and mutations share one queue. A click during a read waits for
 // its own follow-up transaction, and an older response cannot undo a newer save.
@@ -65,12 +60,13 @@ for (const id of ['file-log-level', 'logcat-level']) {
   for (const level of LEVELS) $(id).add(new Option(level, level));
 }
 function relayMessage(text, error = false) {
-  $('relay-message').textContent = t(text);
-  $('relay-message').className = error ? 'om-message error' : 'om-message';
+  setText('relay-message', t(text));
+  const className = error ? 'om-message error' : 'om-message';
+  if ($('relay-message').className !== className) $('relay-message').className = className;
 }
 function relayBusy(busy) {
   $('relay-fields').disabled = busy || !snapshot;
-  $('relay-save').setAttribute('aria-busy', String(busy));
+  setAttr($('relay-save'), 'aria-busy', String(busy));
   $('relay-reload').disabled = busy;
 }
 function fillRelay(values) {
@@ -101,9 +97,12 @@ async function readRelay({replaceDraft = false, announce = false} = {}) {
     // its draft is dirty. Saving that old draft must still detect the conflict.
     const preserve = relayDirty() && replaceDraft !== JSON.stringify(relayValues());
     if (!preserve || !savedValues) {
+      // Refilling a form that already shows this file would only hide a token
+      // the user has just chosen to see.
+      const shown = !replaceDraft && !!savedValues && snapshot?.digest === loaded.digest;
       snapshot = loaded;
       savedValues = summaryValues;
-      if (!preserve) fillRelay(savedValues);
+      if (!preserve && !shown) fillRelay(savedValues);
     }
     updateSummary();
     if (!relaySaving) relayMessage(preserve ? '已刷新保存的配置，未保存的修改已保留。'
@@ -197,18 +196,18 @@ async function refreshSpl({replaceDraft = false, announce = false} = {}) {
     if (result.errno !== 0) throw new Error(result.stderr || result.stdout || '状态不可用');
     const values = parseProperties(result.stdout);
     if (!propertyFields.every(field => Object.hasOwn(values, field.status))) throw new Error('设备属性响应无效，请刷新重试。');
-    $('status').textContent = result.stdout;
+    setText('status', result.stdout);
     const preserve = splDirty() && replaceDraft !== JSON.stringify(splValues());
     if (!preserve) propertyFields.forEach(field => $(field.id).value = values[field.status]);
     if (!preserve || !savedSplValues) savedSplValues = propertyFields.map(field => values[field.status]);
     // Original values and ratcheted minimums are separate facts.
     const original = key => values['ORIGIN_' + key] || t('未知');
-    $('origin').textContent = t('设备原始值：System ') + original('SYSTEM_SPL')
-      + ' · Vendor ' + original('VENDOR_SPL') + ' · OS ' + original('OS_VERSION');
+    setText('origin', t('设备原始值：System ') + original('SYSTEM_SPL')
+      + ' · Vendor ' + original('VENDOR_SPL') + ' · OS ' + original('OS_VERSION'));
     const summary = prefix => propertyFields.filter(field => prefix !== 'FLOOR_' || field.id !== 'boot')
       .map(field => `${field.label} ${values[prefix + field.status] || '—'}`).join(' · ');
-    $('spl-floor').textContent = t('下限：') + summary('FLOOR_') + t('。低于下限的保存会被拒绝。');
-    $('spl-applied').textContent = t('已生效目标：') + summary('APPLIED_');
+    setText('spl-floor', t('下限：') + summary('FLOOR_') + t('。低于下限的保存会被拒绝。'));
+    setText('spl-applied', t('已生效目标：') + summary('APPLIED_'));
     splReadable = true;
     if ((announce || splReadFailed) && !splSaving) {
       message.className = 'om-message';
@@ -323,7 +322,7 @@ function renderRelayPollStatus(poll) {
   }
   setText('server-state', title);
   setText('server-note', note);
-  if (heading) heading.dataset.tone = tone;
+  if (heading && heading.dataset.tone !== tone) heading.dataset.tone = tone;
 }
 function renderServerStatus(state, reason = '') {
   const title = state === 'online' ? '服务器已连接' : state === 'offline' ? 'B 端未连接' : reason === 'config' ? '尚未配置服务器连接' : '连接状态未知';
@@ -337,10 +336,19 @@ function renderServerStatus(state, reason = '') {
   const heading = $('server-state');
   setText('server-state', t(title));
   setText('server-note', t(note));
-  if (heading) heading.dataset.tone = state;
+  if (heading && heading.dataset.tone !== state) heading.dataset.tone = state;
+}
+// Whether this device has curl cannot change while the page is open.
+let curlFound = false;
+async function hasCurlClient() {
+  if (!curlFound) {
+    const check = await exec('command -v curl 2>/dev/null', {read:true});
+    curlFound = check.errno === 0 && check.stdout.trim() !== '';
+  }
+  return curlFound;
 }
 async function refreshServerStatus(force = false, configReadable = true) {
-  $('server-panel').setAttribute('aria-busy', 'false');
+  setAttr($('server-panel'), 'aria-busy', 'false');
   if (!configReadable) {
     serverCheckedTarget = '';
     renderServerStatus('unknown');
@@ -356,11 +364,16 @@ async function refreshServerStatus(force = false, configReadable = true) {
   // The queue ensures no status read can overlap a newer config read/save.
   // Forced reads and a changed saved endpoint always bypass the 20s poll limit.
   if (!force && target === serverCheckedTarget && Date.now() - serverCheckedAt < 20000) return serverResult;
+  // Keep the last verdict on screen while the same server is asked again; only
+  // a new endpoint, or a retry after a failure, has nothing better to show.
+  const known = target === serverCheckedTarget;
   serverCheckedTarget = target;
   serverCheckedAt = Date.now();
-  $('server-panel').setAttribute('aria-busy', 'true');
-  renderServerStatus('unknown');
-  setText('server-note', t('正在读取服务器状态…'));
+  if (force || !known) setAttr($('server-panel'), 'aria-busy', 'true');
+  if (!known || force && !serverResult.ok) {
+    renderServerStatus('unknown');
+    setText('server-note', t('正在读取服务器状态…'));
+  }
   try {
     const base = new URL(url);
     if (!['http:', 'https:'].includes(base.protocol) || !base.hostname || base.username || base.password || base.search || base.hash) {
@@ -373,8 +386,7 @@ async function refreshServerStatus(force = false, configReadable = true) {
     const encoded = btoa(binary);
     // Prefer curl: its response is the server's own online list. Stock Android
     // has no curl, so those devices use the relay's last poll below.
-    const curlCheck = await exec('command -v curl 2>/dev/null', {read:true});
-    const hasCurl = curlCheck.errno === 0 && curlCheck.stdout.trim() !== '';
+    const hasCurl = await hasCurlClient();
     let curlError = '';
     if (hasCurl) {
       const curlResult = await exec(`ommega_status_url=$(printf '%s' '${encoded}' | base64 -d)
@@ -412,7 +424,7 @@ fi`, {read:true});
     renderServerStatus('unknown');
     setText('server-note', t(error.message));
     serverResult = {ok:false, error:t(error.message)};
-  } finally { $('server-panel').setAttribute('aria-busy', 'false'); }
+  } finally { setAttr($('server-panel'), 'aria-busy', 'false'); }
   return serverResult;
 }
 
@@ -430,13 +442,10 @@ printf 'VERSION=%s\\n' "$(grep '^version=' /data/adb/modules/ommegaclient_b/modu
   } catch (cause) { values = {}; error = t(cause.message); }
   const running = !error && /^\d+(\s+\d+)*$/.test(values.PIDS || '');
   setText('relay-status',running ? t('进程运行中') : t('未确认 relay 运行状态'));
-  const relayStatus = $('relay-status');
-  relayStatus.className = 'badge' + (running ? '' : ' unknown');
-  relayStatus.dataset.tone = running ? 'ok' : 'unknown';
-  const emblem = $('runtime-emblem');
-  emblem.className = 'status-emblem' + (running ? '' : ' unknown');
-  emblem.dataset.tone = running ? 'ok' : 'unknown';
-  $('runtime-panel').dataset.tone = running ? 'ok' : 'unknown';
+  const tone = running ? 'ok' : 'unknown', suffix = running ? '' : ' unknown';
+  setTone($('relay-status'), 'badge' + suffix, tone);
+  setTone($('runtime-emblem'), 'status-emblem' + suffix, tone);
+  setTone($('runtime-panel'), $('runtime-panel').className, tone);
   setText('runtime-pid',running ? `PID ${values.PIDS}` : '—');
   setText('summary-spl', values.SPL || '—'); setText('summary-os',values.OS || '—');
   setText('summary-version',values.VERSION || '—');
@@ -445,25 +454,36 @@ printf 'VERSION=%s\\n' "$(grep '^version=' /data/adb/modules/ommegaclient_b/modu
 }
 
 let refreshFailed = false;
-function refreshFeedback(value, error = false) {
+let feedbackFade = null;
+function refreshFeedback(value, error = false, done = false) {
   const output = $('refresh-message');
+  feedbackFade?.cancel();
+  // Success is only news for a moment; progress and errors stay readable.
+  feedbackFade = done && output.animate?.([{opacity:1}, {opacity:1, offset:.92}, {opacity:0}], {duration:4000, fill:'forwards'}) || null;
   output.hidden = false;
   output.className = error ? 'om-message error' : 'om-updated';
   output.textContent = value;
 }
 async function refreshData(forced = false, {replaceRelay = false, replaceSpl = false, announceSpl = false} = {}) {
-  if (forced) refreshFeedback(t('正在刷新已保存的配置、运行状态与服务器状态…'));
-  for (const id of ['relay-reload','spl-reload']) $(id).setAttribute('aria-busy', 'true');
+  const rereads = ['relay-reload','spl-reload'];
+  if (forced) {
+    refreshFeedback(t('正在刷新已保存的配置、运行状态与服务器状态…'));
+    for (const id of rereads) setAttr($(id), 'aria-busy', 'true');
+  }
+  // The property read takes about a second and only its own sheet shows it. The
+  // sheet re-reads when it opens, so background polls skip it while it is closed.
+  const readSpl = forced || !savedSplValues || splReadFailed || $('spl-dialog').open;
   try {
     const config = readRelay({replaceDraft:replaceRelay, announce:replaceRelay});
     const results = await Promise.all([
-      config, readRuntime(), refreshSpl({replaceDraft:replaceSpl, announce:announceSpl}),
+      config, readRuntime(),
+      readSpl ? refreshSpl({replaceDraft:replaceSpl, announce:announceSpl}) : {ok:true},
       config.then(result => refreshServerStatus(forced, result.ok)),
     ]);
     const labels = ['Relay 配置', '本机状态', '设备属性', '服务器连接'];
     const failures = results.flatMap((result, index) => result.ok ? [] : [`${t(labels[index])} · ${result.error}`]);
     if (failures.length) refreshFeedback(t('部分状态读取失败：') + failures.join('；'), true);
-    else if (forced || refreshFailed) refreshFeedback(t(relayDirty() || splDirty() ? '状态已刷新，未保存的修改已保留。' : '状态已刷新。'));
+    else if (forced || refreshFailed) refreshFeedback(t(relayDirty() || splDirty() ? '状态已刷新，未保存的修改已保留。' : '状态已刷新。'), false, true);
     refreshFailed = failures.length > 0;
     return {ok:!refreshFailed};
   } catch (error) {
@@ -471,50 +491,84 @@ async function refreshData(forced = false, {replaceRelay = false, replaceSpl = f
     refreshFeedback(t('刷新失败，请重试。') + ' ' + t(error.message), true);
     return {ok:false};
   } finally {
-    for (const id of ['relay-reload','spl-reload']) $(id).setAttribute('aria-busy', 'false');
+    for (const id of rereads) setAttr($(id), 'aria-busy', 'false');
   }
 }
 function requestRefresh(options = {}) {
   refreshFeedback(t('正在刷新已保存的配置、运行状态与服务器状态…'));
   return queueAction(() => refreshData(true, options));
 }
-const refresh = pollWhenVisible(forced => queueAction(() => refreshData(forced)), 10000, $('runtime-refresh'));
+const refresh = pollWhenVisible(forced => queueAction(() => refreshData(forced)), 10000, $('runtime-refresh'), {quiet:true});
 $('runtime-refresh').onclick = refresh;
 const views = ['overview','connection','settings'];
-let currentView = null;
+const viewOf = hash => views.includes(hash.slice(1)) ? hash.slice(1) : 'overview';
 function navigate(view, focus = false) {
-  if (!views.includes(view)) view = 'overview';
-  currentView = view;
   for (const id of views) $(id + '-view').hidden = id !== view;
   document.querySelectorAll('[data-view]').forEach(el => el.setAttribute('aria-current',el.dataset.view === view ? 'page' : 'false'));
   document.querySelector('.om-nav').dataset.active = String(views.indexOf(view));
   if (focus) $('main').focus({preventScroll:true});
 }
-// The editions' transition (when loaded) swaps the views in step with the
-// dock and writes the URL once the motion has settled.
-document.querySelectorAll('[data-view]').forEach(el => { el.onclick = () => {
-  const view = el.dataset.view;
+// `route` is the page the user chose; the views follow it, up to one exit
+// animation later (transition.js).
+let route = viewOf(location.hash), returning = false;
+function show(view, options) {
+  route = view;
+  const commit = () => navigate(view, true);
   const transition = window.ommegaPageTransition;
-  if (!transition) { location.hash = view; return; }
-  transition.go(views.indexOf(view), () => navigate(view, true), () => { if (currentView === view && location.hash.slice(1) !== view) location.hash = view; });
+  if (transition) transition.go(views.indexOf(view), commit, null, options); else commit();
+}
+// The overview is the base of the back stack and any other page sits one step
+// above it, however many tabs were visited: back returns to the overview, and
+// back from there leaves the WebUI.
+function recordRoute() {
+  if (returning) return; // popstate below records whatever the route is by then
+  const recorded = viewOf(location.hash);
+  if (recorded === route) return;
+  if (route !== 'overview') {
+    if (recorded === 'overview') history.pushState({omPage:true}, '', '#' + route);
+    else history.replaceState(history.state, '', '#' + route);
+  } else if (history.state?.omPage) { returning = true; history.back(); }
+  else history.replaceState(history.state, '', '#overview');
+}
+function followUrl() {
+  const view = viewOf(location.hash);
+  // The gesture is already over: answer it at once instead of animating an exit.
+  if (view !== route) show(view, {lead:false});
+}
+document.querySelectorAll('[data-view]').forEach(el => { el.onclick = () => {
+  if (el.dataset.view === route) return;
+  show(el.dataset.view);
+  // Recorded with the tap, so a back gesture during the animation finds it.
+  recordRoute();
 }; });
-window.addEventListener('hashchange',() => {
-  const view = location.hash.slice(1);
-  if (view !== currentView) navigate(view,true);
+window.addEventListener('popstate', () => {
+  if (returning) { returning = false; recordRoute(); } else followUrl();
 });
-navigate(location.hash.slice(1));
+window.addEventListener('hashchange', followUrl);
+navigate(route);
 for (const [id, dialog] of [['appearance','appearance-dialog'], ['spl','spl-dialog'], ['about','about-dialog']]) {
   $(id + '-open').onclick = () => {
     const sheet = $(dialog);
     sheet.showModal();
     // Some WebViews leave focus on the opener after showModal(); put it in the
-    // sheet so touch scrolling cannot fall through to the page behind it.
-    requestAnimationFrame(() => sheet.querySelector('input:not([type=hidden]),select,textarea,button')?.focus({preventScroll:true}));
+    // sheet so touch scrolling cannot fall through to the page behind it. A sheet
+    // that starts with a text field marks its title instead: focusing the field
+    // raises the keyboard, and back would then close that before the sheet.
+    requestAnimationFrame(() => (sheet.querySelector('[autofocus]') || sheet.querySelector('input:not([type=hidden]),select,textarea,button'))?.focus({preventScroll:true}));
     if (id === 'spl' || id === 'about') return requestRefresh({announceSpl:id === 'spl'});
   };
   $(id + '-close').onclick = () => $(dialog).close();
 }
-installDialogGuard(open => document.body.classList.toggle('om-dialog-open', open), {includeNative:true});
+let sheetOpen = false;
+installDialogGuard(open => {
+  // The sheet leaves over 160 ms (b-modern.css). Its glass controls stay until
+  // then: taking them down would show the plain ones for the rest of the exit.
+  if (sheetOpen && !open) window.ommegaPageTransition?.hold?.(200);
+  sheetOpen = open;
+  document.body.classList.toggle('om-dialog-open', open);
+  // The root is the scroller (see b-modern.css), so the lock belongs there.
+  document.documentElement.dataset.omSheet = open ? 'open' : 'none';
+}, {includeNative:true});
 bindAppearance(() => {
   const relayDirty = savedValues && JSON.stringify(relayValues()) !== JSON.stringify(savedValues);
   const splDirty = savedSplValues && propertyFields.some((field, index) => $(field.id).value !== savedSplValues[index]);

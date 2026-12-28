@@ -66,11 +66,20 @@ function fixture({missingBridge = false, intercept = null, curl = true, relayLog
   parse(html);
   const window = new EventTarget();
   const storage = new Map();
-  const historyEntries = [null]; let historyIndex = 0, hash = '#overview';
+  const historyEntries = [{state:null, hash:'#overview'}]; let historyIndex = 0;
   const history = {
-    get state() { return historyEntries[historyIndex]; },
-    pushState(value) { historyEntries.splice(++historyIndex); historyEntries[historyIndex] = value; },
-    back() { if (historyIndex) { historyIndex--; queueMicrotask(() => window.dispatchEvent(new Event('popstate'))); } },
+    get length() { return historyEntries.length; }, get index() { return historyIndex; },
+    get state() { return historyEntries[historyIndex].state; },
+    pushState(state, title, url) { const {hash} = historyEntries[historyIndex]; historyEntries.splice(++historyIndex); historyEntries[historyIndex] = {state, hash:url ?? hash}; },
+    replaceState(state, title, url) { historyEntries[historyIndex] = {state, hash:url ?? historyEntries[historyIndex].hash}; },
+    back() {
+      if (!historyIndex) return;
+      const from = historyEntries[historyIndex--].hash;
+      queueMicrotask(() => {
+        window.dispatchEvent(new Event('popstate'));
+        if (historyEntries[historyIndex].hash !== from) queueMicrotask(() => window.dispatchEvent(new Event('hashchange')));
+      });
+    },
   };
   const document = new EventTarget();
   document.hidden = false; document.documentElement = {lang:'en', dataset:{}}; document.body = {classList:{toggle:() => {}}};
@@ -82,7 +91,7 @@ function fixture({missingBridge = false, intercept = null, curl = true, relayLog
     throw new Error('Unmodelled selector: ' + selector);
   };
   document.querySelector = selector => selector === '.om-nav' ? elements.find(element => element.className === 'om-nav') : null;
-  const location = {reloads:0, reload() { this.reloads++; }, get hash() { return hash; }, set hash(value) { hash = value; queueMicrotask(() => window.dispatchEvent(new Event('hashchange'))); }};
+  const location = {reloads:0, reload() { this.reloads++; }, get hash() { return historyEntries[historyIndex].hash; }, set hash(value) { historyEntries.splice(++historyIndex); historyEntries[historyIndex] = {state:null, hash:value}; queueMicrotask(() => window.dispatchEvent(new Event('hashchange'))); }};
   window.confirm = message => { confirmations.push(message); return window.confirmResult; };
   window.confirmResult = true;
   const context = vm.createContext({
@@ -137,7 +146,9 @@ function fixture({missingBridge = false, intercept = null, curl = true, relayLog
     if (f.intercept) f.intercept(call, () => respond(call)); else respond(call);
   }};
   const f = {
-    state, calls, context, window, document, byId, confirmations, timers, intervals, intercept,
+    state, calls, context, window, document, history, location, byId, confirmations, timers, intervals, intercept,
+    tab:view => elements.find(element => element.dataset.view === view).onclick(),
+    shown:() => ['overview','connection','settings'].filter(view => !byId.get(view + '-view').hidden).join(),
     get focused() { return focused; },
     get:id => byId.get(id), count:kind => calls.filter(call => call.kind === kind).length,
     click:id => byId.get(id).onclick(),
@@ -371,6 +382,82 @@ for (const kind of ['config','runtime','spl','server']) {
   });
 }
 
+test('B background polls skip the slow property read while its sheet is closed, and leave the refresh button alone', async () => {
+  const f = await fixture().ready(), held = [];
+  assert.equal(f.count('spl'), 1);
+  await f.poll(); assert.equal(f.count('spl'), 1); assert.equal(f.count('runtime'), 2);
+  await f.click('spl-open'); assert.equal(f.count('spl'), 2);
+  await f.poll(); assert.equal(f.count('spl'), 3, 'an open sheet stays current');
+  f.click('spl-close'); await settle();
+  f.intercept = (call, respond) => call.kind === 'runtime' ? held.push(call) : respond();
+  await f.poll(); assert.equal(held.length, 1);
+  assert.equal(f.get('runtime-refresh').disabled, false); assert.equal(f.get('runtime-refresh').getAttribute('aria-busy'), 'false');
+  f.intercept = null; f.respond(held[0]); await settle();
+  // A failed property read is retried by the next poll without opening the sheet.
+  f.intercept = (call, respond) => call.kind === 'spl' ? call.reply(1, '', 'denied') : respond();
+  await f.click('runtime-refresh'); f.intercept = null;
+  const failed = f.count('spl'); await f.poll(); assert.equal(f.count('spl'), failed + 1); assert.equal(f.get('save').disabled, false);
+  assertReadOnly(f.calls); assertIdle(f);
+});
+
+test('B server card keeps its last verdict while the same server is asked again', async () => {
+  const f = await fixture().ready(), held = [];
+  await f.advance(20000);
+  f.intercept = (call, respond) => call.kind === 'server' ? held.push(call) : respond();
+  await f.poll(); assert.equal(held.length, 1);
+  assert.equal(f.get('server-state').dataset.tone, 'online');
+  f.intercept = null; f.state.online = []; f.respond(held[0]); await settle();
+  assert.equal(f.get('server-state').dataset.tone, 'offline');
+  // A different endpoint has no verdict to keep.
+  f.state.raw = config('b-new', 'https://new.example.test'); f.state.online = ['b-new'];
+  f.intercept = (call, respond) => call.kind === 'server' ? held.push(call) : respond();
+  await f.poll(); assert.equal(f.get('server-state').dataset.tone, 'unknown');
+  f.intercept = null; f.respond(held[1]); await settle();
+  assert.equal(f.get('server-state').dataset.tone, 'online');
+  assertReadOnly(f.calls); assertIdle(f);
+});
+
+test('B a background poll of an unchanged file does not hide a token the user revealed', async () => {
+  const f = await fixture().ready();
+  f.click('token-toggle'); assert.equal(f.get('relay-token').type, 'text');
+  await f.poll(); assert.equal(f.get('relay-token').type, 'text');
+  f.state.raw = config('b-external'); await f.poll();
+  assert.equal(f.get('relay-token').type, 'password'); assert.equal(f.get('relay-device').value, 'b-external');
+});
+
+test('B back returns to the overview in one step from any tab, and the overview is the last entry', async () => {
+  const f = await fixture().ready();
+  for (const view of ['connection','settings','connection','settings']) { f.tab(view); await settle(); assert.equal(f.shown(), view); assert.equal(f.location.hash, '#' + view); }
+  assert.equal(f.history.index, 1, 'visited tabs do not pile up');
+  f.history.back(); await settle();
+  assert.equal(f.shown(), 'overview'); assert.equal(f.history.index, 0);
+  // Returning with the dock unwinds the same entry instead of adding one.
+  f.tab('settings'); await settle(); f.tab('overview'); await settle();
+  assert.equal(f.shown(), 'overview'); assert.equal(f.history.index, 0);
+  // A tab chosen while that step is still being unwound wins.
+  f.tab('settings'); await settle(); f.tab('overview'); f.tab('connection'); await settle();
+  assert.equal(f.shown(), 'connection'); assert.equal(f.location.hash, '#connection'); assert.equal(f.history.index, 1);
+});
+
+test('B back closes a sheet first and keeps its tab', async () => {
+  const f = await fixture().ready();
+  f.tab('settings'); await settle(); await f.click('about-open');
+  assert.equal(f.history.index, 2);
+  f.history.back(); await settle();
+  assert.equal(f.get('about-dialog').open, false); assert.equal(f.shown(), 'settings'); assert.equal(f.history.index, 1);
+  await f.click('about-open'); f.click('about-close'); await settle();
+  assert.equal(f.shown(), 'settings'); assert.equal(f.history.index, 1);
+  f.history.back(); await settle(); assert.equal(f.shown(), 'overview');
+});
+
+test('B follows the editions transition: a tap may animate out first, a back gesture may not', async () => {
+  const f = await fixture().ready(), changes = [];
+  f.window.ommegaPageTransition = {go:(to, commit, then, options) => { changes.push([to, options?.lead ?? true]); commit(); }};
+  f.tab('connection'); await settle(); f.history.back(); await settle();
+  assert.deepEqual(changes, [[1, true], [0, false]]);
+  assert.equal(f.shown(), 'overview');
+});
+
 test('B an absent manager bridge fails read feedback without hanging or leaking timers', async () => {
   const f = await fixture({missingBridge:true}).ready();
   await f.click('runtime-refresh');
@@ -398,6 +485,7 @@ test('B hidden tabs skip background reads but manual refresh remains forced and 
   const f = await fixture().ready();
   f.document.hidden = true;
   const before = f.calls.length; await f.poll(); assert.equal(f.calls.length, before);
-  await f.click('runtime-refresh'); assert.equal(f.calls.length, before + 5);
+  // config, runtime, spl and server: the curl lookup is remembered from the first read.
+  await f.click('runtime-refresh'); assert.equal(f.calls.length, before + 4);
   assertReadOnly(f.calls); assertIdle(f);
 });
