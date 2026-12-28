@@ -44,6 +44,22 @@ function loadBridge(ksu) {
   return {window, listeners, advance, create: (...args) => vm.runInContext('createBridge', context)(...args)};
 }
 
+test('concurrent reads start one after another without waiting for a slow one', async () => {
+  const started = [];
+  const env = loadBridge({spawn(command, args, options, name) { started.push({command, name}); }});
+  const read = env.create('r', 12000, {spawn: true, concurrent: true}), write = env.create('w', 0, {spawn: true});
+  const results = [read('slow'), read('fast'), write('save'), read('after')];
+  env.advance(200);
+  assert.deepEqual(started.map(s => s.command), ['slow'], 'each start is a task of its own');
+  env.advance(16); env.advance(16); env.advance(16); env.advance(16);
+  assert.deepEqual(started.map(s => s.command), ['slow','fast','save'], 'a write still holds the queue until it ends');
+  env.window[started[1].name].emit('exit', 0);
+  assert.equal((await results[1]).errno, 0);
+  env.window[started[2].name].emit('exit', 0); await results[2];
+  env.advance(1); assert.equal(started.length, 4);
+  for (const i of [0, 3]) { env.window[started[i].name].emit('exit', 0); await results[i]; }
+});
+
 test('spawn bridge streams lines and matches ksu.exec output and exit status', async () => {
   const started = [];
   const env = loadBridge({spawn(command, args, options, name) { started.push({command, args, name}); }});

@@ -2,12 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>Ommega B</title>
   <link rel="stylesheet" href="./modern.css?v=material-ui-7">
   <link rel="stylesheet" href="./material-you.css?v=material-ui-7">
-  <link rel="stylesheet" href="./b-modern.css?v=material-ui-7">
+  <link rel="stylesheet" href="./b-modern.css?v=material-ui-8">
+  <link rel="modulepreload" href="./relay-config.js?v=material-ui-7">
+  <link rel="modulepreload" href="./ui-kit.js?v=material-ui-9">
+  <link rel="modulepreload" href="./i18n.js?v=material-ui-8">
+  <link rel="modulepreload" href="./icons.js?v=icons-2">
 <!--ommega-editions--><link id="om-editions-css" rel="stylesheet" href="./editions.css?v=3166158e05"><!--/ommega-editions--></head>
 <body class="om-modern">
   <div class="om-rail-brand"><span class="om-logo" data-icon="shield"></span><div><div class="om-title">Ommega <span class="om-caption">B</span></div><small data-msg="设备端"></small></div></div>
@@ -63,7 +67,7 @@
         </section>
         <section class="panel settings-group"><div class="group-header"><h2 class="group-heading" data-msg="设备信息"></h2><p data-msg="本机报告的版本与日期"></p></div>
           <button id="spl-open" type="button" class="action-row"><span class="row-icon" data-icon="shield"></span><span class="row-text"><strong data-msg="设备属性（SPL 与 OS 版本）"></strong><small data-msg="SPL 与 OS 版本"></small></span><span class="icon" data-icon="chevron"></span></button>
-          <dialog class="om-preference-dialog" id="spl-dialog" aria-labelledby="spl-title" data-om-return-focus="spl-open"><div class="sheet-handle" aria-hidden="true"></div><h2 id="spl-title" data-msg="设备属性（SPL 与 OS 版本）"></h2>
+          <dialog class="om-preference-dialog" id="spl-dialog" aria-labelledby="spl-title" data-om-return-focus="spl-open"><div class="sheet-handle" aria-hidden="true"></div><h2 id="spl-title" tabindex="-1" autofocus data-msg="设备属性（SPL 与 OS 版本）"></h2>
             <p class="note" data-msg="修改 SPL 或 OS 版本会重载 KeyMint 与 keystore2。日期与 OS 版本只能升不能降；下限取设备原始值、设备当前上报值与已生效目标值三者中最新者，留空即保持当前生效值。"></p>
             <p class="note" data-msg="已上报过的日期不会被收回；恢复出厂日期需要恢复出厂设置。"></p>
             <label class="field" for="system">System SPL<input id="system" placeholder="YYYY-MM-DD"></label>
@@ -82,6 +86,6 @@
     </section>
   </main>
   <nav class="om-nav" data-label="主导航"><button type="button" data-view="overview" aria-current="page"><span data-icon="overview"></span><span data-msg="概览"></span></button><button type="button" data-view="connection" aria-current="false"><span data-icon="link"></span><span data-msg="连接"></span></button><button type="button" data-view="settings" aria-current="false"><span data-icon="settings"></span><span data-msg="设置"></span></button></nav>
-  <script type="module" src="./app.js?v=webui-status-3"></script>
-<!--ommega-editions--><script type="module" src="./editions.js?v=cb7b249f47"></script><!--/ommega-editions--></body>
+  <script type="module" src="./app.js?v=webui-async-1"></script>
+<!--ommega-editions--><script type="module" src="./editions.js?v=65fedfbe5a"></script><!--/ommega-editions--></body>
 </html>

@@ -7,10 +7,29 @@ fieldset .om-card { margin:18px 0; }
 .logging { display:grid; grid-template-columns:1fr; gap:10px; margin-top:14px; }
 .log-sink { padding:14px; border:1px solid var(--om-line); border-radius:16px; }
 .log-sink .field { margin-bottom:0; }
+/* A page sliding in sideways must not widen the document. Android answers any
+   horizontal overflow by zooming the layout viewport out to fit it, and the
+   bottom dock then sits below the visible screen. Clipping the body alone would
+   propagate to the viewport and change nothing, so the root has its own value. */
+html { overflow-x:hidden; }
+body.om-modern { overflow-x:clip; }
 /* A native sheet can be taller than the phone. Keep the background fixed and
    let the sheet itself own the vertical gesture. */
-body.om-dialog-open { overflow:hidden; }
+html[data-om-sheet=open] { overflow-y:hidden; }
 .om-modern .om-preference-dialog[open] { overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; touch-action:pan-y; }
+/* Progress and success lines use the gap under the top bar, so a refresh never
+   moves a row from under the finger. A failure can be long: it stays in flow. */
+#main { position:relative; }
+#refresh-message.om-updated { position:absolute; top:-16px; left:4px; right:4px; margin:0; line-height:16px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* Sheets leave the way they came. WebViews without discrete transitions drop
+   these declarations and close at once, as before. */
+@media(prefers-reduced-motion:no-preference) {
+  .om-modern .om-preference-dialog { transition:opacity .16s ease-in, translate .16s ease-in, overlay .16s allow-discrete, display .16s allow-discrete; }
+  /* The browser and the open state own the box; repeat it for the way out. */
+  .om-modern .om-preference-dialog:not([open]) { opacity:0; translate:0 28px; pointer-events:none; position:fixed; inset:0; flex-direction:column; overflow:hidden auto; }
+  .om-modern .om-preference-dialog::backdrop { transition:opacity .16s ease-in, overlay .16s allow-discrete, display .16s allow-discrete; }
+  .om-modern .om-preference-dialog:not([open])::backdrop { opacity:0; }
+}
 #server-state[data-tone=online] { color:var(--success); }
 #server-state[data-tone=offline] { color:var(--error); }
 .om-modern select:focus-visible,
@@ -26,7 +45,7 @@ summary { cursor:pointer; min-height:44px; padding:10px 0; font-weight:650; }
 .om-advanced { margin-top:20px; border-top:1px solid var(--om-line); }
 .actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:16px; }
 #relay-fields>.om-button { width:100%; }
-#main { outline:none; }
+#main,#spl-title { outline:none; }
 #relay-fields { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr); gap:14px; align-items:start; }
 #relay-fields .om-card { margin:0; }
 #relay-fields > .om-button { grid-column:1; }

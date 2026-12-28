@@ -11,8 +11,8 @@ await mkdir(out,{recursive:true});
 const executablePath = [process.env.CHROME_PATH,'C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe','C:/Program Files/Microsoft/Edge/Application/msedge.exe','C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',chromium.executablePath()].find(p=>p&&existsSync(p));
 const browser=await chromium.launch({executablePath,headless:true,args:['--enable-unsafe-swiftshader','--use-angle=swiftshader']});
 const errors=[];
-async function open(side,blocked=false) {
-  const page=await browser.newPage({viewport:{width:390,height:844},locale:side==='a'?'zh-CN':'en-US',colorScheme:side==='a'?'light':'dark'});
+async function open(side,blocked=false,device={}) {
+  const page=await browser.newPage({...device,viewport:{width:390,height:844},locale:side==='a'?'zh-CN':'en-US',colorScheme:side==='a'?'light':'dark'});
   page.setDefaultTimeout(12000);
   page.on('pageerror',e=>errors.push(e.name));
   await page.route('**/*', route=>new URL(route.request().url()).origin===origin ? route.continue() : route.abort());
@@ -124,8 +124,9 @@ try {
     await tab(p,'overview');
     await p.locator('.status-panel .lg-pane[data-glass-ready]').waitFor();
     await p.locator('.ed-seal[data-glass-ready]').waitFor();
-    // The shells write the URL once the page transition has settled.
-    await p.waitForFunction(hash=>location.hash===hash,side==='a'?'#om-overview':'#overview');
+    // A writes the URL once the page transition has settled. B steps back to
+    // the entry it was opened on, which carries no fragment.
+    await p.waitForFunction(hash=>location.hash===hash,side==='a'?'#om-overview':'');
     await p.reload({waitUntil:'domcontentloaded'});
     await finish(p,'webgl2');
     await p.locator('.ed-seal[data-glass-ready]').waitFor();
@@ -143,6 +144,39 @@ try {
       assert.equal(await p.evaluate(()=>localStorage.getItem('ommega.ui.edition')),'solid');
     }
     await p.close();
+  }
+  // Android lays the page out wider than the screen as soon as anything overflows
+  // sideways, which drops the dock below it. Watch both editions slide forward.
+  for (const edition of ['solid','liquid']) {
+    const m=await open('b',false,{isMobile:true,hasTouch:true,deviceScaleFactor:2});
+    await waitForOverview(m,'b');
+    if (edition==='liquid') {
+      await tab(m,'settings');
+      await m.locator('.edition-option[value=liquid]').click();
+      await finish(m,'webgl2');
+      await tab(m,'overview');
+      await m.waitForTimeout(700);
+    }
+    const dock=await m.evaluate(async()=>{
+      const nav=document.querySelector('.om-nav'), rest=nav.getBoundingClientRect(), seen={width:0,height:0,scroll:0,shift:0};
+      let live=true;
+      const sample=()=>{
+        const box=nav.getBoundingClientRect();
+        seen.width=Math.max(seen.width,innerWidth); seen.height=Math.max(seen.height,innerHeight);
+        seen.scroll=Math.max(seen.scroll,document.documentElement.scrollWidth);
+        seen.shift=Math.max(seen.shift,Math.abs(box.top-rest.top),Math.abs(box.left-rest.left),Math.abs(box.width-rest.width));
+        if (live) requestAnimationFrame(sample);
+      };
+      sample();
+      for (const view of ['connection','settings']) {
+        nav.querySelector(`:scope > button[data-view=${view}]`).click();
+        await new Promise(resolve=>setTimeout(resolve,700));
+      }
+      live=false;
+      return seen;
+    });
+    assert.deepEqual(dock,{width:390,height:844,scroll:390,shift:0},edition+' dock must stay on screen');
+    await m.close();
   }
   const p=await open('a',true);
   await finish(p,'fallback');
