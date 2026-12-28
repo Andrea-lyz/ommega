@@ -10,6 +10,48 @@
 README 不再内嵌逐版本更新要点：发版时只更新版本号，并在这里追加条目。发布步骤见
 [RELEASING.md](RELEASING.md)。
 
+## 2.5.7 — 2026-12-28
+
+本版涉及 A 端、B 端和 Server。B-app 与 StrongBoxCapabilityMask 只同步产品版本号，行为不变；随包 AProbe 未更新。
+
+### 中继模式支持包装密钥导入（[#132](https://github.com/Andrea-lyz/ommega/pull/132)，修复 [#130](https://github.com/Andrea-lyz/ommega/issues/130)）
+
+- **带证明的包装密钥可以导入密钥**：此前中继模式下，用带证明的 RSA `WRAP_KEY` 调用 `importWrappedKey` 一律返回 `-38`（检测项 A10 `att_char_wrap_diff`）。现在 A 端经 Server 新接口 `/api/import_wrapped_key/` 把请求交给 B 端 KeyMint 执行，导入的密钥留在 B 端，A 端核对安全级别与系统、补丁版本后才登记。等待网络时不占用 A 端 KeyMint 锁。不带证明的本地包装密钥处理不变。
+- **导入的 AES / 3DES / HMAC 密钥可以加解密、签名和验证**：操作经新接口 `/api/symmetric/` 在 B 端执行，单次数据上限 1 MiB，AAD 上限 64 KiB。**限制**：导入的 AES / 3DES 密钥如果没有 `CALLER_NONCE`，只能用 ECB 模式加密，其他模式返回 `CALLER_NONCE_PROHIBITED`；解密不受此限制。
+- **`setMaxUsageCount()` 写入证明**：中继签发的证书现在包含 `usageCountLimit`，此前缺失。次数为 1 时写入 `teeEnforced`，大于 1 时写入 `softwareEnforced`。
+- **新接口不可用时的回退**：Server 或 B 端明确表示不支持新接口时，A 端改用原有的 `/api/decrypt/` 解出传输密钥，再在本地完成导入；真实的 HAL 错误不会触发回退。`server_keybox` 模式固定走这条路径，只支持摘要为 SHA-256 的 OAEP。
+- **不重复执行**：包装导入与对称操作被 B 端领取后如果丢失结果，Server 直接报错，不会再次派发。
+- **B 端可选开关**：`relay.conf` 新增 `OMMEGA_RELAY_WRAP_KEY_DECRYPT_FALLBACK`，默认关闭。开启后，B 端生成 RSA-OAEP `WRAP_KEY` 时附加 `DECRYPT` 用途，供只会走 `/api/decrypt/` 的旧版 A 端使用；代价是证书中的密钥用途随之改变，一般不需要开启。
+
+### A 端修复
+
+- **部分应用启动几秒后自行退出（[#131](https://github.com/Andrea-lyz/ommega/pull/131)）**：万里汇（`com.worldfirst.mobile`）在 Ommega 启用时会自行退出，关闭全局作用域或排除该应用也无效。原因是开机早期用 `setsid` 启动的守护进程自成进程组，应用探测进程组时能察觉到它。现在守护进程沿用 root 管理器的进程组，`service.sh` 发现旧方式启动的守护进程时会重启它们。
+- **设备属性视图保留 A 端编译时间（[#133](https://github.com/Andrea-lyz/ommega/pull/133)）**：中继模式的属性视图保留 A 端安全补丁日期，却把 `ro.build.date.utc` 与 `Build.TIME` 换成 B 端的值，两者可能相差近一年而被检出（AProbe ENV17）。现在编译时间与补丁日期都保留 A 端原值，写入前后各核对一次，不一致时撤销全部 Java 字段改写。属性快照格式与本地模式不变。
+
+### B 端 WebUI：流畅度、返回手势与底栏（[#134](https://github.com/Andrea-lyz/ommega/pull/134)）
+
+- **界面不再周期性卡住**：每 10 秒的状态刷新改为异步执行。B 端实机上，单次刷新原先冻结界面 0.7–1.3 秒，现在空闲 22 秒内没有超过 50 ms 的长帧；页面加载由约 0.8 秒降至 0.15–0.26 秒。
+- **修复底栏偶尔滑出屏幕**：页面滑入时短暂超出屏幕宽度，WebView 随之放大布局，把底栏向下挤出屏幕。两种界面风格均已修复。
+- **返回手势**：任意页面返回一次回到概览，再返回一次退出，不再逐个倒退切换过的页面；有弹窗时先关闭弹窗。打开设备属性弹窗不再自动弹出键盘。
+- **状态显示**：后台刷新不再闪现「连接状态未知」，不再重新隐藏已显示的 Token，刷新提示也不再推动页面内容；弹窗关闭增加退场动画。
+- A 端 WebUI 的共享资源同步更新，界面行为不变。
+
+### 升级说明
+
+- 使用中继模式：A、B、Server 都需要更新，包装密钥导入与使用次数限制才完整生效。Server 需单独替换 `relay_rs`。更新顺序不限；未全部更新时，只声明 `WRAP_KEY` 用途的带证明包装密钥在硬件中继（physical 模式）下仍无法导入。
+- 只使用本地模式：更新 A 端即可。
+- A 端请整包更新并重启。
+- B 端更新模块后，按 README 的说明用 `service.sh` 服务级流程重载，不要硬重启。
+- 本版导入到 B 端的对称密钥，在 2.5.6 及更早版本上无法使用；降级前请留意。
+
+### 验证情况
+
+- #131–#134 的 CI 全部通过，包括 Server 单元测试、cpu-mask 主机测试与界面检查。A / B 的 Android 单元测试在 CI 中只编译、未执行。
+- #132：在 PHB110（Android 16）上经系统 `AndroidKeyStore` 确认了硬件对纯 `WRAP_KEY` 导入与使用次数限制的行为，并据此确定方案。**新的三端接口尚未部署到设备或 Server 做端到端实测。**
+- #131：在 A 端测试设备（OnePlus 13 / `PJZ110`）上对比复现，部署并重启后万里汇可正常启动并保持运行。
+- #133：只通过主机测试与交叉编译，未做实机复验。
+- #134：在 B 端设备（PHB110，Android 16，WebView 134）上实测刷新、启动、返回手势与底栏。未在实机上执行「保存配置」和「保存并应用 SPL」；共享资源未在 A 端实机验证。
+
 ## 2.5.6 — 2026-12-23
 
 本版仅涉及 A 端原生与系统能力屏蔽组件。B 端、Server、B-app 与 StrongBoxCapabilityMask 只同步产品版本号，行为不变；随包 AProbe 未更新。
