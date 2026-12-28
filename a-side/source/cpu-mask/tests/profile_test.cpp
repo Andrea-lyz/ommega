@@ -50,13 +50,17 @@ int main() {
     assert(maskcpu::kProfileCount == 95 && maskcpu::kDirectCount == 85);
     assert(parse(profileText("ro.build.version.security_patch", "2026-10-05"), &parsed));
     maskcpu::kRuntimeProfile = parsed;
+    strcpy(maskcpu::kHostValues[16], "1796714940");
     strcpy(maskcpu::kHostValues[28], "2024-02-05");
     for (size_t i = 0; i < maskcpu::kDirectCount; ++i) {
         const auto& field = maskcpu::kDirectProperties[i];
         assert(!strcmp(field.property, maskcpu::kProfileKeys[i + 10]));
         assert(field.hostValue == maskcpu::kHostValues[i + 5]);
-        assert(field.value == (i == 23 ? field.hostValue : maskcpu::kRuntimeProfile.values[i + 10]));
+        assert(field.value == ((i == 11 || i == 23) ? field.hostValue : maskcpu::kRuntimeProfile.values[i + 10]));
     }
+    const auto* hostBuildDate = maskcpu::directProperty("ro.build.date.utc");
+    assert(hostBuildDate && !strcmp(hostBuildDate->value, "1796714940"));
+    assert(!strcmp(maskcpu::kRuntimeProfile.values[21], "1765979644"));
     const auto* hostPatch = maskcpu::directProperty("ro.build.version.security_patch");
     assert(hostPatch && !strcmp(hostPatch->value, "2024-02-05"));
     assert(!strcmp(maskcpu::kRuntimeProfile.values[33], "2026-10-05"));

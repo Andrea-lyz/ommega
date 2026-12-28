@@ -96,7 +96,7 @@ inline const PropertyField kDirectProperties[] = {
     {"ro.build.tags", kHostValues[13], kRuntimeProfile.values[18]},
     {"ro.build.user", kHostValues[14], kRuntimeProfile.values[19]},
     {"ro.build.host", kHostValues[15], kRuntimeProfile.values[20]},
-    {"ro.build.date.utc", kHostValues[16], kRuntimeProfile.values[21]},
+    {"ro.build.date.utc", kHostValues[16], kHostValues[16]},
     {"ro.build.flavor", kHostValues[17], kRuntimeProfile.values[22]},
     {"ro.build.product", kHostValues[18], kRuntimeProfile.values[23]},
     {"ro.build.description", kHostValues[19], kRuntimeProfile.values[24]},

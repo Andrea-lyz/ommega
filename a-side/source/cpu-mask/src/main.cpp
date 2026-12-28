@@ -272,6 +272,12 @@ private:
         if (!hostPatch ||
             !queueField(&securityPatch, &hostCount, version, "SECURITY_PATCH", 'S', hostPatch->value) ||
             !fieldMatches(securityPatch) || clearException("verify host SECURITY_PATCH")) return false;
+        const auto* hostBuildDate = maskcpu::directProperty("ro.build.date.utc");
+        PendingField buildTime{};
+        size_t hostTimeCount = 0;
+        if (!hostBuildDate || !hostBuildDate->value[0] ||
+            !queueField(&buildTime, &hostTimeCount, build, "TIME", 'J', hostBuildDate->value) ||
+            !fieldMatches(buildTime) || clearException("verify host TIME")) return false;
         PendingField fields[80]{};
         size_t count = 0;
         auto property = [](size_t index) { return maskcpu::kRuntimeProfile.values[index]; };
@@ -288,7 +294,6 @@ private:
         };
         for (const auto& field : buildStrings)
             if (!queueField(fields, &count, build, field.name, 'S', stringValue(field.index))) return false;
-        if (!queueField(fields, &count, build, "TIME", 'J', property(21))) return false;
         constexpr StringField versionStrings[] = {
             {"INCREMENTAL", 16}, {"RELEASE", 30}, {"SDK", 32}, {"CODENAME", 35},
         };
@@ -351,14 +356,15 @@ private:
                 return false;
             }
         }
-        if (!fieldMatches(securityPatch) || clearException("verify retained SECURITY_PATCH")) {
+        if (!fieldMatches(securityPatch) || clearException("verify retained SECURITY_PATCH") ||
+            !fieldMatches(buildTime) || clearException("verify retained TIME")) {
             for (size_t j = count; j > 0; --j) {
                 writeField(fields[j - 1], true); clearException("restore Build");
             }
             return false;
         }
         MASKCPU_APP_LOG(ANDROID_LOG_INFO, kLogTag,
-                        "B Java view verified fields=%zu fingerprint=%s sdk=%s (framework and host SPL unchanged)",
+                        "B Java view verified fields=%zu fingerprint=%s sdk=%s (framework, host SPL and host build date unchanged)",
                         count, property(13), property(32));
         return true;
     }
