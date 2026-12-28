@@ -34,6 +34,14 @@ pid_matches_script() {
   echo "$cmdline" | grep -F "$script" >/dev/null 2>&1
 }
 
+pid_is_session_leader() {
+  local pid sid
+  pid=$1
+  [ -r "/proc/$pid/stat" ] || return 1
+  sid=$(awk '{ sub(/^.*\)[[:space:]]+/, ""); print $4 }' "/proc/$pid/stat" 2>/dev/null)
+  [ -n "$sid" ] && [ "$sid" = "$pid" ]
+}
+
 start_daemon() {
   local script pidfile pid
   script=$1
@@ -47,7 +55,7 @@ start_daemon() {
     rm -f "$pidfile"
   fi
 
-  sh "$script" &
+  sh "$script" </dev/null >/dev/null 2>&1 &
   pid=$!
   echo $pid > "$pidfile"
   sleep 1
@@ -83,7 +91,7 @@ daemons_alive() {
     sp=${spec#*:}
     [ -f "$pf" ] || return 1
     p=$(cat "$pf" 2>/dev/null)
-    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && pid_matches_script "$p" "$sp" || return 1
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && pid_matches_script "$p" "$sp" && ! pid_is_session_leader "$p" || return 1
   done
   return 0
 }
