@@ -304,12 +304,13 @@ start_daemon_early() {
     fi
     rm -f "$pidfile"
   fi
-  # 离开 post-fs-data 阶段后子进程可能被收走，所以用 setsid 脱开（没有就退回普通后台）。
-  if command -v setsid >/dev/null 2>&1; then
-    setsid sh "$script" >/dev/null 2>&1 &
-  else
-    sh "$script" >/dev/null 2>&1 &
-  fi
+  # Keep the root manager's inherited process group / session (pgrp=0, sid=0
+  # under ksud) instead of calling setsid. Creating a dedicated session in
+  # u:r:ksu:s0 exposes a non-zero PGID that untrusted apps probing process
+  # groups can map to /proc/<pid> and observe as an SELinux getattr denial.
+  # If a root manager reaps post-fs-data children on stage exit, service.sh's
+  # daemons_alive check restarts them cleanly in late_start service.
+  sh "$script" </dev/null >/dev/null 2>&1 &
   pid=$!
   echo $pid > "$pidfile"
   sleep 1
