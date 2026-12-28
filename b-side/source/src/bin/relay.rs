@@ -181,6 +181,8 @@ struct RelayConfig {
     /// Server certificate policy from `OMMEGA_RELAY_TLS_PIN_SHA256` /
     /// `OMMEGA_RELAY_TLS_INSECURE`.
     tls: TlsPolicy,
+    /// Opt-in PR #41 compatibility: append `DECRYPT` to RSA-OAEP `WRAP_KEY` generation.
+    wrap_key_decrypt_fallback: bool,
 }
 
 impl RelayConfig {
@@ -314,6 +316,9 @@ fn load_config_from_file() -> Result<RelayConfig> {
             m.get("OMMEGA_RELAY_TLS_PIN_SHA256").map(String::as_str),
             m.get("OMMEGA_RELAY_TLS_INSECURE").map(String::as_str),
         )?,
+        wrap_key_decrypt_fallback: m
+            .get("OMMEGA_RELAY_WRAP_KEY_DECRYPT_FALLBACK")
+            .is_some_and(|v| parse_bool(v)),
     })
 }
 
@@ -445,6 +450,8 @@ fn load_config() -> Result<(RelayConfig, &'static str)> {
             env("OMMEGA_RELAY_TLS_PIN_SHA256").as_deref(),
             env("OMMEGA_RELAY_TLS_INSECURE").as_deref(),
         )?,
+        wrap_key_decrypt_fallback: env("OMMEGA_RELAY_WRAP_KEY_DECRYPT_FALLBACK")
+            .is_some_and(|v| parse_bool(&v)),
     };
     cfg.validate()?;
     Ok((cfg, "env"))
@@ -1036,6 +1043,23 @@ fn parse_key_spec(payload: &Value) -> Result<KeySpec> {
             .map(|v| b64_decode(v).with_context(|| "decode certificate_serial"))
             .transpose()?,
         device_properties: parse_device_properties(get("device_properties"))?,
+        usage_count_limit: match get("usage_count_limit") {
+            None => None,
+            Some(value) => {
+                let raw = value
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| *v >= 1)
+                    .ok_or_else(|| {
+                        keymint_error(
+                            KmErrorCode::InvalidArgument,
+                            format!("usage_count_limit must be an integer >= 1, got {value}"),
+                        )
+                    })?;
+                Some(raw)
+            }
+        },
+        wrap_key_decrypt_fallback: false,
         // User-authentication / authorization-list entries forwarded by the
         // A-side as `[tag, value]` pairs (502 USER_SECURE_ID, 503
         // NO_AUTH_REQUIRED, 504 USER_AUTH_TYPE, 505 AUTH_TIMEOUT, 506
@@ -1314,14 +1338,15 @@ fn with_attestation_version_gate<T>(
     operation(snapshot)
 }
 
-fn handle_generate_attest(_task_type: &str, payload: &Value) -> Result<Value> {
+fn handle_generate_attest(cfg: &RelayConfig, _task_type: &str, payload: &Value) -> Result<Value> {
     let phase_start = Instant::now();
     with_attestation_version_gate(payload, tee_ops::cached_version_tags, |snapshot| {
-        handle_generate_attest_validated(payload, phase_start, snapshot)
+        handle_generate_attest_validated(cfg, payload, phase_start, snapshot)
     })
 }
 
 fn handle_generate_attest_validated(
+    cfg: &RelayConfig,
     payload: &Value,
     phase_start: Instant,
     version_snapshot: Option<VersionSnapshot>,
@@ -1331,7 +1356,8 @@ fn handle_generate_attest_validated(
         "attestation_application_id is not a valid AttestationApplicationId DER"
     })?;
     let alias = alias_of(payload, "attest");
-    let spec = parse_key_spec(payload)?;
+    let mut spec = parse_key_spec(payload)?;
+    spec.wrap_key_decrypt_fallback = cfg.wrap_key_decrypt_fallback;
     // Preserve the requested purposes, including ATTEST_KEY. A HAL rejection
     // is authoritative; substituting SIGN would return an ordinary end-entity
     // certificate that cannot issue a child certificate.
@@ -1550,6 +1576,141 @@ fn handle_agree(_task_type: &str, payload: &Value) -> Result<Value> {
     }))
 }
 
+fn validate_alias_field<'a>(payload: &'a Value, field: &str) -> Result<&'a str> {
+    payload
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|alias| !alias.trim().is_empty() && alias.len() <= 128)
+        .ok_or_else(|| {
+            keymint_error(
+                KmErrorCode::InvalidArgument,
+                format!("{field} must be a non-empty string of at most 128 bytes"),
+            )
+        })
+}
+
+fn decode_b64_bounded(payload: &Value, field: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    let encoded = payload.get(field).and_then(Value::as_str).ok_or_else(|| {
+        keymint_error(
+            KmErrorCode::InvalidArgument,
+            format!("{field} must be a base64 string"),
+        )
+    })?;
+    let max_b64 = max_bytes.div_ceil(3) * 4 + 4;
+    if encoded.len() > max_b64 {
+        return Err(keymint_error(
+            KmErrorCode::InvalidInputLength,
+            format!("{field} exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| {
+            keymint_error(
+                KmErrorCode::InvalidArgument,
+                format!("invalid base64 for {field}"),
+            )
+        })?;
+    if decoded.len() > max_bytes {
+        return Err(keymint_error(
+            KmErrorCode::InvalidInputLength,
+            format!("{field} exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(decoded)
+}
+
+fn handle_import_wrapped_key(_task_type: &str, payload: &Value) -> Result<Value> {
+    use kmr_wire::AsCborValue as _;
+    let wrapping_alias = validate_alias_field(payload, "wrapping_alias")?;
+    let imported_alias = validate_alias_field(payload, "imported_alias")?;
+    let wrapped_key_data = decode_b64_bounded(payload, "wrapped_key_data", 16 * 1024)?;
+    let masking_key = decode_b64_bounded(payload, "masking_key", 32)?;
+    if masking_key.len() != 32 {
+        return Err(keymint_error(
+            KmErrorCode::InvalidArgument,
+            "masking_key must be exactly 32 bytes",
+        ));
+    }
+    let params_cbor = decode_b64_bounded(payload, "unwrapping_params_cbor", 16 * 1024)?;
+    let unwrapping_params =
+        <Vec<kmr_wire::keymint::KeyParam> as kmr_wire::AsCborValue>::from_slice(&params_cbor)
+            .map_err(|_| {
+                keymint_error(
+                    KmErrorCode::InvalidArgument,
+                    "invalid unwrapping_params_cbor",
+                )
+            })?;
+    let password_sid = payload
+        .get("password_sid")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let biometric_sid = payload
+        .get("biometric_sid")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let imported = tee_ops::import_wrapped_key(
+        wrapping_alias,
+        imported_alias,
+        &wrapped_key_data,
+        &masking_key,
+        &unwrapping_params,
+        password_sid,
+        biometric_sid,
+    )?;
+    let key_characteristics_cbor = imported
+        .key_characteristics
+        .into_vec()
+        .map_err(|e| anyhow!("encode imported key characteristics CBOR: {e:?}"))?;
+    Ok(json!({
+        "alias": imported.alias,
+        "key_characteristics_cbor": b64(&key_characteristics_cbor),
+        "cert_chain": cert_chain_json(&imported.cert_chain),
+    }))
+}
+
+fn handle_symmetric(_task_type: &str, payload: &Value) -> Result<Value> {
+    let alias = validate_alias_field(payload, "alias")?;
+    let raw_purpose = payload
+        .get("purpose")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|v| (0..=3).contains(v))
+        .ok_or_else(|| {
+            keymint_error(
+                KmErrorCode::IncompatiblePurpose,
+                "symmetric purpose must be 0..=3",
+            )
+        })?;
+    let purpose =
+        ommegaclient_b::android::hardware::security::keymint::KeyPurpose::KeyPurpose(raw_purpose);
+    let params_cbor = decode_b64_bounded(payload, "params_cbor", 16 * 1024)?;
+    let op_params =
+        <Vec<kmr_wire::keymint::KeyParam> as kmr_wire::AsCborValue>::from_slice(&params_cbor)
+            .map_err(|_| keymint_error(KmErrorCode::InvalidArgument, "invalid params_cbor"))?;
+    let data = decode_b64_bounded(payload, "data", 1 << 20)?;
+    let aad = match payload.get("aad") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(decode_b64_bounded(payload, "aad", 64 * 1024)?),
+    };
+    let signature = match payload.get("signature") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(decode_b64_bounded(payload, "signature", 128)?),
+    };
+    let out = tee_ops::symmetric_op(
+        alias,
+        purpose,
+        &op_params,
+        aad.as_deref(),
+        &data,
+        signature.as_deref(),
+    )?;
+    Ok(json!({
+        "alias": alias,
+        "data": b64(&out),
+    }))
+}
+
 /// A-side deleted a remote key: drop the persisted session for `alias`.
 /// Idempotent (a missing alias reports `deleted: false`) and deliberately
 /// makes no KeyMint/HAL/TEE call — deleting the persisted keyblob is what
@@ -1671,10 +1832,14 @@ fn handle_task(work: TeeWork) -> Result<()> {
     let dispatch_us = received_at.elapsed().as_micros();
     let handler: fn(&RelayConfig, &str, &Value) -> Result<Value> = match task_type.as_str() {
         "profile" => |_cfg, task_type, payload| handle_profile(task_type, payload),
-        "attest" => |_cfg, task_type, payload| handle_generate_attest(task_type, payload),
+        "attest" => |cfg, task_type, payload| handle_generate_attest(cfg, task_type, payload),
         "sign" => |_cfg, task_type, payload| handle_sign(task_type, payload),
         "decrypt" => |_cfg, task_type, payload| handle_decrypt(task_type, payload),
         "agree" => |_cfg, task_type, payload| handle_agree(task_type, payload),
+        "import_wrapped_key" => {
+            |_cfg, task_type, payload| handle_import_wrapped_key(task_type, payload)
+        }
+        "symmetric" => |_cfg, task_type, payload| handle_symmetric(task_type, payload),
         "delete" => |_cfg, task_type, payload| handle_delete(task_type, payload),
         "soter" => |cfg, _task_type, payload| {
             if !cfg.soter_enabled {
@@ -1995,6 +2160,7 @@ fn main() {
             wakelock: true,
             bind_iface: "auto".to_string(),
             tls: TlsPolicy::Verify,
+            wrap_key_decrypt_fallback: false,
         });
         log::info!(
             "relay daemon starting (config from {source}) server={} device={} machine={}",
@@ -2367,6 +2533,7 @@ mod tests {
             wakelock: true,
             bind_iface: "auto".to_string(),
             tls: TlsPolicy::Verify,
+            wrap_key_decrypt_fallback: false,
             soter_probe: Some(ommegaclient_b::caps::SignProbeTarget {
                 uid: 10001,
                 alias: "AuthKey".to_string(),
@@ -2659,5 +2826,81 @@ mod tests {
                 KmErrorCode::InvalidArgument as i32
             );
         }
+    }
+
+    #[test]
+    fn parse_key_spec_validates_usage_count_limit() {
+        assert_eq!(parse_key_spec(&json!({})).unwrap().usage_count_limit, None);
+        assert_eq!(
+            parse_key_spec(&json!({"device_attest_context": {"usage_count_limit": 1}}))
+                .unwrap()
+                .usage_count_limit,
+            Some(1)
+        );
+        assert_eq!(
+            parse_key_spec(&json!({"usage_count_limit": 5}))
+                .unwrap()
+                .usage_count_limit,
+            Some(5)
+        );
+        for bad in [json!(0), json!(-1), json!("1"), json!(u64::MAX)] {
+            let err = parse_key_spec(&json!({"usage_count_limit": bad})).unwrap_err();
+            assert_eq!(
+                relay_error_result(&err)["keymint_error_code"],
+                KmErrorCode::InvalidArgument as i32
+            );
+        }
+    }
+
+    #[test]
+    fn import_wrapped_key_and_symmetric_reject_malformed_inputs() {
+        use kmr_wire::AsCborValue as _;
+        let empty_params_b64 = b64(&Vec::<kmr_wire::keymint::KeyParam>::new()
+            .into_vec()
+            .unwrap());
+        for bad_wrap in [
+            json!({}),
+            json!({"wrapping_alias": "w", "imported_alias": "i", "wrapped_key_data": "AA==", "masking_key": b64(&[0; 31]), "unwrapping_params_cbor": empty_params_b64}),
+            json!({"wrapping_alias": "w", "imported_alias": "i", "wrapped_key_data": "?", "masking_key": b64(&[0; 32]), "unwrapping_params_cbor": empty_params_b64}),
+            json!({"wrapping_alias": "w", "imported_alias": "i", "wrapped_key_data": "AA==", "masking_key": b64(&[0; 32]), "unwrapping_params_cbor": "AA=="}),
+        ] {
+            let err = handle_import_wrapped_key("import_wrapped_key", &bad_wrap).unwrap_err();
+            assert_eq!(
+                relay_error_result(&err)["keymint_error_code"],
+                KmErrorCode::InvalidArgument as i32
+            );
+        }
+        let oversized_wrap = json!({
+            "wrapping_alias": "w",
+            "imported_alias": "i",
+            "wrapped_key_data": b64(&vec![0u8; 16 * 1024 + 1]),
+            "masking_key": b64(&[0; 32]),
+            "unwrapping_params_cbor": empty_params_b64,
+        });
+        assert_eq!(
+            relay_error_result(
+                &handle_import_wrapped_key("import_wrapped_key", &oversized_wrap).unwrap_err()
+            )["keymint_error_code"],
+            KmErrorCode::InvalidInputLength as i32
+        );
+        let bad_purpose =
+            json!({"alias": "a", "purpose": 5, "params_cbor": empty_params_b64, "data": ""});
+        assert_eq!(
+            relay_error_result(&handle_symmetric("symmetric", &bad_purpose).unwrap_err())
+                ["keymint_error_code"],
+            KmErrorCode::IncompatiblePurpose as i32
+        );
+        let bad_params = json!({"alias": "a", "purpose": 0, "params_cbor": "AA==", "data": ""});
+        assert_eq!(
+            relay_error_result(&handle_symmetric("symmetric", &bad_params).unwrap_err())
+                ["keymint_error_code"],
+            KmErrorCode::InvalidArgument as i32
+        );
+        let bad_sig = json!({"alias": "a", "purpose": 3, "params_cbor": empty_params_b64, "data": "", "signature": b64(&[0u8; 129])});
+        assert_eq!(
+            relay_error_result(&handle_symmetric("symmetric", &bad_sig).unwrap_err())
+                ["keymint_error_code"],
+            KmErrorCode::InvalidInputLength as i32
+        );
     }
 }

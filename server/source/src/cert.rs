@@ -72,6 +72,8 @@ pub struct AttestationParams {
     /// KM_TAG_VENDOR_PATCH_LEVEL (707) / KM_TAG_BOOT_PATCH_LEVEL (708).
     pub vendor_patch_level: Option<i64>,
     pub boot_patch_level: Option<i64>,
+    /// KM_TAG_USAGE_COUNT_LIMIT (405); `1` -> teeEnforced, `>1` -> swEnforced.
+    pub usage_count_limit: Option<i64>,
     pub app_id: Option<Vec<u8>>,
     pub creation_datetime_ms: u64,
     /// Leaf certificate subject (DER Name) requested by the caller; defaults to
@@ -108,6 +110,7 @@ impl Default for AttestationParams {
             os_patch_level: None,
             vendor_patch_level: None,
             boot_patch_level: None,
+            usage_count_limit: None,
             app_id: None,
             creation_datetime_ms: 0,
             subject_name: None,
@@ -144,6 +147,9 @@ fn key_description_der(p: &AttestationParams) -> Vec<u8> {
             // sorted by tag to match Django's `sw_pairs.sort(key=lambda x: x[0])`
             w.next().write_sequence(|w| {
                 let mut sw_tags: Vec<u64> = Vec::new();
+                if p.usage_count_limit.is_some_and(|v| v > 1) {
+                    sw_tags.push(405); // USAGE_COUNT_LIMIT (>1 is keystore/sw-enforced)
+                }
                 sw_tags.push(701); // CREATION_DATETIME — always present
                 if p.app_id.is_some() {
                     sw_tags.push(709); // ATTESTATION_APPLICATION_ID
@@ -151,6 +157,13 @@ fn key_description_der(p: &AttestationParams) -> Vec<u8> {
                 sw_tags.sort();
                 for &tag in &sw_tags {
                     match tag {
+                        405 => {
+                            if let Some(limit) = p.usage_count_limit {
+                                w.next().write_tagged(yasna::Tag::context(405), |w| {
+                                    w.write_i64(limit);
+                                });
+                            }
+                        }
                         701 => {
                             w.next().write_tagged(yasna::Tag::context(701), |w| {
                                 w.write_u64(p.creation_datetime_ms);
@@ -184,6 +197,7 @@ fn write_auth_list(w: yasna::DERWriter<'_>, p: &AttestationParams) {
     if p.ec_curve.is_some() { tags.push(10); }
     if p.rsa_public_exponent.is_some() { tags.push(200); }
     if !p.mgf_digest.is_empty() { tags.push(203); } // RSA_OAEP_MGF_DIGEST (RSA only)
+    if p.usage_count_limit == Some(1) { tags.push(405); } // USAGE_COUNT_LIMIT (1 is TEE-enforced)
     tags.push(503); // NO_AUTH_REQUIRED — always present
     tags.push(702); // ORIGIN — always present
     tags.push(704); // ROOT_OF_TRUST — always present (Django defaults to 32 zero bytes)
@@ -241,6 +255,12 @@ fn write_auth_list(w: yasna::DERWriter<'_>, p: &AttestationParams) {
                             for v in &p.mgf_digest { w.next().write_i64(*v); }
                         })
                     });
+                }
+                405 => {
+                    if let Some(limit) = p.usage_count_limit {
+                        w.next()
+                            .write_tagged(yasna::Tag::context(405), |w| w.write_i64(limit));
+                    }
                 }
                 503 => {
                     w.next().write_tagged(yasna::Tag::context(503), |w| {
@@ -1240,5 +1260,43 @@ mod bench {
         });
 
         println!("\n===== 基准测试完成 =====");
+    }
+
+    #[test]
+    fn attestation_extension_places_usage_count_limit_per_aosp_contract() {
+        let single = AttestationParams {
+            usage_count_limit: Some(1),
+            ..Default::default()
+        };
+        let multi = AttestationParams {
+            usage_count_limit: Some(2),
+            ..Default::default()
+        };
+        let der_single = build_attestation_extension_der(&single);
+        let der_multi = build_attestation_extension_der(&multi);
+        let tag_405 = [0xbf, 0x83, 0x15]; // context-specific constructed [405]
+        let parse_lists = |der: &[u8]| -> (Vec<u8>, Vec<u8>) {
+            let parsed = yasna::parse_der(der, |reader| {
+                reader.read_sequence(|reader| {
+                    let _ = reader.next().read_i64()?;
+                    let _ = reader.next().read_enum()?;
+                    let _ = reader.next().read_i64()?;
+                    let _ = reader.next().read_enum()?;
+                    let _ = reader.next().read_bytes()?;
+                    let _ = reader.next().read_bytes()?;
+                    let sw = reader.next().read_der()?;
+                    let tee = reader.next().read_der()?;
+                    Ok((sw, tee))
+                })
+            })
+            .unwrap();
+            parsed
+        };
+        let (sw1, tee1) = parse_lists(&der_single);
+        assert!(!sw1.windows(3).any(|w| w == tag_405));
+        assert!(tee1.windows(3).any(|w| w == tag_405));
+        let (sw2, tee2) = parse_lists(&der_multi);
+        assert!(sw2.windows(3).any(|w| w == tag_405));
+        assert!(!tee2.windows(3).any(|w| w == tag_405));
     }
 }

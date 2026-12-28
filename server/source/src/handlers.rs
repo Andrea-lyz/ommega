@@ -387,6 +387,45 @@ fn result_shape_valid(task_type: &str, value: &Value) -> bool {
                     .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
                     .is_some_and(|data| matches!(data.len(), 28 | 32 | 48 | 66))
         }
+        "import_wrapped_key" => {
+            use base64::Engine as _;
+            let cert_chain_ok = match value.get("cert_chain") {
+                None => true,
+                Some(Value::Array(items)) => items.iter().all(|item| {
+                    item.as_str().is_some_and(|s| {
+                        base64::engine::general_purpose::STANDARD.decode(s).is_ok()
+                    })
+                }),
+                Some(_) => false,
+            };
+            value.get("error").is_none()
+                && value
+                    .get("alias")
+                    .and_then(Value::as_str)
+                    .is_some_and(|alias| !alias.trim().is_empty() && alias.len() <= 128)
+                && value
+                    .get("key_characteristics_cbor")
+                    .and_then(Value::as_str)
+                    .filter(|data| !data.is_empty())
+                    .is_some_and(|data| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .is_ok_and(|decoded| !decoded.is_empty())
+                    })
+                && cert_chain_ok
+        }
+        "symmetric" => {
+            use base64::Engine as _;
+            value.get("error").is_none()
+                && value
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .is_some_and(|data| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .is_ok()
+                    })
+        }
         _ => false,
     }
 }
@@ -409,6 +448,14 @@ fn try_keybox_layer_sync(
             .map(|alias| json!({ "deleted": fulfill.delete_session(alias) })),
         "agree" => Some(json!({
             "error": "server_keybox does not hold an EC agreement private key",
+            "keymint_error_code": -100,
+        })),
+        "import_wrapped_key" => Some(json!({
+            "error": "server_keybox does not support wrapped key import",
+            "keymint_error_code": -100,
+        })),
+        "symmetric" => Some(json!({
+            "error": "server_keybox does not support remote symmetric operations",
             "keymint_error_code": -100,
         })),
         _ => None,
@@ -692,6 +739,28 @@ pub async fn agree(
         return r;
     }
     run_a_side_task(&state, "agree", &body).await
+}
+
+pub async fn import_wrapped_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth_class(&state, &headers, Some("a"), RateClass::Relay) {
+        return r;
+    }
+    run_a_side_task(&state, "import_wrapped_key", &body).await
+}
+
+pub async fn symmetric(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth_class(&state, &headers, Some("a"), RateClass::Relay) {
+        return r;
+    }
+    run_a_side_task(&state, "symmetric", &body).await
 }
 
 /// A-side deleted a remote key: drop the persisted session for `alias`.
@@ -2085,5 +2154,104 @@ mod tests {
             &json!({ "signature": "AQID" })
         ));
         assert!(!result_shape_valid("agree", &json!({ "data": 7 })));
+    }
+
+    #[tokio::test]
+    async fn import_wrapped_and_symmetric_round_trip_and_keybox_rejection() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+
+        // physical round-trip for import_wrapped_key
+        let state = agreement_state(false);
+        state
+            .store
+            .pop_for_b("synthetic-b", "mock", Duration::ZERO)
+            .await;
+        let wrap_body = json!({"device_id": "synthetic-b", "wrapping_alias": "w", "imported_alias": "imp", "request_id": "wrap-1"});
+        let wrap_result = json!({"alias": "imp", "key_characteristics_cbor": b64.encode([0x80u8]), "cert_chain": []});
+        let worker = async {
+            let task = state
+                .store
+                .pop_for_b("synthetic-b", "mock", Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!(task.task_type, "import_wrapped_key");
+            state
+                .store
+                .complete_task(&task.task_id, wrap_result.clone(), "synthetic-b")
+                .await
+                .unwrap();
+        };
+        let (resp, ()) = tokio::join!(
+            import_wrapped_key(
+                State(state.clone()),
+                agreement_headers(),
+                Json(wrap_body.clone())
+            ),
+            worker
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // physical round-trip for symmetric
+        let sym_body = json!({"device_id": "synthetic-b", "alias": "imp", "purpose": 0, "request_id": "sym-1"});
+        let sym_result = json!({"alias": "imp", "data": b64.encode([1u8, 2, 3])});
+        let worker = async {
+            let task = state
+                .store
+                .pop_for_b("synthetic-b", "mock", Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!(task.task_type, "symmetric");
+            state
+                .store
+                .complete_task(&task.task_id, sym_result.clone(), "synthetic-b")
+                .await
+                .unwrap();
+        };
+        let (resp, ()) = tokio::join!(
+            symmetric(
+                State(state.clone()),
+                agreement_headers(),
+                Json(sym_body.clone())
+            ),
+            worker
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // server_keybox rejects both with -100 without enqueuing B work
+        let kb = agreement_state(true);
+        let r1 = import_wrapped_key(State(kb.clone()), agreement_headers(), Json(wrap_body)).await;
+        assert_eq!(r1.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let b1: Value =
+            serde_json::from_slice(&axum::body::to_bytes(r1.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(b1["keymint_error_code"], -100);
+        let r2 = symmetric(State(kb.clone()), agreement_headers(), Json(sym_body)).await;
+        assert_eq!(r2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let b2: Value =
+            serde_json::from_slice(&axum::body::to_bytes(r2.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(b2["keymint_error_code"], -100);
+        assert!(kb
+            .store
+            .pop_for_b("synthetic-b", "mock", Duration::ZERO)
+            .await
+            .is_none());
+
+        // result_shape_valid negative cases
+        assert!(!result_shape_valid(
+            "import_wrapped_key",
+            &json!({"alias": "", "key_characteristics_cbor": "gA=="})
+        ));
+        assert!(!result_shape_valid(
+            "import_wrapped_key",
+            &json!({"alias": "a", "key_characteristics_cbor": ""})
+        ));
+        assert!(!result_shape_valid(
+            "import_wrapped_key",
+            &json!({"alias": "a", "key_characteristics_cbor": "gA==", "cert_chain": ["?"]})
+        ));
+        assert!(!result_shape_valid("symmetric", &json!({"data": "?"})));
+        assert!(result_shape_valid("symmetric", &json!({"data": ""})));
     }
 }

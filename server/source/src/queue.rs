@@ -67,7 +67,10 @@ pub struct Task {
 
 impl Task {
     fn must_not_replay(&self) -> bool {
-        matches!(self.task_type.as_str(), "attest" | "agree" | "soter")
+        matches!(
+            self.task_type.as_str(),
+            "attest" | "agree" | "import_wrapped_key" | "symmetric" | "soter"
+        )
     }
 
     fn claim_expired_at(&self, now: Instant) -> bool {
@@ -1543,6 +1546,26 @@ mod tests {
             .await
             .is_err());
         assert_eq!(store.counts().await.failed, 1);
+    }
+
+    #[tokio::test]
+    async fn import_wrapped_key_and_symmetric_must_not_replay() {
+        for task_type in ["import_wrapped_key", "symmetric"] {
+            let store = store();
+            let id = store
+                .create_task(task_type, json!({}), "dev", Some("req-1"))
+                .await;
+            store.pop_for_b("dev", "m1", Duration::ZERO).await.unwrap();
+            {
+                let mut inner = store.inner.lock().await;
+                inner.tasks.get_mut(&id).unwrap().assigned_at_ms = 1;
+                inner.devices.get_mut("dev").unwrap().last_seen_ms = 1;
+                TaskStore::reclaim_locked(&mut inner, Duration::ZERO);
+            }
+            let result = store.wait_for_result(&id, Duration::ZERO).await.unwrap();
+            assert!(result["error"].as_str().unwrap().contains("not retried"));
+            assert!(store.pop_for_b("dev", "m1", Duration::ZERO).await.is_none());
+        }
     }
 
     #[tokio::test]

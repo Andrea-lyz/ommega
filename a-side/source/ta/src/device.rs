@@ -228,6 +228,39 @@ pub struct RemoteAttestParams {
     /// Requested public device properties as (tag number, original bytes).
     /// Only 710/711/712/716/717 are forwarded; absent fields stay absent.
     pub device_properties: Vec<(u32, Vec<u8>)>,
+    /// Optional `USAGE_COUNT_LIMIT` (tag 405) requested by the caller.
+    pub usage_count_limit: Option<u32>,
+}
+
+/// Request to forward `IKeyMintDevice::importWrappedKey` to the B-side TEE.
+#[derive(Debug, Clone)]
+pub struct RemoteImportWrappedKeyRequest {
+    pub wrapping_alias: String,
+    pub imported_alias: String,
+    pub wrapped_key_data: Vec<u8>,
+    pub masking_key: Vec<u8>,
+    pub unwrapping_params: Vec<keymint::KeyParam>,
+    pub password_sid: i64,
+    pub biometric_sid: i64,
+    pub security_level: keymint::SecurityLevel,
+}
+
+/// Remote key created by B-side `IKeyMintDevice::importWrappedKey`.
+#[derive(Debug, Clone)]
+pub struct RemoteImportedKey {
+    pub alias: String,
+    pub characteristics: Vec<keymint::KeyCharacteristics>,
+    pub cert_chain: Vec<Vec<u8>>,
+}
+
+/// Outcome of a remote wrapped-key import attempt.
+#[derive(Debug)]
+pub enum RemoteImportWrappedOutcome {
+    /// B-side HAL executed `importWrappedKey` natively and stored the key.
+    Imported(RemoteImportedKey),
+    /// Relay/server/B-side does not support `/api/import_wrapped_key/`; callers
+    /// may fall back to the legacy `/api/decrypt/` transport-key path.
+    Unsupported(String),
 }
 
 /// Which keybox chain signs a locally certified authentication-bound key.
@@ -327,6 +360,33 @@ pub trait RemoteBackend: Send + Sync {
     /// is a DER SubjectPublicKeyInfo, and the returned bytes are the raw shared
     /// secret produced by the B-side KeyMint HAL.
     fn agree_key(&self, alias: &str, peer_public_key: &[u8]) -> Result<Option<Vec<u8>>, Error>;
+
+    /// Forward `importWrappedKey` for a remote RSA wrapping key. Returns
+    /// [`RemoteImportWrappedOutcome::Unsupported`] when the relay/server does
+    /// not expose the wrapped-import endpoint so callers can fall back to the
+    /// legacy `/api/decrypt/` transport-key path. Real HAL failures return `Err`.
+    fn import_wrapped_key(
+        &self,
+        _req: &RemoteImportWrappedKeyRequest,
+    ) -> Result<RemoteImportWrappedOutcome, Error> {
+        Ok(RemoteImportWrappedOutcome::Unsupported(
+            "remote importWrappedKey unsupported".to_string(),
+        ))
+    }
+
+    /// Forward a symmetric operation (`AES`, `3DES`, `HMAC`) for a remote key
+    /// stored on the B-side TEE.
+    fn symmetric_op(
+        &self,
+        _alias: &str,
+        _purpose: keymint::KeyPurpose,
+        _params: &[keymint::KeyParam],
+        _aad: Option<&[u8]>,
+        _data: &[u8],
+        _signature: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
+    }
 
     /// Indicate whether the remote backend is currently enabled.
     fn enabled(&self) -> bool;

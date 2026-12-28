@@ -380,6 +380,10 @@ impl Fulfill {
         if let Some(v) = ctx.get("boot_patch_level").and_then(Value::as_i64) {
             p.boot_patch_level = Some(v);
         }
+        p.usage_count_limit = ctx
+            .get("usage_count_limit")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0 && *v <= i64::from(u32::MAX));
         // mgf_digest arrives as a single KeyMint int from the A-side (raw tag
         // value) but may arrive as an array from Django-style callers; accept
         // both so serverbox matches the B-side path (which uses get_i64).

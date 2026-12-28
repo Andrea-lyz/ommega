@@ -19,13 +19,14 @@ use kmr_common::{
     keyblob, km_err, Error, FallibleAllocExt,
 };
 use kmr_wire::{
-    keymint::{HardwareAuthToken, KeyParam},
+    keymint::{HardwareAuthToken, KeyParam, KeyPurpose},
     secureclock::{TimeStampToken, Timestamp},
 };
 use log::{error, warn};
 use std::{boxed::Box, sync::Arc, vec::Vec};
 
 mod begin;
+pub(crate) use begin::remote_decrypt_algorithm;
 pub use begin::UnrecognizedBeginTag;
 
 /// An already consumed, unrestricted signing operation. No TA state or key
@@ -92,6 +93,14 @@ pub(crate) enum CryptoOperation {
         peer_public_key: Vec<u8>,
         secret_size: usize,
     },
+    /// Remote (B-side TEE) symmetric operation (AES / 3DES / HMAC).
+    RemoteSymmetric {
+        alias: String,
+        purpose: KeyPurpose,
+        params: Vec<KeyParam>,
+        aad: Vec<u8>,
+        data: Vec<u8>,
+    },
 }
 
 /// Current state of an operation.
@@ -129,6 +138,8 @@ impl Operation {
     /// Maximum DER SubjectPublicKeyInfo size accepted by the local EC
     /// implementation, including P-521. Keep the remote path equivalent.
     const REMOTE_AGREE_MAX_INPUT: usize = 164;
+    /// Maximum buffered AAD size for a remote AEAD operation.
+    const REMOTE_AAD_MAX_INPUT: usize = 64 * 1024;
 
     /// Check whether `len` additional bytes of data can be accommodated by the `Operation`.
     fn check_size(&mut self, len: usize) -> Result<(), Error> {
@@ -140,9 +151,9 @@ impl Operation {
             | CryptoOperation::RsaSign(op)
             | CryptoOperation::EcAgree(op)
             | CryptoOperation::EcSign(op) => op.max_input_size(),
-            CryptoOperation::RemoteSign { .. } | CryptoOperation::RemoteDecrypt { .. } => {
-                Some(Self::REMOTE_OP_MAX_INPUT)
-            }
+            CryptoOperation::RemoteSign { .. }
+            | CryptoOperation::RemoteDecrypt { .. }
+            | CryptoOperation::RemoteSymmetric { .. } => Some(Self::REMOTE_OP_MAX_INPUT),
             CryptoOperation::RemoteAgree { .. } => Some(Self::REMOTE_AGREE_MAX_INPUT),
             _ => None,
         };
@@ -272,6 +283,16 @@ impl crate::KeyMintTa {
             }
             match &mut op.crypto_op {
                 CryptoOperation::AesGcm(op) => op.update_aad(data),
+                CryptoOperation::RemoteSymmetric { aad, .. } => {
+                    if aad.len().saturating_add(data.len()) > Operation::REMOTE_AAD_MAX_INPUT {
+                        return Err(km_err!(
+                            InvalidInputLength,
+                            "too much AAD accumulated for remote operation"
+                        ));
+                    }
+                    aad.try_extend_from_slice(data)
+                        .map_err(|_| km_err!(MemoryAllocationFailed, "remote AAD buffer overflow"))
+                }
                 _ => Err(km_err!(
                     InvalidOperation,
                     "operation does not support update_aad"
@@ -356,6 +377,10 @@ impl crate::KeyMintTa {
                     peer_public_key, ..
                 } => {
                     append_remote_agree_input(peer_public_key, data)?;
+                    Ok(Vec::new())
+                }
+                CryptoOperation::RemoteSymmetric { data: buf, .. } => {
+                    buf.try_extend_from_slice(data)?;
                     Ok(Vec::new())
                 }
             }
@@ -604,6 +629,38 @@ impl crate::KeyMintTa {
                 complete_remote_agreement(&peer_public_key, secret_size, |peer| {
                     remote.agree_key(&alias, peer)
                 })
+            }
+            CryptoOperation::RemoteSymmetric {
+                alias,
+                purpose,
+                params,
+                aad,
+                mut data,
+            } => {
+                if let Some(input) = finish_data {
+                    data.try_extend_from_slice(input).map_err(|_| {
+                        km_err!(MemoryAllocationFailed, "remote symmetric buffer overflow")
+                    })?;
+                }
+                let remote = self.dev.remote.as_ref().ok_or_else(|| {
+                    km_err!(
+                        UnknownError,
+                        "remote key used but no remote backend configured"
+                    )
+                })?;
+                if !remote.enabled() {
+                    return Err(km_err!(UnknownError, "remote backend disabled"));
+                }
+                remote
+                    .symmetric_op(
+                        &alias,
+                        purpose,
+                        &params,
+                        (!aad.is_empty()).then_some(aad.as_slice()),
+                        &data,
+                        signature,
+                    )?
+                    .ok_or_else(|| km_err!(UnknownError, "remote symmetric operation failed"))
             }
         };
         if result.is_ok() {

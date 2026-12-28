@@ -1840,3 +1840,421 @@ fn qti_32_slot_profile_survives_17_and_exhausts_before_35() {
         ErrorCode::TooManyOperations,
     );
 }
+
+struct WrappedTestRemote {
+    import_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    decrypt_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    symmetric_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    register_log: RegisterLog,
+    mode: WrappedMockMode,
+    expected_aad: Option<Vec<u8>>,
+    expected_data: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+enum WrappedMockMode {
+    Primary(Vec<KeyCharacteristics>),
+    UnsupportedWithTransportKey(Vec<u8>),
+    HalError(ErrorCode),
+    PanicOnCall,
+}
+
+impl device::RemoteBackend for WrappedTestRemote {
+    fn attest(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &str,
+        _: Option<&[u8]>,
+        _: &device::RemoteAttestParams,
+    ) -> Result<Option<device::RemoteAttestation>, Error> {
+        panic!("unexpected attest")
+    }
+    fn sign(&self, _: &str, _: &[u8], _: &str) -> Result<Option<Vec<u8>>, Error> {
+        panic!("unexpected sign")
+    }
+    fn decrypt(&self, alias: &str, _: &[u8], algorithm: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.decrypt_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(alias, "remote-wrap-alias");
+        assert_eq!(algorithm, "RSA/OAEP/SHA-256/MGF1-SHA1");
+        match &self.mode {
+            WrappedMockMode::UnsupportedWithTransportKey(k) => Ok(Some(k.clone())),
+            _ => panic!("unexpected decrypt call"),
+        }
+    }
+    fn agree_key(&self, _: &str, _: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        panic!("unexpected agree_key")
+    }
+    fn import_wrapped_key(
+        &self,
+        req: &device::RemoteImportWrappedKeyRequest,
+    ) -> Result<device::RemoteImportWrappedOutcome, Error> {
+        self.import_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(req.wrapping_alias, "remote-wrap-alias");
+        assert!(req.imported_alias.starts_with("ommega-wrapped-"));
+        match &self.mode {
+            WrappedMockMode::Primary(chars) => Ok(device::RemoteImportWrappedOutcome::Imported(
+                device::RemoteImportedKey {
+                    alias: req.imported_alias.clone(),
+                    characteristics: chars.clone(),
+                    cert_chain: Vec::new(),
+                },
+            )),
+            WrappedMockMode::UnsupportedWithTransportKey(_) => Ok(
+                device::RemoteImportWrappedOutcome::Unsupported("HTTP 404".to_string()),
+            ),
+            WrappedMockMode::HalError(code) => {
+                Err(kmr_common::km_verr!(*code, "mock HAL rejection"))
+            }
+            WrappedMockMode::PanicOnCall => panic!("remote backend must not be called"),
+        }
+    }
+    fn symmetric_op(
+        &self,
+        alias: &str,
+        purpose: KeyPurpose,
+        _: &[KeyParam],
+        aad: Option<&[u8]>,
+        data: &[u8],
+        _: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.symmetric_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(alias.starts_with("ommega-wrapped-"));
+        if let Some(expected) = &self.expected_aad {
+            assert_eq!(aad, Some(expected.as_slice()));
+        }
+        if let Some(expected) = &self.expected_data {
+            assert_eq!(data, expected.as_slice());
+        }
+        assert!(matches!(purpose, KeyPurpose::Encrypt | KeyPurpose::Sign));
+        Ok(Some(vec![0xaa; 16]))
+    }
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn register_remote_blob(&self, alias: &str, blob_digest: &[u8; 32]) {
+        self.register_log
+            .lock()
+            .unwrap()
+            .push((alias.to_string(), *blob_digest));
+    }
+}
+
+fn seal_remote_wrapping_keyblob(ta: &mut KeyMintTa, alias: &str) -> Vec<u8> {
+    let chars = vec![KeyCharacteristics {
+        security_level: SecurityLevel::TrustedEnvironment,
+        authorizations: vec![
+            KeyParam::Algorithm(Algorithm::Rsa),
+            KeyParam::KeySize(KeySizeInBits(2048)),
+            KeyParam::Purpose(KeyPurpose::WrapKey),
+            KeyParam::Padding(PaddingMode::RsaOaep),
+            KeyParam::Digest(Digest::Sha256),
+            KeyParam::RsaOaepMgfDigest(Digest::Sha1),
+            KeyParam::NoAuthRequired,
+        ],
+    }];
+    let keyblob = keyblob::PlaintextKeyBlob {
+        characteristics: chars,
+        key_material: KeyMaterial::Remote(crypto::RemoteRef {
+            alias: alias.to_string(),
+            public_key: Vec::new(),
+            root_of_trust: None,
+        }),
+    };
+    let kek_context = ta.dev.keys.kek_context().unwrap();
+    let root_kek = ta.root_kek(&kek_context).unwrap();
+    let hidden = tag::hidden(&[], ta.root_of_trust().unwrap()).unwrap();
+    keyblob::encrypt(
+        SecurityLevel::TrustedEnvironment,
+        None,
+        &*ta.imp.aes,
+        &*ta.imp.hkdf,
+        &mut *ta.imp.rng,
+        &root_kek,
+        &kek_context,
+        keyblob,
+        hidden,
+        keyblob::SlotPurpose::KeyGeneration,
+    )
+    .unwrap()
+    .into_vec()
+    .unwrap()
+}
+
+fn build_wrapped_aes256_der(
+    ta: &KeyMintTa,
+    transport_key: [u8; 32],
+    raw_aes_key: [u8; 32],
+) -> Vec<u8> {
+    let key_desc_der = hex::decode(
+        "302e0201033029a1083106020100020101a203020120a30402020100a4053103020101a6053103020140bf8377020500",
+    )
+    .unwrap();
+    let iv = [0x42u8; 12];
+    let mut op = ta
+        .imp
+        .aes
+        .begin_aead(
+            OpaqueOr::Explicit(aes::Key::Aes256(transport_key)),
+            crypto::aes::GcmMode::GcmTag16 { nonce: iv },
+            crypto::SymmetricOperation::Encrypt,
+        )
+        .unwrap();
+    op.update_aad(&key_desc_der).unwrap();
+    let mut ct_and_tag = op.update(&raw_aes_key).unwrap();
+    ct_and_tag.extend_from_slice(&op.finish().unwrap());
+    let (enc_key, tag) = ct_and_tag.split_at(32);
+    let wrapper = SecureKeyWrapper {
+        version: 0,
+        encrypted_transport_key: &[0x11; 256],
+        initialization_vector: &iv,
+        key_description: KeyDescription::from_der(&key_desc_der).unwrap(),
+        encrypted_key: enc_key,
+        tag,
+    };
+    wrapper.to_der().unwrap()
+}
+
+fn rsa_oaep_unwrapping_params() -> Vec<KeyParam> {
+    vec![
+        KeyParam::Padding(PaddingMode::RsaOaep),
+        KeyParam::Digest(Digest::Sha256),
+        KeyParam::RsaOaepMgfDigest(Digest::Sha1),
+    ]
+}
+
+#[test]
+fn extract_remote_attest_params_forwards_usage_count_limit() {
+    let params = vec![KeyParam::UsageCountLimit(1)];
+    assert_eq!(
+        extract_remote_attest_params(&params).usage_count_limit,
+        Some(1)
+    );
+    let params2 = vec![KeyParam::UsageCountLimit(5)];
+    assert_eq!(
+        extract_remote_attest_params(&params2).usage_count_limit,
+        Some(5)
+    );
+    assert_eq!(extract_remote_attest_params(&[]).usage_count_limit, None);
+}
+
+#[test]
+fn remote_import_wrapped_key_primary_seals_remote_and_runs_symmetric_op() {
+    let mut ta = test_ta();
+    let wrapping_blob = seal_remote_wrapping_keyblob(&mut ta, "remote-wrap-alias");
+    let wrapped_der = build_wrapped_aes256_der(&ta, [0x55; 32], [0x77; 32]);
+    let hw_chars = vec![KeyCharacteristics {
+        security_level: SecurityLevel::TrustedEnvironment,
+        authorizations: vec![
+            KeyParam::Algorithm(Algorithm::Aes),
+            KeyParam::KeySize(KeySizeInBits(256)),
+            KeyParam::Purpose(KeyPurpose::Encrypt),
+            KeyParam::Purpose(KeyPurpose::Decrypt),
+            KeyParam::BlockMode(kmr_wire::keymint::BlockMode::Gcm),
+            KeyParam::Padding(PaddingMode::None),
+            KeyParam::CallerNonce,
+            KeyParam::NoAuthRequired,
+            KeyParam::Origin(KeyOrigin::SecurelyImported),
+        ],
+    }];
+    let import_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let decrypt_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let symmetric_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let register_log: RegisterLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    ta.dev.remote = Some(std::sync::Arc::new(WrappedTestRemote {
+        import_calls: import_calls.clone(),
+        decrypt_calls: decrypt_calls.clone(),
+        symmetric_calls: symmetric_calls.clone(),
+        register_log: register_log.clone(),
+        mode: WrappedMockMode::Primary(hw_chars),
+        expected_aad: Some(b"aad-130".to_vec()),
+        expected_data: Some(b"hello-sym".to_vec()),
+    }));
+
+    let created = ta
+        .import_wrapped_key(
+            &wrapped_der,
+            &wrapping_blob,
+            &[0u8; 32],
+            &rsa_oaep_unwrapping_params(),
+            -1,
+            -1,
+        )
+        .unwrap();
+    assert_eq!(import_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(decrypt_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(created.certificate_chain.is_empty());
+    let (stored, _) = ta.keyblob_parse_decrypt(&created.key_blob, &[]).unwrap();
+    assert!(matches!(stored.key_material, KeyMaterial::Remote(_)));
+    let expected_digest: [u8; 32] = self_hash_sha256(&created.key_blob).try_into().unwrap();
+    assert_eq!(register_log.lock().unwrap()[0].1, expected_digest);
+
+    // Execute remote AES-GCM Encrypt (with AAD + generated caller nonce)
+    let begin = ta
+        .begin_operation(
+            KeyPurpose::Encrypt,
+            &created.key_blob,
+            vec![
+                KeyParam::BlockMode(kmr_wire::keymint::BlockMode::Gcm),
+                KeyParam::Padding(PaddingMode::None),
+                KeyParam::MacLength(128),
+            ],
+            None,
+        )
+        .unwrap();
+    assert!(begin
+        .params
+        .iter()
+        .any(|p| matches!(p, KeyParam::Nonce(n) if n.len() == 12)));
+    ta.op_update_aad(
+        crate::operation::OpHandle(begin.op_handle),
+        b"aad-130",
+        None,
+        None,
+    )
+    .unwrap();
+    ta.op_update(
+        crate::operation::OpHandle(begin.op_handle),
+        b"hello-",
+        None,
+        None,
+    )
+    .unwrap();
+    let out = ta
+        .op_finish(
+            crate::operation::OpHandle(begin.op_handle),
+            Some(b"sym"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(out, vec![0xaa; 16]);
+    assert_eq!(symmetric_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn remote_import_wrapped_key_falls_back_to_decrypt_on_unsupported() {
+    let mut ta = test_ta();
+    let wrapping_blob = seal_remote_wrapping_keyblob(&mut ta, "remote-wrap-alias");
+    let transport_key = [0x55; 32];
+    let masking_key = [0x0f; 32];
+    let masked: Vec<u8> = transport_key
+        .iter()
+        .zip(masking_key.iter())
+        .map(|(a, b)| a ^ b)
+        .collect();
+    let wrapped_der = build_wrapped_aes256_der(&ta, transport_key, [0x77; 32]);
+    let import_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let decrypt_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let symmetric_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    ta.dev.remote = Some(std::sync::Arc::new(WrappedTestRemote {
+        import_calls: import_calls.clone(),
+        decrypt_calls: decrypt_calls.clone(),
+        symmetric_calls,
+        register_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        mode: WrappedMockMode::UnsupportedWithTransportKey(masked),
+        expected_aad: None,
+        expected_data: None,
+    }));
+
+    let created = ta
+        .import_wrapped_key(
+            &wrapped_der,
+            &wrapping_blob,
+            &masking_key,
+            &rsa_oaep_unwrapping_params(),
+            -1,
+            -1,
+        )
+        .unwrap();
+    assert_eq!(import_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(decrypt_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (stored, _) = ta.keyblob_parse_decrypt(&created.key_blob, &[]).unwrap();
+    assert!(matches!(stored.key_material, KeyMaterial::Aes(_)));
+    let hw = created
+        .key_characteristics
+        .iter()
+        .find(|c| c.security_level == SecurityLevel::TrustedEnvironment)
+        .unwrap();
+    assert!(hw
+        .authorizations
+        .contains(&KeyParam::Origin(KeyOrigin::SecurelyImported)));
+}
+
+#[test]
+fn remote_import_wrapped_key_does_not_fallback_on_hal_error() {
+    let mut ta = test_ta();
+    let wrapping_blob = seal_remote_wrapping_keyblob(&mut ta, "remote-wrap-alias");
+    let wrapped_der = build_wrapped_aes256_der(&ta, [0x55; 32], [0x77; 32]);
+    let import_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let decrypt_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    ta.dev.remote = Some(std::sync::Arc::new(WrappedTestRemote {
+        import_calls: import_calls.clone(),
+        decrypt_calls: decrypt_calls.clone(),
+        symmetric_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        register_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        mode: WrappedMockMode::HalError(ErrorCode::InvalidArgument),
+        expected_aad: None,
+        expected_data: None,
+    }));
+
+    expect_hal_error(
+        ta.import_wrapped_key(
+            &wrapped_der,
+            &wrapping_blob,
+            &[0u8; 32],
+            &rsa_oaep_unwrapping_params(),
+            -1,
+            -1,
+        )
+        .map(|_| ()),
+        ErrorCode::InvalidArgument,
+    );
+    assert_eq!(import_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(decrypt_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn local_rsa_wrapping_key_import_never_touches_remote_backend() {
+    let mut ta = test_ta();
+    let import_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let decrypt_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    ta.dev.remote = Some(std::sync::Arc::new(WrappedTestRemote {
+        import_calls: import_calls.clone(),
+        decrypt_calls: decrypt_calls.clone(),
+        symmetric_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        register_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        mode: WrappedMockMode::PanicOnCall,
+        expected_aad: None,
+        expected_data: None,
+    }));
+    let wrap_params = vec![
+        KeyParam::Algorithm(Algorithm::Rsa),
+        KeyParam::KeySize(KeySizeInBits(2048)),
+        KeyParam::RsaPublicExponent(RsaExponent(65537)),
+        KeyParam::Purpose(KeyPurpose::WrapKey),
+        KeyParam::Padding(PaddingMode::RsaOaep),
+        KeyParam::Digest(Digest::Sha256),
+        KeyParam::RsaOaepMgfDigest(Digest::Sha1),
+        KeyParam::NoAuthRequired,
+    ];
+    let wrap_key = ta.generate_key_default(&wrap_params, None).unwrap();
+    let (plain, _) = ta.keyblob_parse_decrypt(&wrap_key.key_blob, &[]).unwrap();
+    assert!(matches!(plain.key_material, KeyMaterial::Rsa(_)));
+    let bad_wrapper = build_wrapped_aes256_der(&ta, [0x55; 32], [0x77; 32]);
+    let _ = ta.import_wrapped_key(
+        &bad_wrapper,
+        &wrap_key.key_blob,
+        &[0u8; 32],
+        &rsa_oaep_unwrapping_params(),
+        -1,
+        -1,
+    );
+    assert_eq!(import_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(decrypt_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

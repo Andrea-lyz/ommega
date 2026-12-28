@@ -971,17 +971,31 @@ impl IKeyMintDevice for KeyMintWrapper {
         let unwrapping_params = key_parameters_to_km(unwrapping_params, version_number)
             .map_err(key_parameter_conversion_status)?;
 
-        let req = PerformOpReq::DeviceImportWrappedKey(ImportWrappedKeyRequest {
+        let req = ImportWrappedKeyRequest {
             wrapped_key_data: wrapped_key_data.to_vec(),
             wrapping_key_blob: wrapping_key_blob.to_vec(),
             masking_key: masking_key.to_vec(),
             unwrapping_params,
             password_sid,
             biometric_sid,
-        });
+        };
 
         charge(TaOp::KeyGen);
-        let result = self.lock_ta_with_profile().process_req(req);
+        let result = {
+            let mut ta = self.lock_ta_with_profile();
+            match ta.begin_import_wrapped_key(req) {
+                kmr_ta::ImportWrappedKeyStep::Done(result) => result,
+                kmr_ta::ImportWrappedKeyStep::Remote(remote) => {
+                    drop(ta);
+                    let outcome = remote.execute();
+                    self.inner
+                        .keymint
+                        .lock()
+                        .unwrap()
+                        .finish_remote_import_wrapped_key(remote, outcome)
+                }
+            }
+        };
         let result = match result.rsp {
             Some(PerformOpRsp::DeviceImportWrappedKey(rsp)) => rsp.ret,
             Some(_) => {
