@@ -22,7 +22,7 @@ class ProfileContract(unittest.TestCase):
         self.assertEqual(len(rust_keys), 95)
         self.assertIn("PROFILE_VERSION: u32 = 2", a)
 
-    def test_only_spl_projects_the_captured_host_with_stable_indexes(self):
+    def test_host_preserved_fields_project_captured_host_with_stable_indexes(self):
         header = (ROOT / "a-side/source/cpu-mask/src/profile_fields.h").read_text(encoding="utf-8")
         keys = re.findall(r'"(ro\.[^"]+)"', header)
         mappings = (ROOT / "a-side/source/cpu-mask/src/identity_profile.h").read_text(encoding="utf-8")
@@ -34,10 +34,13 @@ class ProfileContract(unittest.TestCase):
         for index, (key, host, source, target) in enumerate(fields):
             self.assertEqual(key, keys[index + 10])
             self.assertEqual(int(host), index + 5)
-            if key == "ro.build.version.security_patch":
+            if key == "ro.build.date.utc":
+                self.assertEqual((index, int(host), source, int(target)), (11, 16, "kHostValues", 16))
+            elif key == "ro.build.version.security_patch":
                 self.assertEqual((index, int(host), source, int(target)), (23, 28, "kHostValues", 28))
             else:
                 self.assertEqual((source, int(target)), ("kRuntimeProfile.values", index + 10))
+        self.assertEqual(keys[21], "ro.build.date.utc")
         self.assertEqual(keys[33], "ro.build.version.security_patch")
         view = (ROOT / "a-side/source/cpu-mask/src/property_view.cpp").read_text(encoding="utf-8")
         self.assertIn("bool directFound[kDirectCount]", view)
@@ -81,11 +84,16 @@ class ProfileContract(unittest.TestCase):
         ):
             self.assertIn(f'"{prop_file}"', rules)
         java = (ROOT / "a-side/source/cpu-mask/src/main.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("property(21)", java)
         self.assertNotIn("property(33)", java)
+        self.assertNotRegex(java, r'queueField\(fields, &count, build, "TIME"')
         self.assertNotRegex(java, r'queueField\(fields, &count, version, "SECURITY_PATCH"')
         self.assertIn("""queueField(&securityPatch, &hostCount, version, "SECURITY_PATCH", 'S', hostPatch->value)""", java)
+        self.assertIn("""queueField(&buildTime, &hostTimeCount, build, "TIME", 'J', hostBuildDate->value)""", java)
         self.assertEqual(java.count("fieldMatches(securityPatch)"), 2)
+        self.assertEqual(java.count("fieldMatches(buildTime)"), 2)
         self.assertNotRegex(java, r"writeField\(securityPatch")
+        self.assertNotRegex(java, r"writeField\(buildTime")
 
     def test_java_cache_indexes_match_wire_properties(self):
         header = (ROOT / "a-side/source/cpu-mask/src/profile_fields.h").read_text(encoding="utf-8")
@@ -108,7 +116,6 @@ class ProfileContract(unittest.TestCase):
         self.assertEqual(mappings, expected)
         self.assertIn(""""SDK_INT", 'I', property(32)""", java)
         self.assertIn("parseSdkFull(property(52)", java)
-        self.assertIn(""""TIME", 'J', property(21)""", java)
 
 if __name__ == "__main__":
     unittest.main()

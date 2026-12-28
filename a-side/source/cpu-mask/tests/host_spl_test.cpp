@@ -15,9 +15,11 @@
 
 namespace mock {
 constexpr char kSpl[] = "ro.build.version.security_patch";
+constexpr char kBuildDateUtc[] = "ro.build.date.utc";
 std::map<std::string, prop_info> properties;
 unsigned gets = 0, finds = 0, reads = 0, callbacks = 0;
 bool badRead = false, badCallback = false;
+const char* badValue = "B-SPL";
 
 void put(const char* name, const char* value) {
     auto& record = properties[name];
@@ -27,16 +29,18 @@ void put(const char* name, const char* value) {
     record.serial = static_cast<uint32_t>(strlen(value)) << 24;
 }
 
-void profile(const char* host, const char* target) {
+void profile(const char* host, const char* target,
+             const char* hostDate = "1796714940", const char* targetDate = "1765979644") {
     properties.clear();
     for (size_t i = 0; i < maskcpu::kProfileCount; ++i) {
         strcpy(maskcpu::kRuntimeProfile.values[i], i >= 5 && i < 10 ? "" : "B-value");
         put(maskcpu::kProfileKeys[i], "A-value");
     }
     for (const auto& item : std::map<size_t, const char*>{
-        {21, "1765979644"}, {32, "36"}, {33, target}, {36, "0"}, {37, "31"}, {38, "23"},
+        {21, targetDate}, {32, "36"}, {33, target}, {36, "0"}, {37, "31"}, {38, "23"},
         {39, "arm64-v8a"}, {40, ""}, {41, "arm64-v8a"}, {52, "36.1"}, {53, "REL"}, {54, ""}})
         strcpy(maskcpu::kRuntimeProfile.values[item.first], item.second);
+    put(kBuildDateUtc, hostDate);
     put(kSpl, host);
     maskcpu::captureHostIdentity();
 }
@@ -50,8 +54,10 @@ std::map<std::string, Field> fields;
 std::vector<std::unique_ptr<String>> strings;
 std::vector<std::unique_ptr<Array>> arrays;
 std::string javaSpl, failWrite;
-unsigned splWrites = 0, writes = 0;
-bool pendingException = false, oldAndroid = false, missingSpl = false, failSplReadAfterWrites = false;
+long long javaBuildTimeMs = 0;
+unsigned splWrites = 0, timeWrites = 0, writes = 0;
+bool pendingException = false, oldAndroid = false, missingSpl = false, missingTime = false;
+bool failSplReadAfterWrites = false, failTimeReadAfterWrites = false;
 _jthrowable exception;
 
 jstring newString(JNIEnv*, const char* text) {
@@ -69,7 +75,8 @@ jfieldID fieldId(JNIEnv* env, jclass owner, const char* name, const char* signat
         (strstr(name, "FOR_ATTESTATION") || !strcmp(name, "RELEASE_OR_CODENAME") ||
          !strcmp(name, "RELEASE_OR_PREVIEW_DISPLAY") || !strcmp(name, "SDK_INT_FULL") ||
          !strcmp(name, "RESOURCES_SDK_INT_FULL"));
-    if (optionalAbsent || (missingSpl && !strcmp(name, "SECURITY_PATCH"))) {
+    if (optionalAbsent || (missingSpl && !strcmp(name, "SECURITY_PATCH")) ||
+        (missingTime && !strcmp(name, "TIME"))) {
         pendingException = true; return nullptr;
     }
     const std::string key = static_cast<Class*>(owner)->name + "." + name;
@@ -82,7 +89,7 @@ jfieldID fieldId(JNIEnv* env, jclass owner, const char* name, const char* signat
             auto array = std::make_unique<Array>();
             field.value.l = array.get(); arrays.push_back(std::move(array));
         } else if (!strcmp(signature, "I")) field.value.i = 31;
-        else field.value.j = 1000;
+        else field.value.j = !strcmp(name, "TIME") ? javaBuildTimeMs : 1000;
         found = fields.emplace(key, std::move(field)).first;
     }
     return reinterpret_cast<jfieldID>(&found->second);
@@ -91,15 +98,18 @@ Field& field(jfieldID id) { return *reinterpret_cast<Field*>(id); }
 bool fail(Field& value) {
     ++writes;
     if (value.name == "SECURITY_PATCH") ++splWrites;
+    if (value.name == "TIME") ++timeWrites;
     if (value.name != failWrite) return false;
     failWrite.clear(); pendingException = true; return true;
 }
 JNINativeInterface table{};
 JNIEnv env{&table};
-void java(const char* patch, bool old = false) {
+void java(const char* patch, bool old = false, long long buildTimeSec = 1796714940LL) {
     fields.clear(); classes.clear(); strings.clear(); arrays.clear();
-    javaSpl = patch; oldAndroid = old; missingSpl = false; failWrite.clear();
-    splWrites = writes = 0; pendingException = failSplReadAfterWrites = false;
+    javaSpl = patch; javaBuildTimeMs = buildTimeSec * 1000LL;
+    oldAndroid = old; missingSpl = false; missingTime = false; failWrite.clear();
+    splWrites = timeWrites = writes = 0;
+    pendingException = failSplReadAfterWrites = failTimeReadAfterWrites = false;
     table = {};
     table.FindClass = findClass;
     table.GetStaticFieldID = fieldId;
@@ -118,7 +128,10 @@ void java(const char* patch, bool old = false) {
         return field(id).value.l;
     };
     table.GetStaticIntField = [](JNIEnv*, jclass, jfieldID id) { return field(id).value.i; };
-    table.GetStaticLongField = [](JNIEnv*, jclass, jfieldID id) { return field(id).value.j; };
+    table.GetStaticLongField = [](JNIEnv*, jclass, jfieldID id) {
+        if (field(id).name == "TIME" && failTimeReadAfterWrites && writes) return field(id).value.j + 1000;
+        return field(id).value.j;
+    };
     table.SetStaticObjectField = [](JNIEnv*, jclass, jfieldID id, jobject value) {
         if (!fail(field(id))) field(id).value.l = value;
     };
@@ -145,25 +158,25 @@ std::string text(const char* owner, const char* name) {
 } // namespace mock
 
 extern "C" int __system_property_get(const char* name, char* value) {
-    if (!strcmp(name, mock::kSpl)) ++mock::gets;
+    if (!strcmp(name, mock::kSpl) || !strcmp(name, mock::kBuildDateUtc)) ++mock::gets;
     const auto found = mock::properties.find(name);
     strcpy(value, found == mock::properties.end() ? "" : found->second.value);
     return static_cast<int>(strlen(value));
 }
 extern "C" const prop_info* __system_property_find(const char* name) {
-    if (!strcmp(name, mock::kSpl)) ++mock::finds;
+    if (!strcmp(name, mock::kSpl) || !strcmp(name, mock::kBuildDateUtc)) ++mock::finds;
     const auto found = mock::properties.find(name);
     return found == mock::properties.end() ? nullptr : &found->second;
 }
 extern "C" int __system_property_read(const prop_info* record, char* name, char* value) {
-    if (!strcmp(record->name, mock::kSpl)) ++mock::reads;
-    strcpy(name, record->name); strcpy(value, mock::badRead ? "B-SPL" : record->value);
+    if (!strcmp(record->name, mock::kSpl) || !strcmp(record->name, mock::kBuildDateUtc)) ++mock::reads;
+    strcpy(name, record->name); strcpy(value, mock::badRead ? mock::badValue : record->value);
     return static_cast<int>(strlen(value));
 }
 extern "C" void __system_property_read_callback(const prop_info* record,
         void (*callback)(void*, const char*, const char*, uint32_t), void* cookie) {
-    if (!strcmp(record->name, mock::kSpl)) ++mock::callbacks;
-    callback(cookie, record->name, mock::badCallback ? "B-SPL" : record->value, record->serial);
+    if (!strcmp(record->name, mock::kSpl) || !strcmp(record->name, mock::kBuildDateUtc)) ++mock::callbacks;
+    callback(cookie, record->name, mock::badCallback ? mock::badValue : record->value, record->serial);
 }
 extern "C" int __system_property_foreach(void (*callback)(const prop_info*, void*), void* cookie) {
     for (const auto& entry : mock::properties) callback(&entry.second, cookie);
@@ -193,6 +206,7 @@ static void nativePolicy(const char* host, const char* target) {
     mock::gets = mock::finds = mock::reads = mock::callbacks = 0;
     assert(verifyNativeKey(mock::kSpl, patch->value));
     assert(mock::gets && mock::finds && mock::reads && mock::callbacks);
+    mock::badValue = "B-SPL";
     mock::badRead = true; assert(!verifyNativeKey(mock::kSpl, patch->value)); mock::badRead = false;
     mock::badCallback = true; assert(!verifyNativeKey(mock::kSpl, patch->value)); mock::badCallback = false;
     AliasCheck aliases{};
@@ -216,37 +230,99 @@ static void nativePolicy(const char* host, const char* target) {
     assert(verifyPolicy("", "A-optional"));
 }
 
+static void nativeBuildDatePolicy(const char* hostDate, const char* targetDate) {
+    using namespace maskcpu;
+    mock::profile("2026-12-01", "2026-12-01", hostDate, targetDate);
+    const auto* date = directProperty(mock::kBuildDateUtc);
+    assert(date && date->value == date->hostValue && !strcmp(date->value, hostDate));
+    assert(!strcmp(kRuntimeProfile.values[21], targetDate));
+    auto plan = std::make_unique<Plan>();
+    const auto* record = __system_property_find(mock::kBuildDateUtc);
+    PropertyContext context{plan.get(), record};
+    planProperty(&context, record->name, record->value, record->serial);
+    assert(!plan->error && plan->count == 0 && plan->patches == 0);
+    assert(plan->directFound[11]);
+    for (size_t i = 0; i < kDirectCount; ++i) assert(plan->directFound[i] == (i == 11));
+    bool uncovered = true;
+    assert(!experimentHostError(mock::kBuildDateUtc, hostDate, &uncovered) && !uncovered);
+    assert(experimentHostError(mock::kBuildDateUtc, targetDate, &uncovered));
+    assert(verifyPolicy(date->value, hostDate, true));
+    assert(!verifyPolicy(date->value, targetDate, true));
+    assert(!verifyPolicy(date->value, nullptr, true));
+    if (hostDate[0]) assert(!verifyPolicy(date->value, "", true));
+    mock::gets = mock::finds = mock::reads = mock::callbacks = 0;
+    assert(verifyNativeKey(mock::kBuildDateUtc, date->value));
+    assert(mock::gets && mock::finds && mock::reads && mock::callbacks);
+    mock::badValue = targetDate;
+    mock::badRead = true; assert(!verifyNativeKey(mock::kBuildDateUtc, date->value)); mock::badRead = false;
+    mock::badCallback = true; assert(!verifyNativeKey(mock::kBuildDateUtc, date->value)); mock::badCallback = false;
+    AliasCheck aliases{};
+    checkAlias(&aliases, mock::kBuildDateUtc, hostDate, record->serial);
+    assert(aliases.mismatches == 0);
+    checkAlias(&aliases, mock::kBuildDateUtc, targetDate, record->serial);
+    assert(aliases.mismatches == 1);
+    char listing[256], value[PROP_VALUE_MAX];
+    snprintf(listing, sizeof(listing), "[%s]: [%s]\n", mock::kBuildDateUtc, hostDate);
+    assert(listingValue(listing, mock::kBuildDateUtc, value, sizeof(value), true));
+    assert(verifyPolicy(date->value, value, date->value == date->hostValue));
+    snprintf(listing, sizeof(listing), "[%s]: [%s]\n", mock::kBuildDateUtc, targetDate);
+    assert(listingValue(listing, mock::kBuildDateUtc, value, sizeof(value), true));
+    assert(!verifyPolicy(date->value, value, date->value == date->hostValue));
+    assert(listingValue("", mock::kBuildDateUtc, value, sizeof(value), true));
+    assert(verifyPolicy(date->value, value, true) == !hostDate[0]);
+    mock::properties.erase(mock::kBuildDateUtc);
+    assert(verifyNativeKey(mock::kBuildDateUtc, date->value) == !hostDate[0]);
+}
+
 static void javaPolicy(const char* host, const char* target, bool old) {
     mock::profile(host, target);
     mock::java(host, old);
     MaskCpuModule module; module.onLoad(nullptr, &mock::env);
     assert(module.replaceBuildIdentity());
-    assert(mock::splWrites == 0 && mock::writes > 30);
+    assert(mock::splWrites == 0 && mock::timeWrites == 0 && mock::writes > 30);
     assert(mock::text("android/os/Build$VERSION", "SECURITY_PATCH") == host);
+    assert(mock::fields.at("android/os/Build.TIME").value.j == 1796714940LL * 1000LL);
     char native[PROP_VALUE_MAX]{};
     __system_property_get(mock::kSpl, native);
     assert(mock::text("android/os/Build$VERSION", "SECURITY_PATCH") == native);
     assert(!strcmp(maskcpu::kRuntimeProfile.values[33], target));
+    assert(!strcmp(maskcpu::kRuntimeProfile.values[21], "1765979644"));
     assert(mock::text("android/os/Build", "MODEL") == "B-value");
     assert(mock::text("android/os/Build", "SOC_MODEL") == "B-value");
     assert(mock::text("android/os/Build$VERSION", "BASE_OS") == "B-value");
     assert(mock::fields.at("android/os/Build$VERSION.SDK_INT").value.i == 36);
     mock::java(target);
     assert(!module.replaceBuildIdentity());
-    assert(mock::splWrites == 0 && mock::writes == 0); // Cached/native disagreement is not rewritten.
+    assert(mock::splWrites == 0 && mock::timeWrites == 0 && mock::writes == 0); // Cached/native disagreement is not rewritten.
+    mock::java(host, old, 1765979644LL);
+    assert(!module.replaceBuildIdentity());
+    assert(mock::splWrites == 0 && mock::timeWrites == 0 && mock::writes == 0);
     mock::java(host); mock::missingSpl = true;
     assert(!module.replaceBuildIdentity());
-    assert(mock::splWrites == 0 && mock::writes == 0);
+    assert(mock::splWrites == 0 && mock::timeWrites == 0 && mock::writes == 0);
+    mock::java(host); mock::missingTime = true;
+    assert(!module.replaceBuildIdentity());
+    assert(mock::splWrites == 0 && mock::timeWrites == 0 && mock::writes == 0);
     mock::java(host); mock::failWrite = "SDK_INT";
     assert(!module.replaceBuildIdentity());
-    assert(mock::splWrites == 0 && mock::writes > 30);
+    assert(mock::splWrites == 0 && mock::timeWrites == 0 && mock::writes > 30);
     assert(mock::text("android/os/Build$VERSION", "SECURITY_PATCH") == host);
+    assert(mock::fields.at("android/os/Build.TIME").value.j == 1796714940LL * 1000LL);
     assert(mock::text("android/os/Build", "MODEL") == "A-cache");
     mock::java(host); mock::failSplReadAfterWrites = true;
     assert(!module.replaceBuildIdentity());
-    assert(mock::splWrites == 0 && mock::writes > 30);
+    assert(mock::splWrites == 0 && mock::timeWrites == 0 && mock::writes > 30);
     assert(mock::text("android/os/Build$VERSION", "SECURITY_PATCH") == host);
     assert(mock::text("android/os/Build", "MODEL") == "A-cache");
+    mock::java(host); mock::failTimeReadAfterWrites = true;
+    assert(!module.replaceBuildIdentity());
+    assert(mock::splWrites == 0 && mock::timeWrites == 0 && mock::writes > 30);
+    assert(mock::fields.at("android/os/Build.TIME").value.j == 1796714940LL * 1000LL);
+    assert(mock::text("android/os/Build", "MODEL") == "A-cache");
+    mock::profile(host, target, "", "1765979644");
+    mock::java(host);
+    assert(!module.replaceBuildIdentity());
+    assert(mock::splWrites == 0 && mock::timeWrites == 0 && mock::writes == 0);
 }
 
 static void sharedRecordArea() {
@@ -670,6 +746,7 @@ static void buildPropInAppVerification() {
     const std::string consistent =
         "ro.build.version.incremental=cae3db\n"
         "ro.build.version.security_patch=2024-02-05\n"
+        "ro.build.date.utc=1796714940\n"
         "ro.build.type=userdebug\n"
         "ro.build.fingerprint=Xiaomi/long-host-fp-on-disk\n";
     assert(verifyBuildPropText("/product/etc/build.prop", consistent.data(), consistent.size(),
@@ -714,6 +791,9 @@ int main() {
     nativePolicy("2026-10-05", "2024-02-05");
     nativePolicy("", "2026-10-05");
     nativePolicy("2024-02-05", "");
+    nativeBuildDatePolicy("1796714940", "1765979644");
+    nativeBuildDatePolicy("1765979644", "1796714940");
+    nativeBuildDatePolicy("", "1765979644");
     sharedRecordArea();
     javaPolicy("2024-02-05", "2026-10-05", false);
     javaPolicy("2026-10-05", "2024-02-05", true);

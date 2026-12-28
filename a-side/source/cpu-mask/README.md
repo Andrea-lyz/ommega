@@ -11,9 +11,12 @@ the standalone zygisk_maskcpu module before using the bundled implementation.
 The B profile response includes a version-2 snapshot of 95 allowlisted properties:
 product and attestation tuples, SoC aliases, build identity and timestamps,
 SDK/release/patch levels, ABI lists, partition fingerprints and partition product
-tuples. The 95-field wire snapshot includes B's security patch, but the scoped
-projection retains A's captured ro.build.version.security_patch instead of using
-that B field. Wire order and cached snapshot validation remain unchanged.
+tuples. The 95-field wire snapshot includes B's security patch and build
+timestamp, but the scoped projection retains A's captured
+ro.build.version.security_patch and ro.build.date.utc instead of using those B
+fields so system patch date and build timestamp remain coherent with each other
+and with host vendor properties. Wire order and cached snapshot validation remain
+unchanged.
 B reads properties only; this snapshot does not generate keys or invoke
 a HAL. A caches it in data/cpu-mask-profile.conf. Relay configuration changes
 invalidate the cache. App startup reads only local scope and snapshot files.
@@ -78,12 +81,14 @@ the short layout.
 
 After the property view completes, the Java cache update resolves and allocates
 all replacements before writing any field. It covers product identity, SoC,
-fingerprint, build identifiers, timestamp, Build.VERSION strings/integers and
-process-appropriate ABI arrays. Build.VERSION.SECURITY_PATCH is never written:
-its existing A value is checked against the captured native A SPL before and after
-the other Java writes. Native get/find/read/callback and child-listing checks also
-require the captured A SPL, including its empty/absent state; a mismatching B SPL
-or missing nonempty A SPL cannot count as a complete view. Full SDK and resource
+fingerprint, build identifiers, Build.VERSION strings/integers and
+process-appropriate ABI arrays. Build.VERSION.SECURITY_PATCH and Build.TIME are
+never written: their existing A values are checked against the captured native
+A SPL and ro.build.date.utc before and after the other Java writes. Native
+get/find/read/callback and child-listing checks also require the captured A SPL
+and build timestamp, including empty/absent SPL state; a mismatching B SPL,
+mismatching B build timestamp, or missing nonempty A value cannot count as a
+complete view. Full SDK and resource
 SDK values follow Android's major.minor encoding. Fields absent on older Android releases are optional only
 when JNI reports NoSuchFieldError. Each write is read back; a Java failure restores
 all Java fields already written and reports incomplete status. Native property
@@ -111,14 +116,16 @@ support because the application sees another SDK number.
 ## Tests and files
 
 - tests/test_contract.py checks identical A/B Rust schema, all 95 C++ wire slots,
-  the single host-SPL projection, and native/child/Java verification call sites.
+  the host-SPL and host-build-date projections, and native/child/Java
+  verification call sites.
 - tests/profile_test.cpp tests parser rejection, atomic failure, full SDK, every
   effective direct-property index, and readonly-record replacement in memory.
 - tests/host_spl_test.cpp includes the production planner/native policy and Java
   transaction with memory-only property/JNI/logging mocks. Distinct A/B SPLs in
-  both date orders and empty A/B SPLs cover directFound, zero SPL patches, native
-  get/find/read/callback, child-listing policy, shared-area record preservation,
-  Java success/failure/rollback and older optional fields. Other B product/SoC/SDK fields still update. It never
+  both date orders, empty A/B SPLs, and distinct A/B ro.build.date.utc values
+  cover directFound, zero SPL/build-date patches, native get/find/read/callback,
+  child-listing policy, shared-area record preservation, Java
+  success/failure/rollback and older optional fields. Other B product/SoC/SDK fields still update. It never
   calls namespace preparation/installation, the companion, or the getprop child.
   Both C++ tests can be crosscompiled for aarch64-linux-android without executing
   them or accessing any device.
