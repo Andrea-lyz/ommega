@@ -344,6 +344,118 @@ impl kmr_ta::device::RemoteBackend for RemoteRelayBackend {
         Ok(Some(secret))
     }
 
+    fn import_wrapped_key(
+        &self,
+        req: &kmr_ta::device::RemoteImportWrappedKeyRequest,
+    ) -> Result<kmr_ta::device::RemoteImportWrappedOutcome, kmr_common::Error> {
+        let reply = RemoteRelay::import_wrapped_key(req)
+            .map_err(|e| remote_operation_error(e, "import_wrapped_key"))?;
+        let resp = match reply {
+            super::RemoteImportWrappedHttpReply::Ok(resp) => resp,
+            super::RemoteImportWrappedHttpReply::Unsupported(reason) => {
+                return Ok(kmr_ta::device::RemoteImportWrappedOutcome::Unsupported(
+                    reason,
+                ));
+            }
+            super::RemoteImportWrappedHttpReply::Unavailable => {
+                return Err(kmr_common::km_err!(
+                    UnknownError,
+                    "remote import_wrapped_key unavailable"
+                ));
+            }
+        };
+        let result = resp.get("result").unwrap_or(&resp);
+        let alias = result
+            .get("alias")
+            .and_then(Value::as_str)
+            .filter(|a| !a.trim().is_empty())
+            .ok_or_else(|| {
+                kmr_common::km_err!(
+                    UnknownError,
+                    "remote import_wrapped_key response missing alias"
+                )
+            })?
+            .to_string();
+        let chars_b64 = result
+            .get("key_characteristics_cbor")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                kmr_common::km_err!(
+                    UnknownError,
+                    "remote import_wrapped_key response missing key_characteristics_cbor"
+                )
+            })?;
+        let chars_bytes = base64::engine::general_purpose::STANDARD
+            .decode(chars_b64)
+            .map_err(|e| {
+                kmr_common::km_err!(
+                    UnknownError,
+                    "bad remote import_wrapped_key characteristics base64: {e}"
+                )
+            })?;
+        let characteristics =
+            <Vec<kmr_wire::keymint::KeyCharacteristics> as kmr_wire::AsCborValue>::from_slice(
+                &chars_bytes,
+            )
+            .map_err(|e| {
+                kmr_common::km_err!(
+                    UnknownError,
+                    "bad remote import_wrapped_key characteristics CBOR: {e:?}"
+                )
+            })?;
+        let mut cert_chain = Vec::new();
+        if let Some(certs) = result.get("cert_chain").and_then(Value::as_array) {
+            for (index, cert) in certs.iter().enumerate() {
+                let encoded = cert.as_str().ok_or_else(|| {
+                    kmr_common::km_err!(
+                        UnknownError,
+                        "remote import_wrapped_key cert_chain[{index}] is not a string"
+                    )
+                })?;
+                let der = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|e| {
+                        kmr_common::km_err!(
+                            UnknownError,
+                            "remote import_wrapped_key cert_chain[{index}] bad base64: {e}"
+                        )
+                    })?;
+                cert_chain.push(der);
+            }
+        }
+        Ok(kmr_ta::device::RemoteImportWrappedOutcome::Imported(
+            kmr_ta::device::RemoteImportedKey {
+                alias,
+                characteristics,
+                cert_chain,
+            },
+        ))
+    }
+
+    fn symmetric_op(
+        &self,
+        alias: &str,
+        purpose: kmr_wire::keymint::KeyPurpose,
+        params: &[kmr_wire::keymint::KeyParam],
+        aad: Option<&[u8]>,
+        data: &[u8],
+        signature: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>, kmr_common::Error> {
+        let Some(resp) = RemoteRelay::symmetric_op(alias, purpose, params, aad, data, signature)
+            .map_err(|e| remote_operation_error(e, "symmetric"))?
+        else {
+            return Ok(None);
+        };
+        let result = resp.get("result").unwrap_or(&resp);
+        let out_b64 = result.get("data").and_then(Value::as_str).ok_or_else(|| {
+            kmr_common::km_err!(UnknownError, "remote symmetric response missing data")
+        })?;
+        let out = base64::engine::general_purpose::STANDARD
+            .decode(out_b64)
+            .map_err(|e| kmr_common::km_err!(UnknownError, "bad remote symmetric base64: {e}"))?;
+        Ok(Some(out))
+    }
+
     fn enabled(&self) -> bool {
         remote_enabled()
     }

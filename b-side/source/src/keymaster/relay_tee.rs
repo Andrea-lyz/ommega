@@ -32,7 +32,8 @@ use rsbinder::{hub, DeathRecipient, FromIBinder, StatusCode, Strong, WIBinder};
 
 use crate::android::hardware::security::keymint::{
     Algorithm::Algorithm, EcCurve::EcCurve, HardwareAuthenticatorType::HardwareAuthenticatorType,
-    IKeyMintDevice::IKeyMintDevice, KeyOrigin::KeyOrigin,
+    IKeyMintDevice::IKeyMintDevice,
+    KeyCharacteristics::KeyCharacteristics as AidlKeyCharacteristics, KeyOrigin::KeyOrigin,
     KeyParameter::KeyParameter as KmKeyParameter, KeyParameterValue::KeyParameterValue,
     KeyPurpose::KeyPurpose, MlDsaVariant::MlDsaVariant as AidlMlDsaVariant, Tag::Tag,
 };
@@ -501,6 +502,246 @@ pub fn key_param_to_aidl(kp: KeyParam, km_dev_version: i32) -> Result<KmKeyParam
     Ok(KmKeyParameter { tag, value })
 }
 
+pub fn key_characteristics_from_aidl(
+    chars: &[AidlKeyCharacteristics],
+) -> Result<Vec<kmr_wire::keymint::KeyCharacteristics>> {
+    use kmr_wire::keymint::{KeyCharacteristics as KmKeyCharacteristics, SecurityLevel as KmSl};
+    let mut out = Vec::with_capacity(chars.len());
+    for entry in chars {
+        let security_level = KmSl::try_from(entry.securityLevel.0)
+            .map_err(|_| anyhow::anyhow!("unsupported security level {}", entry.securityLevel.0))?;
+        let mut authorizations = Vec::with_capacity(entry.authorizations.len());
+        for param in &entry.authorizations {
+            if let Some(converted) = key_param_from_aidl(param)? {
+                authorizations.push(converted);
+            }
+        }
+        out.push(KmKeyCharacteristics {
+            security_level,
+            authorizations,
+        });
+    }
+    Ok(out)
+}
+
+pub fn key_param_from_aidl(param: &KmKeyParameter) -> Result<Option<KeyParam>> {
+    use kmr_wire::keymint::{
+        Algorithm as KmAlg, BlockMode as KmBm, DateTime as KmDt, Digest as KmDig, EcCurve as KmEc,
+        KeyOrigin as KmOrigin, KeyPurpose as KmPurpose, MlDsaVariant as KmMlDsa,
+        PaddingMode as KmPad, Tag as KmTag,
+    };
+    use kmr_wire::{KeySizeInBits, RsaExponent};
+
+    let Ok(tag) = KmTag::try_from(param.tag.0) else {
+        log::debug!("skipping unknown KeyMint tag 0x{:x}", param.tag.0);
+        return Ok(None);
+    };
+    let mismatch = || anyhow::anyhow!("tag {tag:?} has unexpected AIDL value {:?}", param.value);
+    let as_int = || match param.value {
+        KeyParameterValue::Integer(v) => Ok(v),
+        _ => Err(mismatch()),
+    };
+    let as_long = || match param.value {
+        KeyParameterValue::LongInteger(v) => Ok(v),
+        _ => Err(mismatch()),
+    };
+    let as_date = || match param.value {
+        KeyParameterValue::DateTime(v) => Ok(KmDt { ms_since_epoch: v }),
+        _ => Err(mismatch()),
+    };
+    let as_blob = || match &param.value {
+        KeyParameterValue::Blob(v) => Ok(v.clone()),
+        _ => Err(mismatch()),
+    };
+    let as_bool = || match param.value {
+        KeyParameterValue::BoolValue(v) => Ok(v),
+        _ => Err(mismatch()),
+    };
+
+    let kp = match tag {
+        KmTag::Invalid => return Ok(None),
+        KmTag::Purpose => match param.value {
+            KeyParameterValue::KeyPurpose(v) => KmPurpose::try_from(v.0)
+                .map(KeyParam::Purpose)
+                .map_err(|_| anyhow::anyhow!("unknown KeyPurpose {}", v.0))?,
+            _ => return Err(mismatch()),
+        },
+        KmTag::Algorithm => match param.value {
+            KeyParameterValue::Algorithm(v) => KmAlg::try_from(v.0)
+                .map(KeyParam::Algorithm)
+                .map_err(|_| anyhow::anyhow!("unknown Algorithm {}", v.0))?,
+            _ => return Err(mismatch()),
+        },
+        KmTag::KeySize => KeyParam::KeySize(KeySizeInBits(as_int()? as u32)),
+        KmTag::BlockMode => match param.value {
+            KeyParameterValue::BlockMode(v) => KmBm::try_from(v.0)
+                .map(KeyParam::BlockMode)
+                .map_err(|_| anyhow::anyhow!("unknown BlockMode {}", v.0))?,
+            _ => return Err(mismatch()),
+        },
+        KmTag::Digest => match param.value {
+            KeyParameterValue::Digest(v) => KmDig::try_from(v.0)
+                .map(KeyParam::Digest)
+                .map_err(|_| anyhow::anyhow!("unknown Digest {}", v.0))?,
+            _ => return Err(mismatch()),
+        },
+        KmTag::Padding => match param.value {
+            KeyParameterValue::PaddingMode(v) => KmPad::try_from(v.0)
+                .map(KeyParam::Padding)
+                .map_err(|_| anyhow::anyhow!("unknown PaddingMode {}", v.0))?,
+            _ => return Err(mismatch()),
+        },
+        KmTag::CallerNonce => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::CallerNonce
+        }
+        KmTag::MinMacLength => KeyParam::MinMacLength(as_int()? as u32),
+        KmTag::EcCurve => match param.value {
+            KeyParameterValue::EcCurve(v) => KmEc::try_from(v.0)
+                .map(KeyParam::EcCurve)
+                .map_err(|_| anyhow::anyhow!("unknown EcCurve {}", v.0))?,
+            _ => return Err(mismatch()),
+        },
+        KmTag::MlDsaVariant => match param.value {
+            KeyParameterValue::MlDsaVariant(v) => KmMlDsa::try_from(v.0)
+                .map(KeyParam::MlDsaVariant)
+                .map_err(|_| anyhow::anyhow!("unknown MlDsaVariant {}", v.0))?,
+            _ => return Err(mismatch()),
+        },
+        KmTag::RsaPublicExponent => KeyParam::RsaPublicExponent(RsaExponent(as_long()? as u64)),
+        KmTag::IncludeUniqueId => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::IncludeUniqueId
+        }
+        KmTag::RsaOaepMgfDigest => match param.value {
+            KeyParameterValue::Digest(v) => KmDig::try_from(v.0)
+                .map(KeyParam::RsaOaepMgfDigest)
+                .map_err(|_| anyhow::anyhow!("unknown RsaOaepMgfDigest {}", v.0))?,
+            _ => return Err(mismatch()),
+        },
+        KmTag::BootloaderOnly => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::BootloaderOnly
+        }
+        KmTag::RollbackResistance => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::RollbackResistance
+        }
+        KmTag::EarlyBootOnly => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::EarlyBootOnly
+        }
+        KmTag::ActiveDatetime => KeyParam::ActiveDatetime(as_date()?),
+        KmTag::OriginationExpireDatetime => KeyParam::OriginationExpireDatetime(as_date()?),
+        KmTag::UsageExpireDatetime => KeyParam::UsageExpireDatetime(as_date()?),
+        KmTag::MaxUsesPerBoot => KeyParam::MaxUsesPerBoot(as_int()? as u32),
+        KmTag::UsageCountLimit => KeyParam::UsageCountLimit(as_int()? as u32),
+        KmTag::UserId => KeyParam::UserId(as_int()? as u32),
+        KmTag::UserSecureId => KeyParam::UserSecureId(as_long()? as u64),
+        KmTag::NoAuthRequired => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::NoAuthRequired
+        }
+        KmTag::UserAuthType => match param.value {
+            KeyParameterValue::HardwareAuthenticatorType(v) => KeyParam::UserAuthType(v.0 as u32),
+            _ => return Err(mismatch()),
+        },
+        KmTag::AuthTimeout => KeyParam::AuthTimeout(as_int()? as u32),
+        KmTag::AllowWhileOnBody => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::AllowWhileOnBody
+        }
+        KmTag::TrustedUserPresenceRequired => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::TrustedUserPresenceRequired
+        }
+        KmTag::TrustedConfirmationRequired => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::TrustedConfirmationRequired
+        }
+        KmTag::UnlockedDeviceRequired => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::UnlockedDeviceRequired
+        }
+        KmTag::ApplicationId => KeyParam::ApplicationId(as_blob()?),
+        KmTag::ApplicationData => KeyParam::ApplicationData(as_blob()?),
+        KmTag::CreationDatetime => KeyParam::CreationDatetime(as_date()?),
+        KmTag::Origin => match param.value {
+            KeyParameterValue::Origin(v) => KmOrigin::try_from(v.0)
+                .map(KeyParam::Origin)
+                .map_err(|_| anyhow::anyhow!("unknown Origin {}", v.0))?,
+            _ => return Err(mismatch()),
+        },
+        KmTag::RootOfTrust => KeyParam::RootOfTrust(as_blob()?),
+        KmTag::OsVersion => KeyParam::OsVersion(as_int()? as u32),
+        KmTag::OsPatchlevel => KeyParam::OsPatchlevel(as_int()? as u32),
+        KmTag::VendorPatchlevel => KeyParam::VendorPatchlevel(as_int()? as u32),
+        KmTag::BootPatchlevel => KeyParam::BootPatchlevel(as_int()? as u32),
+        KmTag::AttestationChallenge => KeyParam::AttestationChallenge(as_blob()?),
+        KmTag::AttestationApplicationId => KeyParam::AttestationApplicationId(as_blob()?),
+        KmTag::AttestationIdBrand => KeyParam::AttestationIdBrand(as_blob()?),
+        KmTag::AttestationIdDevice => KeyParam::AttestationIdDevice(as_blob()?),
+        KmTag::AttestationIdProduct => KeyParam::AttestationIdProduct(as_blob()?),
+        KmTag::AttestationIdSerial => KeyParam::AttestationIdSerial(as_blob()?),
+        KmTag::AttestationIdImei => KeyParam::AttestationIdImei(as_blob()?),
+        KmTag::AttestationIdMeid => KeyParam::AttestationIdMeid(as_blob()?),
+        KmTag::AttestationIdManufacturer => KeyParam::AttestationIdManufacturer(as_blob()?),
+        KmTag::AttestationIdModel => KeyParam::AttestationIdModel(as_blob()?),
+        KmTag::AttestationIdSecondImei => KeyParam::AttestationIdSecondImei(as_blob()?),
+        KmTag::ModuleHash => KeyParam::ModuleHash(as_blob()?),
+        KmTag::Nonce => KeyParam::Nonce(as_blob()?),
+        KmTag::MacLength => KeyParam::MacLength(as_int()? as u32),
+        KmTag::MaxBootLevel => KeyParam::MaxBootLevel(as_int()? as u32),
+        KmTag::DeviceUniqueAttestation => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::DeviceUniqueAttestation
+        }
+        KmTag::StorageKey => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::StorageKey
+        }
+        KmTag::ResetSinceIdRotation => {
+            if !as_bool()? {
+                return Ok(None);
+            }
+            KeyParam::ResetSinceIdRotation
+        }
+        KmTag::CertificateSerial => KeyParam::CertificateSerial(as_blob()?),
+        KmTag::CertificateSubject => KeyParam::CertificateSubject(as_blob()?),
+        KmTag::CertificateNotBefore => KeyParam::CertificateNotBefore(as_date()?),
+        KmTag::CertificateNotAfter => KeyParam::CertificateNotAfter(as_date()?),
+        other => {
+            log::debug!("skipping unsupported KeyMint tag {other:?}");
+            return Ok(None);
+        }
+    };
+    Ok(Some(kp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{keymint_status_error, normalize_keymint_version, relay_error_result};
@@ -537,5 +778,45 @@ mod tests {
         assert_eq!(normalize_keymint_version(4), 400);
         assert_eq!(normalize_keymint_version(400), 400);
         assert_eq!(normalize_keymint_version(999), 500);
+    }
+
+    #[test]
+    fn key_characteristics_round_trip_through_aidl_and_cbor() {
+        use super::{key_characteristics_from_aidl, key_params_to_aidl, KEY_MINT_V5};
+        use crate::android::hardware::security::keymint::{
+            KeyCharacteristics::KeyCharacteristics as AidlKeyCharacteristics,
+            SecurityLevel::SecurityLevel as AidlSecurityLevel,
+        };
+        use kmr_wire::keymint::{
+            Algorithm, BlockMode, KeyOrigin, KeyParam, KeyPurpose, PaddingMode, SecurityLevel,
+        };
+        use kmr_wire::{AsCborValue, KeySizeInBits};
+
+        let expected = vec![
+            KeyParam::Algorithm(Algorithm::Aes),
+            KeyParam::KeySize(KeySizeInBits(256)),
+            KeyParam::Purpose(KeyPurpose::Encrypt),
+            KeyParam::Purpose(KeyPurpose::Decrypt),
+            KeyParam::BlockMode(BlockMode::Gcm),
+            KeyParam::Padding(PaddingMode::None),
+            KeyParam::UsageCountLimit(1),
+            KeyParam::CallerNonce,
+            KeyParam::Origin(KeyOrigin::SecurelyImported),
+            KeyParam::NoAuthRequired,
+        ];
+        let aidl = vec![AidlKeyCharacteristics {
+            securityLevel: AidlSecurityLevel::TRUSTED_ENVIRONMENT,
+            authorizations: key_params_to_aidl(&expected, KEY_MINT_V5).unwrap(),
+        }];
+        let decoded = key_characteristics_from_aidl(&aidl).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].security_level, SecurityLevel::TrustedEnvironment);
+        assert_eq!(decoded[0].authorizations, expected);
+
+        let encoded = decoded.clone().into_vec().unwrap();
+        let cbor_roundtrip =
+            <Vec<kmr_wire::keymint::KeyCharacteristics> as AsCborValue>::from_slice(&encoded)
+                .unwrap();
+        assert_eq!(cbor_roundtrip, decoded);
     }
 }

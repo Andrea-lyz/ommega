@@ -52,8 +52,8 @@ pub mod rkp;
 mod secret;
 mod versions;
 
-pub use keys::RemoteKeyGeneration;
-use keys::{KeyGeneration, KeyImport};
+use keys::{KeyGeneration, KeyImport, WrappedKeyImport};
+pub use keys::{RemoteKeyGeneration, RemoteWrappedImportResult, RemoteWrappedKeyImport};
 use operation::{OpHandle, Operation};
 pub use operation::{RemoteSignTask, UnrecognizedBeginTag};
 
@@ -73,10 +73,28 @@ pub enum GenerateKeyStep {
     Remote(Box<RemoteKeyGeneration>),
 }
 
+/// First step of an importWrappedKey request. A remote wrapped import is
+/// returned unfinished so its relay wait need not block other TA operations.
+pub enum ImportWrappedKeyStep {
+    Done(PerformOpResponse),
+    Remote(Box<RemoteWrappedKeyImport>),
+}
+
 fn generate_key_response(result: Result<keymint::KeyCreationResult, Error>) -> PerformOpResponse {
     match result {
         Ok(ret) => op_ok_rsp(PerformOpRsp::DeviceGenerateKey(GenerateKeyResponse { ret })),
         Err(error) => op_error_rsp(GenerateKeyRequest::CODE, error),
+    }
+}
+
+fn import_wrapped_key_response(
+    result: Result<keymint::KeyCreationResult, Error>,
+) -> PerformOpResponse {
+    match result {
+        Ok(ret) => op_ok_rsp(PerformOpRsp::DeviceImportWrappedKey(
+            ImportWrappedKeyResponse { ret },
+        )),
+        Err(error) => op_error_rsp(ImportWrappedKeyRequest::CODE, error),
     }
 }
 
@@ -940,6 +958,38 @@ impl KeyMintTa {
         attestation: Result<Option<device::RemoteAttestation>, Error>,
     ) -> PerformOpResponse {
         generate_key_response(self.finish_remote_generate_key_result(*remote, attestation))
+    }
+
+    /// Start an importWrappedKey request; finish a returned remote step with
+    /// [`Self::finish_remote_import_wrapped_key`] after
+    /// [`RemoteWrappedKeyImport::execute`].
+    pub fn begin_import_wrapped_key(
+        &mut self,
+        req: ImportWrappedKeyRequest,
+    ) -> ImportWrappedKeyStep {
+        match self.start_import_wrapped_key(
+            &req.wrapped_key_data,
+            &req.wrapping_key_blob,
+            &req.masking_key,
+            &req.unwrapping_params,
+            req.password_sid,
+            req.biometric_sid,
+        ) {
+            Ok(WrappedKeyImport::Remote(remote)) => ImportWrappedKeyStep::Remote(remote),
+            Ok(WrappedKeyImport::Done(ret)) => {
+                ImportWrappedKeyStep::Done(import_wrapped_key_response(Ok(ret)))
+            }
+            Err(error) => ImportWrappedKeyStep::Done(import_wrapped_key_response(Err(error))),
+        }
+    }
+
+    /// Complete a remote importWrappedKey step under the TA lock.
+    pub fn finish_remote_import_wrapped_key(
+        &mut self,
+        remote: Box<RemoteWrappedKeyImport>,
+        outcome: Result<RemoteWrappedImportResult, Error>,
+    ) -> PerformOpResponse {
+        import_wrapped_key_response(self.finish_remote_import_wrapped_key_result(*remote, outcome))
     }
 
     /// Begin a cryptographic operation while deferring unrecognized enum values

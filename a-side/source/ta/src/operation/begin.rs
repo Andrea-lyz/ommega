@@ -383,40 +383,115 @@ impl crate::KeyMintTa {
                         }
                     }
                 }
-                Operation {
-                    handle: op_handle,
-                    aad_allowed: false,
-                    input_size: 0,
-                    slot_to_delete,
-                    trusted_conf_data,
-                    auth_info: op_auth_info,
-                    crypto_op: match purpose {
-                        KeyPurpose::Sign => CryptoOperation::RemoteSign {
-                            alias: remote.alias.clone(),
-                            algorithm: remote_sign_algorithm(get_algorithm(key_chars)?, &params)?,
-                            data: Vec::new(),
-                        },
-                        KeyPurpose::Decrypt => CryptoOperation::RemoteDecrypt {
-                            alias: remote.alias.clone(),
-                            algorithm: remote_decrypt_algorithm(&params)?,
-                            data: Vec::new(),
-                        },
-                        KeyPurpose::AgreeKey => CryptoOperation::RemoteAgree {
-                            alias: remote.alias.clone(),
-                            peer_public_key: Vec::new(),
-                            secret_size: match get_ec_curve(key_chars)? {
-                                EcCurve::P224 => 28,
-                                EcCurve::P256 | EcCurve::Curve25519 => 32,
-                                EcCurve::P384 => 48,
-                                EcCurve::P521 => 66,
-                            },
-                        },
-                        _ => {
+                let algorithm = get_algorithm(key_chars)?;
+                match algorithm {
+                    Algorithm::Aes | Algorithm::TripleDes => {
+                        if !matches!(purpose, KeyPurpose::Encrypt | KeyPurpose::Decrypt) {
                             return Err(km_err!(
                                 IncompatiblePurpose,
-                                "invalid purpose {purpose:?} for remote key",
-                            ))
+                                "invalid purpose {purpose:?} for remote {algorithm:?} key",
+                            ));
                         }
+                        let block_mode = get_block_mode(&params)?;
+                        let aad_allowed =
+                            algorithm == Algorithm::Aes && block_mode == BlockMode::Gcm;
+                        let mut op_params = params.clone();
+                        if purpose == KeyPurpose::Encrypt
+                            && block_mode != BlockMode::Ecb
+                            && get_opt_tag_value!(&params, Nonce)?.is_none()
+                        {
+                            if get_bool_tag_value!(key_chars, CallerNonce)? {
+                                let nonce_len = match (algorithm, block_mode) {
+                                    (Algorithm::Aes, BlockMode::Gcm) => aes::GCM_NONCE_SIZE,
+                                    (Algorithm::Aes, _) => aes::BLOCK_SIZE,
+                                    (Algorithm::TripleDes, _) => des::BLOCK_SIZE,
+                                    _ => unreachable!(),
+                                };
+                                let mut iv = vec![0u8; nonce_len];
+                                self.imp.rng.fill_bytes(&mut iv);
+                                ret_params.try_push(KeyParam::Nonce(iv.clone()))?;
+                                op_params.try_push(KeyParam::Nonce(iv))?;
+                            } else {
+                                return Err(km_err!(
+                                    CallerNonceProhibited,
+                                    "remote symmetric {block_mode:?} encryption without caller nonce requires CALLER_NONCE"
+                                ));
+                            }
+                        }
+                        Operation {
+                            handle: op_handle,
+                            aad_allowed,
+                            input_size: 0,
+                            slot_to_delete,
+                            trusted_conf_data,
+                            auth_info: op_auth_info,
+                            crypto_op: CryptoOperation::RemoteSymmetric {
+                                alias: remote.alias.clone(),
+                                purpose,
+                                params: op_params,
+                                aad: Vec::new(),
+                                data: Vec::new(),
+                            },
+                        }
+                    }
+                    Algorithm::Hmac => {
+                        if !matches!(purpose, KeyPurpose::Sign | KeyPurpose::Verify) {
+                            return Err(km_err!(
+                                IncompatiblePurpose,
+                                "invalid purpose {purpose:?} for remote HMAC key",
+                            ));
+                        }
+                        Operation {
+                            handle: op_handle,
+                            aad_allowed: false,
+                            input_size: 0,
+                            slot_to_delete,
+                            trusted_conf_data,
+                            auth_info: op_auth_info,
+                            crypto_op: CryptoOperation::RemoteSymmetric {
+                                alias: remote.alias.clone(),
+                                purpose,
+                                params: params.clone(),
+                                aad: Vec::new(),
+                                data: Vec::new(),
+                            },
+                        }
+                    }
+                    _ => Operation {
+                        handle: op_handle,
+                        aad_allowed: false,
+                        input_size: 0,
+                        slot_to_delete,
+                        trusted_conf_data,
+                        auth_info: op_auth_info,
+                        crypto_op: match purpose {
+                            KeyPurpose::Sign => CryptoOperation::RemoteSign {
+                                alias: remote.alias.clone(),
+                                algorithm: remote_sign_algorithm(algorithm, &params)?,
+                                data: Vec::new(),
+                            },
+                            KeyPurpose::Decrypt => CryptoOperation::RemoteDecrypt {
+                                alias: remote.alias.clone(),
+                                algorithm: remote_decrypt_algorithm(&params)?,
+                                data: Vec::new(),
+                            },
+                            KeyPurpose::AgreeKey => CryptoOperation::RemoteAgree {
+                                alias: remote.alias.clone(),
+                                peer_public_key: Vec::new(),
+                                secret_size: match get_ec_curve(key_chars)? {
+                                    EcCurve::P224 => 28,
+                                    EcCurve::P256 | EcCurve::Curve25519 => 32,
+                                    EcCurve::P384 => 48,
+                                    EcCurve::P521 => 66,
+                                },
+                            },
+                            _ => {
+                                return Err(km_err!(
+                                    IncompatiblePurpose,
+                                    "invalid purpose {purpose:?} for remote key",
+                                ))
+                            }
+                        },
                     },
                 }
             }
@@ -767,7 +842,7 @@ fn remote_sign_algorithm(algo: Algorithm, params: &[KeyParam]) -> Result<String,
 /// RSA-OAEP carries its digest so the B-side real-TEE proxy can supply the
 /// required DIGEST/MGF_DIGEST at begin(DECRYPT) — without them the TEE fails,
 /// which surfaced on the A-side as UNKNOWN_ERROR (-1000) / empty plaintext.
-fn remote_decrypt_algorithm(params: &[KeyParam]) -> Result<String, Error> {
+pub(crate) fn remote_decrypt_algorithm(params: &[KeyParam]) -> Result<String, Error> {
     let padding = get_padding_mode(params)?;
     match padding {
         PaddingMode::None => Ok("RSA/ECB/NoPadding".to_string()),

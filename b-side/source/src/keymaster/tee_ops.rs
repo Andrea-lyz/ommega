@@ -69,9 +69,9 @@ use crate::android::hardware::security::keymint::{
 };
 use crate::err as ks_err;
 use crate::keymaster::relay_tee::{
-    clear_system_keymint, extract_km_error_code, get_system_keymint, key_params_to_aidl,
-    keymint_cache_generation, keymint_error, keymint_status_error, normalize_keymint_version,
-    probe_keymint_version, KEY_MINT_V5,
+    clear_system_keymint, extract_km_error_code, get_system_keymint, key_characteristics_from_aidl,
+    key_params_to_aidl, keymint_cache_generation, keymint_error, keymint_status_error,
+    normalize_keymint_version, probe_keymint_version, KEY_MINT_V5,
 };
 
 use super::attest_proxy::{SYSTEM_KEYMINT_DEFAULT, SYSTEM_KEYMINT_STRONGBOX};
@@ -84,6 +84,17 @@ pub enum KeyAlgorithm {
     #[default]
     EcP256,
     Rsa2048,
+    Aes,
+    Hmac,
+    TripleDes,
+}
+
+/// Key created on the real B-side HAL via `importWrappedKey`.
+#[derive(Clone, Debug)]
+pub struct ImportedWrappedKey {
+    pub alias: String,
+    pub key_characteristics: Vec<kmr_wire::keymint::KeyCharacteristics>,
+    pub cert_chain: Vec<Vec<u8>>,
 }
 
 /// Key parameters requested by the A-side app, forwarded from the A-side
@@ -134,6 +145,11 @@ pub struct KeySpec {
     pub user_auth: Vec<(u32, i64)>,
     /// Public attestation-ID parameters explicitly requested by the app.
     pub device_properties: Vec<KeyParam>,
+    /// Optional `USAGE_COUNT_LIMIT` (tag 405) forwarded verbatim (`1` -> TEE, `>1` -> SW).
+    pub usage_count_limit: Option<u32>,
+    /// Opt-in PR #41 fallback mode: append `DECRYPT` to RSA-OAEP `WRAP_KEY` requests
+    /// when serving older A-side clients that fall back to `/api/decrypt/`.
+    pub wrap_key_decrypt_fallback: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -612,6 +628,9 @@ fn load_session_from_path(path: &Path) -> Option<TeeSession> {
     let algorithm = match value.get("algorithm")?.as_str()? {
         "EcP256" => KeyAlgorithm::EcP256,
         "Rsa2048" => KeyAlgorithm::Rsa2048,
+        "Aes" => KeyAlgorithm::Aes,
+        "Hmac" => KeyAlgorithm::Hmac,
+        "TripleDes" => KeyAlgorithm::TripleDes,
         _ => return None,
     };
     // `hal_service` was added later; old sessions without this field default
@@ -644,6 +663,9 @@ fn save_session_at(path: &Path, alias: &str, session: &TeeSession) -> Result<()>
     let algorithm = match session.algorithm {
         KeyAlgorithm::EcP256 => "EcP256",
         KeyAlgorithm::Rsa2048 => "Rsa2048",
+        KeyAlgorithm::Aes => "Aes",
+        KeyAlgorithm::Hmac => "Hmac",
+        KeyAlgorithm::TripleDes => "TripleDes",
     };
     let hal_service_label = if session.hal_service == SYSTEM_KEYMINT_STRONGBOX {
         "strongbox"
@@ -833,6 +855,9 @@ pub fn load_all_sessions() {
             .unwrap_or_default();
         let algorithm = match value.get("algorithm").and_then(|v| v.as_str()) {
             Some("Rsa2048") => KeyAlgorithm::Rsa2048,
+            Some("Aes") => KeyAlgorithm::Aes,
+            Some("Hmac") => KeyAlgorithm::Hmac,
+            Some("TripleDes") => KeyAlgorithm::TripleDes,
             _ => KeyAlgorithm::EcP256,
         };
         let hal_service = match value.get("hal_service").and_then(|v| v.as_str()) {
@@ -1062,6 +1087,12 @@ fn build_attestation_params(
     let (algo, default_size) = match spec.algorithm {
         KeyAlgorithm::EcP256 => (KmAlgorithm::Ec, 256u32),
         KeyAlgorithm::Rsa2048 => (KmAlgorithm::Rsa, 2048u32),
+        other => {
+            return Err(keymint_error(
+                KmErrorCode::UnsupportedAlgorithm,
+                format!("unsupported attestation key algorithm {other:?}"),
+            ));
+        }
     };
     let key_size = spec.key_size.unwrap_or(default_size);
     let mut params = vec![
@@ -1080,8 +1111,20 @@ fn build_attestation_params(
     // A SIGN certificate is not an attestation issuer: it lacks CA/keyCertSign.
     // Preserve ATTEST_KEY and let the HAL report unsupported purposes instead
     // of returning a key with different privileges.
-    for p in &spec.purposes {
-        params.push(KeyParam::Purpose(*p));
+    let mut purposes = spec.purposes.clone();
+    if spec.wrap_key_decrypt_fallback
+        && algo == KmAlgorithm::Rsa
+        && purposes.contains(&KmKeyPurpose::WrapKey)
+        && !purposes.contains(&KmKeyPurpose::Decrypt)
+        && spec.paddings.contains(&KmPadding::RsaOaep)
+    {
+        purposes.push(KmKeyPurpose::Decrypt);
+    }
+    for p in purposes {
+        params.push(KeyParam::Purpose(p));
+    }
+    if let Some(limit) = spec.usage_count_limit {
+        params.push(KeyParam::UsageCountLimit(limit));
     }
 
     for d in &spec.digests {
@@ -1152,6 +1195,171 @@ fn build_attestation_params(
     }
     key_params_to_aidl(&params, km_version)
         .with_context(|| ks_err!("encode real TEE attestation parameters"))
+}
+
+fn algorithm_from_characteristics(
+    chars: &[kmr_wire::keymint::KeyCharacteristics],
+) -> Result<KeyAlgorithm> {
+    for entry in chars {
+        for param in &entry.authorizations {
+            if let KeyParam::Algorithm(algo) = param {
+                return match algo {
+                    KmAlgorithm::Rsa => Ok(KeyAlgorithm::Rsa2048),
+                    KmAlgorithm::Ec => Ok(KeyAlgorithm::EcP256),
+                    KmAlgorithm::Aes => Ok(KeyAlgorithm::Aes),
+                    KmAlgorithm::Hmac => Ok(KeyAlgorithm::Hmac),
+                    KmAlgorithm::TripleDes => Ok(KeyAlgorithm::TripleDes),
+                    other => Err(keymint_error(
+                        KmErrorCode::UnsupportedAlgorithm,
+                        format!("unsupported imported wrapped key algorithm {other:?}"),
+                    )),
+                };
+            }
+        }
+    }
+    Err(keymint_error(
+        KmErrorCode::InvalidKeyBlob,
+        "imported wrapped key characteristics missing algorithm",
+    ))
+}
+
+/// Imports a wrapped key via the same real HAL that holds `wrapping_alias`,
+/// persists the newly created hardware keyblob under `imported_alias`, and
+/// returns its converted characteristics and optional certificate chain.
+pub fn import_wrapped_key(
+    wrapping_alias: &str,
+    imported_alias: &str,
+    wrapped_key_data: &[u8],
+    masking_key: &[u8],
+    unwrapping_params: &[KeyParam],
+    password_sid: i64,
+    biometric_sid: i64,
+) -> Result<ImportedWrappedKey> {
+    let wrapping = session_get(wrapping_alias)?;
+    let keymint = get_system_keymint(wrapping.hal_service)
+        .with_context(|| ks_err!("real keymint {} connect failed", wrapping.hal_service))?;
+    let aidl_params = key_params_to_aidl(unwrapping_params, wrapping.km_version)
+        .with_context(|| ks_err!("encode importWrappedKey unwrapping parameters"))?;
+
+    let created = with_keyblob_upgrade_retry(
+        &wrapping,
+        |blob| {
+            keymint.importWrappedKey(
+                wrapped_key_data,
+                blob,
+                masking_key,
+                &aidl_params,
+                password_sid,
+                biometric_sid,
+            )
+        },
+        || upgrade_session_for_use(wrapping_alias, &wrapping, &*keymint),
+    )?;
+
+    let key_characteristics = key_characteristics_from_aidl(&created.keyCharacteristics)
+        .context("convert imported wrapped key characteristics")?;
+    let algorithm = algorithm_from_characteristics(&key_characteristics)?;
+    let cert_chain: Vec<Vec<u8>> = created
+        .certificateChain
+        .into_iter()
+        .map(|cert| cert.encodedCertificate)
+        .collect();
+    let session = TeeSession {
+        key_blob: created.keyBlob,
+        cert_chain: cert_chain.clone(),
+        algorithm,
+        hal_service: wrapping.hal_service,
+        km_version: wrapping.km_version,
+    };
+    session_put(imported_alias, session)?;
+    Ok(ImportedWrappedKey {
+        alias: imported_alias.to_string(),
+        key_characteristics,
+        cert_chain,
+    })
+}
+
+/// Runs a symmetric (`AES`, `3DES`, `HMAC`) operation on the real B-side HAL.
+pub fn symmetric_op(
+    alias: &str,
+    purpose: KeyPurpose,
+    op_params: &[KeyParam],
+    aad: Option<&[u8]>,
+    data: &[u8],
+    signature: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let session = session_get(alias)?;
+    let keymint = get_system_keymint(session.hal_service)
+        .with_context(|| ks_err!("real keymint {} connect failed", session.hal_service))?;
+    let aidl_params = key_params_to_aidl(op_params, session.km_version)
+        .with_context(|| ks_err!("encode symmetric begin parameters"))?;
+    let begin = with_keyblob_upgrade_retry(
+        &session,
+        |blob| keymint.begin(purpose, blob, &aidl_params, None),
+        || upgrade_session_for_use(alias, &session, &*keymint),
+    )?;
+    let Some(operation) = begin.operation else {
+        return Err(anyhow!(
+            "real keymint {} begin returned no operation",
+            session.hal_service
+        ));
+    };
+    complete_symmetric_op(
+        session.hal_service,
+        aad,
+        data,
+        signature,
+        |aad_bytes| operation.updateAad(aad_bytes, None, None),
+        |chunk| operation.update(chunk, None, None),
+        |sig| operation.finish(None, sig, None, None, None),
+        || {
+            let _ = operation.r#abort();
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_symmetric_op(
+    hal_service: &str,
+    aad: Option<&[u8]>,
+    data: &[u8],
+    signature: Option<&[u8]>,
+    update_aad: impl FnOnce(&[u8]) -> rsbinder::status::Result<()>,
+    update: impl FnOnce(&[u8]) -> rsbinder::status::Result<Vec<u8>>,
+    finish: impl FnOnce(Option<&[u8]>) -> rsbinder::status::Result<Vec<u8>>,
+    abort: impl FnOnce(),
+) -> Result<Vec<u8>> {
+    let result = (|| -> Result<Vec<u8>> {
+        if let Some(aad_bytes) = aad.filter(|bytes| !bytes.is_empty()) {
+            update_aad(aad_bytes).map_err(|status| {
+                keymint_status_error(
+                    &status,
+                    &format!("real keymint {hal_service} updateAad failed"),
+                )
+            })?;
+        }
+        let mut out = if !data.is_empty() {
+            update(data).map_err(|status| {
+                keymint_status_error(
+                    &status,
+                    &format!("real keymint {hal_service} update failed"),
+                )
+            })?
+        } else {
+            Vec::new()
+        };
+        out.extend_from_slice(&finish(signature).map_err(|status| {
+            keymint_status_error(
+                &status,
+                &format!("real keymint {hal_service} finish failed"),
+            )
+        })?);
+        Ok(out)
+    })();
+    if result.is_err() {
+        abort();
+    }
+    result
 }
 
 /// Preserve the caller's authentication and independent authorization tags.
@@ -1522,6 +1730,12 @@ fn sign_key_params(algorithm: &str, key_algorithm: KeyAlgorithm) -> Result<Vec<K
             }
             p
         }
+        other => {
+            return Err(keymint_error(
+                KmErrorCode::IncompatibleAlgorithm,
+                format!("symmetric key {other:?} cannot use sign algorithm: {algorithm}"),
+            ));
+        }
     })
 }
 
@@ -1536,10 +1750,13 @@ fn decrypt_begin_params(
 }
 
 fn decrypt_key_params(algorithm: &str, key_algorithm: KeyAlgorithm) -> Result<Vec<KeyParam>> {
-    if key_algorithm == KeyAlgorithm::EcP256 {
+    if matches!(
+        key_algorithm,
+        KeyAlgorithm::EcP256 | KeyAlgorithm::Aes | KeyAlgorithm::Hmac | KeyAlgorithm::TripleDes
+    ) {
         return Err(keymint_error(
             KmErrorCode::IncompatiblePurpose,
-            "EC keys cannot be used for decrypt",
+            "non-RSA keys cannot be used for asymmetric decrypt",
         ));
     }
 
@@ -3243,5 +3460,128 @@ mod relay_auth_policy_tests {
         };
         let error = build_attestation_params(&[], &[1], &spec, KEY_MINT_V5).unwrap_err();
         assert!(error.to_string().contains("unsupported user-auth tag 510"));
+    }
+
+    #[test]
+    fn attestation_params_forward_usage_count_limit_and_gate_wrap_decrypt_fallback() {
+        let base = KeySpec {
+            algorithm: KeyAlgorithm::Rsa2048,
+            key_size: Some(2048),
+            purposes: vec![KmKeyPurpose::WrapKey],
+            digests: vec![KmDigest::Sha256],
+            paddings: vec![KmPadding::RsaOaep],
+            usage_count_limit: Some(1),
+            wrap_key_decrypt_fallback: false,
+            ..Default::default()
+        };
+        let pure = build_attestation_params(&[0x30, 0], &[1], &base, KEY_MINT_V5).unwrap();
+        assert!(pure.iter().any(|p| {
+            p.tag == Tag::USAGE_COUNT_LIMIT
+                && matches!(
+                    p.value,
+                    crate::android::hardware::security::keymint::KeyParameterValue::KeyParameterValue::Integer(1)
+                )
+        }));
+        let pure_purposes: Vec<i32> = pure
+            .iter()
+            .filter(|p| p.tag == Tag::PURPOSE)
+            .filter_map(|p| match p.value {
+                crate::android::hardware::security::keymint::KeyParameterValue::KeyParameterValue::KeyPurpose(v) => Some(v.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pure_purposes, vec![KmKeyPurpose::WrapKey as i32]);
+
+        let fallback = KeySpec {
+            wrap_key_decrypt_fallback: true,
+            ..base
+        };
+        let with_dec = build_attestation_params(&[0x30, 0], &[1], &fallback, KEY_MINT_V5).unwrap();
+        let dec_purposes: Vec<i32> = with_dec
+            .iter()
+            .filter(|p| p.tag == Tag::PURPOSE)
+            .filter_map(|p| match p.value {
+                crate::android::hardware::security::keymint::KeyParameterValue::KeyParameterValue::KeyPurpose(v) => Some(v.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dec_purposes,
+            vec![KmKeyPurpose::WrapKey as i32, KmKeyPurpose::Decrypt as i32]
+        );
+    }
+
+    #[test]
+    fn symmetric_session_persistence_round_trip() {
+        let dir = std::env::temp_dir().join(format!("ommega-sym-sess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for alg in [
+            KeyAlgorithm::Aes,
+            KeyAlgorithm::Hmac,
+            KeyAlgorithm::TripleDes,
+        ] {
+            let path = session_path_in(&dir, &format!("alias-{alg:?}"));
+            let session = TeeSession {
+                key_blob: vec![1, 2, 3],
+                cert_chain: Vec::new(),
+                algorithm: alg,
+                hal_service: SYSTEM_KEYMINT_DEFAULT,
+                km_version: KEY_MINT_V5,
+            };
+            save_session_at(&path, "alias", &session).unwrap();
+            let loaded = load_session_from_path(&path).unwrap();
+            assert_eq!(loaded.algorithm, alg);
+            assert!(loaded.cert_chain.is_empty());
+            assert_eq!(loaded.key_blob, vec![1, 2, 3]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn complete_symmetric_op_handles_aad_concat_and_abort() {
+        let aborted = std::cell::Cell::new(false);
+        let saw_aad = std::cell::Cell::new(false);
+        let out = complete_symmetric_op(
+            SYSTEM_KEYMINT_DEFAULT,
+            Some(b"aad"),
+            b"plain",
+            None,
+            |a| {
+                assert_eq!(a, b"aad");
+                saw_aad.set(true);
+                Ok(())
+            },
+            |d| {
+                assert_eq!(d, b"plain");
+                Ok(vec![1, 2])
+            },
+            |sig| {
+                assert!(sig.is_none());
+                Ok(vec![3, 4])
+            },
+            || aborted.set(true),
+        )
+        .unwrap();
+        assert!(saw_aad.get());
+        assert!(!aborted.get());
+        assert_eq!(out, vec![1, 2, 3, 4]);
+
+        let err = complete_symmetric_op(
+            SYSTEM_KEYMINT_DEFAULT,
+            None,
+            b"data",
+            Some(b"bad"),
+            |_| panic!("must not call updateAad"),
+            |_| Ok(Vec::new()),
+            |_| Err(rsbinder::Status::new_service_specific_error(-30, None)),
+            || aborted.set(true),
+        )
+        .unwrap_err();
+        assert!(aborted.get());
+        assert_eq!(
+            crate::keymaster::relay_tee::relay_error_result(&err)["keymint_error_code"],
+            -30
+        );
     }
 }

@@ -260,6 +260,41 @@ fn decode_relay_response(path: &str, status: u16, body: &[u8]) -> Result<Value> 
     Ok(response)
 }
 
+fn decode_import_wrapped_response(
+    status: u16,
+    body: &[u8],
+) -> Result<RemoteImportWrappedHttpReply> {
+    if matches!(status, 404 | 405 | 501) {
+        return Ok(RemoteImportWrappedHttpReply::Unsupported(format!(
+            "HTTP {status}"
+        )));
+    }
+    match decode_relay_response("/api/import_wrapped_key/", status, body) {
+        Ok(value) => Ok(RemoteImportWrappedHttpReply::Ok(value)),
+        Err(error) => {
+            if let Some(failure) = error.downcast_ref::<RelayKeyMintError>() {
+                if failure.code == kmr_wire::keymint::ErrorCode::Unimplemented
+                    || failure
+                        .message
+                        .to_ascii_lowercase()
+                        .contains("unsupported task type")
+                {
+                    return Ok(RemoteImportWrappedHttpReply::Unsupported(
+                        failure.message.clone(),
+                    ));
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+pub(crate) enum RemoteImportWrappedHttpReply {
+    Ok(Value),
+    Unsupported(String),
+    Unavailable,
+}
+
 fn remote_operation_error(error: anyhow::Error, operation: &str) -> kmr_common::Error {
     let code = error
         .downcast_ref::<RelayKeyMintError>()
@@ -412,6 +447,16 @@ impl RemoteRelay {
     /// not be confused with an unavailable relay, because doing so silently
     /// changes the attestation backend.
     fn post_json(path: &str, body: &Value) -> Result<Option<Value>> {
+        Self::post_json_decoded(path, body, |status, resp| {
+            decode_relay_response(path, status, resp)
+        })
+    }
+
+    fn post_json_decoded<T>(
+        path: &str,
+        body: &Value,
+        decode: impl FnOnce(u16, &[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
         let started = Instant::now();
         let attempts = std::cell::Cell::new(0u32);
         let url = format!("{}{}", Self::base_url()?, path);
@@ -438,16 +483,6 @@ impl RemoteRelay {
                 attempt_timeout(deadline, Instant::now())?,
             )
         };
-        // Transient transport failures (connect timeout, network jitter, TLS
-        // handshake) are retried once before giving up. Without the retry a
-        // single dropped attempt falls back to the local software keybox and
-        // briefly emits a self-signed chain.
-        //
-        // Most HTTP error responses are NOT retried — the server answered, and
-        // its body carries the real result. The exception is an explicit
-        // "slow down" (429/503): the request was never processed, so resending
-        // it once after the server's own `Retry-After` recovers the call
-        // instead of failing an attestation over a moment of throttling.
         let (status, resp) = match send() {
             Ok((status, body, retry_after)) => match RemoteRejection::classify(status) {
                 Some(rejection) if rejection.is_retryable() => {
@@ -460,7 +495,7 @@ impl RemoteRelay {
                             rejection.as_str(),
                             "request budget exhausted during backoff",
                         );
-                        return decode_relay_response(path, status, &body).map(Some);
+                        return decode(status, &body).map(Some);
                     }
                     log::warn!(
                         "remote {path} throttled (HTTP {status}); retrying once in {}ms",
@@ -490,8 +525,6 @@ impl RemoteRelay {
                 }
             }
         };
-        // Record what the server actually said, so the WebUI can report
-        // "rejected by server" rather than leaving the user to guess.
         match RemoteRejection::classify(status) {
             None => record_remote_ok(),
             Some(rejection) => {
@@ -506,21 +539,11 @@ impl RemoteRelay {
                 record_remote_failure(Some(status), rejection.as_str(), &detail);
             }
         }
-        // A 2xx response that is not JSON is a server/protocol error, not
-        // "remote unavailable" — surface it loudly instead of silently falling
-        // back to the local software keybox (which would emit a self-signed
-        // chain and hide the real failure).
-        let decoded = decode_relay_response(path, status, &resp);
+        let decoded = decode(status, &resp);
         log::debug!(
-            "event=relay_roundtrip path={path} request={} task={} attempts={} \
+            "event=relay_roundtrip path={path} request={} attempts={} \
              elapsed_us={} status={status} decoded_ok={}",
             body.get("request_id").and_then(Value::as_str).unwrap_or(""),
-            decoded
-                .as_ref()
-                .ok()
-                .and_then(|v| v.get("task_id"))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
             attempts.get(),
             started.elapsed().as_micros(),
             decoded.is_ok()
@@ -690,6 +713,12 @@ impl RemoteRelay {
                 Value::from(not_after),
             );
         }
+        if let Some(limit) = params.usage_count_limit {
+            ctx.insert(
+                "usage_count_limit".to_string(),
+                Value::from(u64::from(limit)),
+            );
+        }
         if let Some(serial) = cert_serial {
             ctx.insert(
                 "certificate_serial".to_string(),
@@ -807,6 +836,69 @@ impl RemoteRelay {
             "device_id": Self::device_id()?,
         });
         Self::post_json("/api/agree/", &body)
+    }
+
+    /// Forward `importWrappedKey` for a remote RSA wrapping key.
+    pub(crate) fn import_wrapped_key(
+        req: &kmr_ta::device::RemoteImportWrappedKeyRequest,
+    ) -> Result<RemoteImportWrappedHttpReply> {
+        use kmr_wire::AsCborValue as _;
+        let params_cbor = req
+            .unwrapping_params
+            .clone()
+            .into_vec()
+            .map_err(|e| anyhow!("encode unwrapping_params CBOR: {e:?}"))?;
+        let body = json!({
+            "request_id": new_request_id("wrap"),
+            "device_id": Self::device_id()?,
+            "wrapping_alias": req.wrapping_alias,
+            "imported_alias": req.imported_alias,
+            "wrapped_key_data": base64_encode(&req.wrapped_key_data),
+            "masking_key": base64_encode(&req.masking_key),
+            "unwrapping_params_cbor": base64_encode(&params_cbor),
+            "password_sid": req.password_sid,
+            "biometric_sid": req.biometric_sid,
+            "security_level": req.security_level as i32,
+        });
+        match Self::post_json_decoded(
+            "/api/import_wrapped_key/",
+            &body,
+            decode_import_wrapped_response,
+        )? {
+            Some(reply) => Ok(reply),
+            None => Ok(RemoteImportWrappedHttpReply::Unavailable),
+        }
+    }
+
+    /// Forward a symmetric operation (`AES`, `3DES`, `HMAC`) for a remote key.
+    pub(crate) fn symmetric_op(
+        alias: &str,
+        purpose: kmr_wire::keymint::KeyPurpose,
+        params: &[kmr_wire::keymint::KeyParam],
+        aad: Option<&[u8]>,
+        data: &[u8],
+        signature: Option<&[u8]>,
+    ) -> Result<Option<Value>> {
+        use kmr_wire::AsCborValue as _;
+        let params_cbor = params
+            .to_vec()
+            .into_vec()
+            .map_err(|e| anyhow!("encode symmetric params CBOR: {e:?}"))?;
+        let mut body = json!({
+            "request_id": new_request_id("sym"),
+            "device_id": Self::device_id()?,
+            "alias": alias,
+            "purpose": purpose as i32,
+            "params_cbor": base64_encode(&params_cbor),
+            "data": base64_encode(data),
+        });
+        if let Some(aad) = aad {
+            body["aad"] = Value::String(base64_encode(aad));
+        }
+        if let Some(signature) = signature {
+            body["signature"] = Value::String(base64_encode(signature));
+        }
+        Self::post_json("/api/symmetric/", &body)
     }
 
     /// Ask the relay to delete the persisted session for `alias` on
@@ -1459,6 +1551,54 @@ mod tests {
         assert!(matches!(
             old_server.kind(),
             kmr_common::ErrorKind::Hal(kmr_wire::keymint::ErrorCode::UnknownError, _)
+        ));
+    }
+
+    #[test]
+    fn import_wrapped_response_classifies_unsupported_and_preserves_hal_errors() {
+        for status in [404, 405, 501] {
+            assert!(matches!(
+                decode_import_wrapped_response(status, b"not supported").unwrap(),
+                RemoteImportWrappedHttpReply::Unsupported(_)
+            ));
+        }
+        let unimpl = serde_json::to_vec(&json!({
+            "error": "server_keybox does not support wrapped key import",
+            "keymint_error_code": -100,
+        }))
+        .unwrap();
+        assert!(matches!(
+            decode_import_wrapped_response(500, &unimpl).unwrap(),
+            RemoteImportWrappedHttpReply::Unsupported(_)
+        ));
+        let old_b = serde_json::to_vec(&json!({
+            "error": "unsupported task type: import_wrapped_key",
+        }))
+        .unwrap();
+        assert!(matches!(
+            decode_import_wrapped_response(500, &old_b).unwrap(),
+            RemoteImportWrappedHttpReply::Unsupported(_)
+        ));
+        let hal_err = serde_json::to_vec(&json!({
+            "error": "invalid wrapped key",
+            "keymint_error_code": -38,
+        }))
+        .unwrap();
+        let err = decode_import_wrapped_response(500, &hal_err)
+            .err()
+            .expect("real HAL error must not trigger fallback");
+        assert!(matches!(
+            remote_operation_error(err, "import_wrapped_key").kind(),
+            kmr_common::ErrorKind::Hal(kmr_wire::keymint::ErrorCode::InvalidArgument, _)
+        ));
+        let ok = serde_json::to_vec(&json!({
+            "alias": "ommega-wrapped-1",
+            "key_characteristics_cbor": "gA==",
+        }))
+        .unwrap();
+        assert!(matches!(
+            decode_import_wrapped_response(200, &ok).unwrap(),
+            RemoteImportWrappedHttpReply::Ok(_)
         ));
     }
 

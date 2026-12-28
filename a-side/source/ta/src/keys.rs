@@ -57,6 +57,83 @@ impl Drop for GenerateTimer {
 use std::{collections::btree_map::Entry, string::String, vec::Vec};
 use x509_cert::ext::pkix::KeyUsages;
 
+/// Outcome of starting a wrapped-key import.
+pub(crate) enum WrappedKeyImport {
+    Done(KeyCreationResult),
+    Remote(Box<RemoteWrappedKeyImport>),
+}
+
+/// Result of the lock-free remote phase of `importWrappedKey`.
+#[derive(Debug)]
+pub enum RemoteWrappedImportResult {
+    /// Primary path: B-side HAL executed `importWrappedKey` natively.
+    RemoteKey(device::RemoteImportedKey),
+    /// Fallback path (upstream PR #41): B-side decrypted the transport key
+    /// via `/api/decrypt/`, so A finishes unwrapping and imports locally.
+    FallbackTransportKey(Vec<u8>),
+}
+
+/// A validated remote wrapped-key import whose relay calls execute outside the
+/// TA lock.
+pub struct RemoteWrappedKeyImport {
+    backend: Arc<dyn device::RemoteBackend>,
+    wrapping_alias: String,
+    imported_alias: String,
+    wrapped_key_data: Vec<u8>,
+    encrypted_transport_key: Vec<u8>,
+    masking_key: Vec<u8>,
+    unwrapping_params: Vec<KeyParam>,
+    decrypt_algorithm: String,
+    password_sid: i64,
+    biometric_sid: i64,
+    security_level: SecurityLevel,
+}
+
+impl RemoteWrappedKeyImport {
+    /// Execute the remote wrapped-key import outside the TA lock. Falls back to
+    /// `/api/decrypt/` only when the primary endpoint reports `Unsupported`;
+    /// real HAL errors are returned unchanged.
+    pub fn execute(&self) -> Result<RemoteWrappedImportResult, Error> {
+        let req = device::RemoteImportWrappedKeyRequest {
+            wrapping_alias: self.wrapping_alias.clone(),
+            imported_alias: self.imported_alias.clone(),
+            wrapped_key_data: self.wrapped_key_data.clone(),
+            masking_key: self.masking_key.clone(),
+            unwrapping_params: self.unwrapping_params.clone(),
+            password_sid: self.password_sid,
+            biometric_sid: self.biometric_sid,
+            security_level: self.security_level,
+        };
+        match self.backend.import_wrapped_key(&req)? {
+            device::RemoteImportWrappedOutcome::Imported(key) => {
+                Ok(RemoteWrappedImportResult::RemoteKey(key))
+            }
+            device::RemoteImportWrappedOutcome::Unsupported(reason) => {
+                log::warn!(
+                    "event=remote_import_wrapped_fallback wrapping_alias={} reason={reason}",
+                    self.wrapping_alias
+                );
+                let masked_transport_key = self
+                    .backend
+                    .decrypt(
+                        &self.wrapping_alias,
+                        &self.encrypted_transport_key,
+                        &self.decrypt_algorithm,
+                    )?
+                    .ok_or_else(|| {
+                        km_err!(
+                            UnknownError,
+                            "remote decrypt unavailable during wrapped-key fallback"
+                        )
+                    })?;
+                Ok(RemoteWrappedImportResult::FallbackTransportKey(
+                    masked_transport_key,
+                ))
+            }
+        }
+    }
+}
+
 /// Outcome of starting key generation.
 pub(crate) enum KeyGeneration {
     Done(KeyCreationResult),
@@ -1359,6 +1436,31 @@ impl crate::KeyMintTa {
         password_sid: i64,
         biometric_sid: i64,
     ) -> Result<KeyCreationResult, Error> {
+        match self.start_import_wrapped_key(
+            wrapped_key_data,
+            wrapping_key_blob,
+            masking_key,
+            unwrapping_params,
+            password_sid,
+            biometric_sid,
+        )? {
+            WrappedKeyImport::Done(result) => Ok(result),
+            WrappedKeyImport::Remote(remote) => {
+                let outcome = remote.execute();
+                self.finish_remote_import_wrapped_key_result(*remote, outcome)
+            }
+        }
+    }
+
+    pub(crate) fn start_import_wrapped_key(
+        &mut self,
+        wrapped_key_data: &[u8],
+        wrapping_key_blob: &[u8],
+        masking_key: &[u8],
+        unwrapping_params: &[KeyParam],
+        password_sid: i64,
+        biometric_sid: i64,
+    ) -> Result<WrappedKeyImport, Error> {
         // Decrypt the wrapping key blob
         let (wrapping_key, _) = self.keyblob_parse_decrypt(wrapping_key_blob, unwrapping_params)?;
         let keyblob::PlaintextKeyBlob {
@@ -1367,7 +1469,7 @@ impl crate::KeyMintTa {
         } = wrapping_key;
 
         // Decode the ASN.1 DER encoded `SecureKeyWrapper`.
-        let mut secure_key_wrapper = SecureKeyWrapper::from_der(wrapped_key_data)
+        let secure_key_wrapper = SecureKeyWrapper::from_der(wrapped_key_data)
             .map_err(|e| der_err!(e, "failed to parse SecureKeyWrapper"))?;
 
         if secure_key_wrapper.version != SECURE_KEY_WRAPPER_VERSION {
@@ -1377,30 +1479,255 @@ impl crate::KeyMintTa {
             ));
         }
 
+        let wrapping_key_chars =
+            tag::characteristics_at(&characteristics, self.hw_info.security_level)?;
+
         // Decrypt the masked transport key, using an RSA key. (Only RSA wrapping keys are supported
         // by the spec, as RSA is the only algorithm supporting asymmetric decryption.)
-        let masked_transport_key = match key_material {
+        match key_material {
             KeyMaterial::Rsa(key) => {
-                // Check the requirements on the wrapping key characterisitcs
-                let decrypt_mode = tag::check_rsa_wrapping_key_params(
-                    tag::characteristics_at(&characteristics, self.hw_info.security_level)?,
-                    unwrapping_params,
-                )?;
+                // Check the requirements on the wrapping key characteristics
+                let decrypt_mode =
+                    tag::check_rsa_wrapping_key_params(wrapping_key_chars, unwrapping_params)?;
 
                 // Decrypt the masked and encrypted transport key
                 let mut crypto_op = self.imp.rsa.begin_decrypt(key, decrypt_mode)?;
                 crypto_op
                     .as_mut()
                     .update(secure_key_wrapper.encrypted_transport_key)?;
-                crypto_op.finish()?
+                let masked_transport_key = crypto_op.finish()?;
+                self.finish_local_import_wrapped_key(
+                    wrapped_key_data,
+                    &masked_transport_key,
+                    masking_key,
+                    password_sid,
+                    biometric_sid,
+                )
+                .map(WrappedKeyImport::Done)
             }
-            _ => {
-                return Err(km_err!(
-                    InvalidArgument,
-                    "invalid key algorithm for transport key"
-                ));
+            KeyMaterial::Remote(remote_key) => {
+                tag::check_rsa_wrapping_key_params(wrapping_key_chars, unwrapping_params)?;
+                let decrypt_algorithm =
+                    crate::operation::remote_decrypt_algorithm(unwrapping_params)?;
+                let backend = self.dev.remote.as_ref().ok_or_else(|| {
+                    km_err!(
+                        UnknownError,
+                        "remote key used but no remote backend configured"
+                    )
+                })?;
+                if !backend.enabled() {
+                    return Err(km_err!(UnknownError, "remote backend disabled"));
+                }
+                let mut alias_seed = [0u8; 8];
+                self.imp.rng.fill_bytes(&mut alias_seed);
+                let imported_alias =
+                    format!("ommega-wrapped-{:016x}", u64::from_be_bytes(alias_seed));
+                Ok(WrappedKeyImport::Remote(Box::new(RemoteWrappedKeyImport {
+                    backend: Arc::clone(backend),
+                    wrapping_alias: remote_key.alias,
+                    imported_alias,
+                    wrapped_key_data: wrapped_key_data.to_vec(),
+                    encrypted_transport_key: secure_key_wrapper.encrypted_transport_key.to_vec(),
+                    masking_key: masking_key.to_vec(),
+                    unwrapping_params: unwrapping_params.to_vec(),
+                    decrypt_algorithm,
+                    password_sid,
+                    biometric_sid,
+                    security_level: self.hw_info.security_level,
+                })))
             }
+            _ => Err(km_err!(
+                InvalidArgument,
+                "invalid key algorithm for transport key"
+            )),
+        }
+    }
+
+    pub(crate) fn finish_remote_import_wrapped_key_result(
+        &mut self,
+        pending: RemoteWrappedKeyImport,
+        outcome: Result<RemoteWrappedImportResult, Error>,
+    ) -> Result<KeyCreationResult, Error> {
+        match outcome? {
+            RemoteWrappedImportResult::FallbackTransportKey(masked_transport_key) => self
+                .finish_local_import_wrapped_key(
+                    &pending.wrapped_key_data,
+                    &masked_transport_key,
+                    &pending.masking_key,
+                    pending.password_sid,
+                    pending.biometric_sid,
+                ),
+            RemoteWrappedImportResult::RemoteKey(imported) => {
+                self.seal_remote_imported_wrapped_key(&pending.wrapped_key_data, imported)
+            }
+        }
+    }
+
+    fn seal_remote_imported_wrapped_key(
+        &mut self,
+        wrapped_key_data: &[u8],
+        mut imported: device::RemoteImportedKey,
+    ) -> Result<KeyCreationResult, Error> {
+        if imported.alias.trim().is_empty() {
+            return Err(km_err!(
+                UnknownError,
+                "remote importWrappedKey returned an empty alias"
+            ));
+        }
+        if imported.characteristics.is_empty() {
+            return Err(km_err!(
+                UnknownError,
+                "remote importWrappedKey returned empty characteristics"
+            ));
+        }
+        let hw_level = self.hw_info.security_level;
+        let hw_entry = imported
+            .characteristics
+            .iter_mut()
+            .find(|c| c.security_level == hw_level)
+            .ok_or_else(|| {
+                km_err!(
+                    VerificationFailed,
+                    "remote importWrappedKey characteristics missing security level {hw_level:?}"
+                )
+            })?;
+        if !hw_entry
+            .authorizations
+            .iter()
+            .any(|p| matches!(p, KeyParam::Origin(_)))
+        {
+            hw_entry
+                .authorizations
+                .try_push(KeyParam::Origin(KeyOrigin::SecurelyImported))?;
+        }
+        if let Some(versions) = self.remote_version_tags(hw_level)? {
+            let check_tag = |actual: Option<u32>, expected: Option<u32>, name: &str| {
+                if let (Some(a), Some(e)) = (actual, expected) {
+                    if a != e {
+                        return Err(km_err!(
+                            VerificationFailed,
+                            "remote importWrappedKey {name} mismatch: remote={a} expected={e}"
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            let os_ver = get_opt_tag_value!(&hw_entry.authorizations, OsVersion)?.copied();
+            let os_pl = get_opt_tag_value!(&hw_entry.authorizations, OsPatchlevel)?.copied();
+            let vendor_pl =
+                get_opt_tag_value!(&hw_entry.authorizations, VendorPatchlevel)?.copied();
+            let boot_pl = get_opt_tag_value!(&hw_entry.authorizations, BootPatchlevel)?.copied();
+            check_tag(os_ver, Some(versions.os_version), "os_version")?;
+            check_tag(os_pl, Some(versions.os_patchlevel), "os_patchlevel")?;
+            check_tag(vendor_pl, versions.vendor_patchlevel, "vendor_patchlevel")?;
+            check_tag(boot_pl, versions.boot_patchlevel, "boot_patchlevel")?;
+            if os_ver.is_none() {
+                hw_entry
+                    .authorizations
+                    .try_push(KeyParam::OsVersion(versions.os_version))?;
+            }
+            if os_pl.is_none() {
+                hw_entry
+                    .authorizations
+                    .try_push(KeyParam::OsPatchlevel(versions.os_patchlevel))?;
+            }
+            if vendor_pl.is_none() {
+                if let Some(v) = versions.vendor_patchlevel {
+                    hw_entry
+                        .authorizations
+                        .try_push(KeyParam::VendorPatchlevel(v))?;
+                }
+            }
+            if boot_pl.is_none() {
+                if let Some(v) = versions.boot_patchlevel {
+                    hw_entry
+                        .authorizations
+                        .try_push(KeyParam::BootPatchlevel(v))?;
+                }
+            }
+        }
+        let public_key = if let Some(leaf_der) = imported.cert_chain.first() {
+            let leaf = x509_cert::Certificate::from_der(leaf_der)
+                .map_err(|e| km_err!(UnknownError, "parse remote wrapped leaf cert: {e:?}"))?;
+            leaf.tbs_certificate()
+                .subject_public_key_info()
+                .to_der()
+                .map_err(|e| km_err!(UnknownError, "encode remote wrapped SPKI: {e:?}"))?
+        } else {
+            Vec::new()
         };
+        let mut certificate_chain = Vec::new();
+        for der in imported.cert_chain {
+            certificate_chain.try_push(keymint::Certificate {
+                encoded_certificate: der,
+            })?;
+        }
+        let secure_key_wrapper = SecureKeyWrapper::from_der(wrapped_key_data)
+            .map_err(|e| der_err!(e, "failed to parse SecureKeyWrapper"))?;
+        let hidden_params: &[KeyParam] = &secure_key_wrapper.key_description.key_params.auths;
+        let hidden = tag::hidden(hidden_params, self.root_of_trust()?)?;
+        let keyblob = keyblob::PlaintextKeyBlob {
+            characteristics: imported
+                .characteristics
+                .iter()
+                .filter(|c| c.security_level != SecurityLevel::Keystore)
+                .cloned()
+                .collect(),
+            key_material: KeyMaterial::Remote(crypto::RemoteRef {
+                alias: imported.alias.clone(),
+                public_key,
+                root_of_trust: None,
+            }),
+        };
+        let kek_context = self.dev.keys.kek_context()?;
+        let root_kek = self.root_kek(&kek_context)?;
+        let encrypted_keyblob = keyblob::encrypt(
+            hw_level,
+            match &mut self.dev.sdd_mgr {
+                None => None,
+                Some(mr) => Some(&mut **mr),
+            },
+            &*self.imp.aes,
+            &*self.imp.hkdf,
+            &mut *self.imp.rng,
+            &root_kek,
+            &kek_context,
+            keyblob,
+            hidden,
+            keyblob::SlotPurpose::KeyImport,
+        )?;
+        let serialized_keyblob = encrypted_keyblob.into_vec()?;
+        if let Some(remote) = self.dev.remote.as_ref() {
+            match self.imp.sha256.hash(&serialized_keyblob) {
+                Ok(digest) => remote.register_remote_blob(&imported.alias, &digest),
+                Err(e) => {
+                    log::warn!("remote blob digest for registration failed: {e:?}")
+                }
+            }
+        }
+        Ok(KeyCreationResult {
+            key_blob: serialized_keyblob,
+            key_characteristics: imported.characteristics,
+            certificate_chain,
+        })
+    }
+
+    fn finish_local_import_wrapped_key(
+        &mut self,
+        wrapped_key_data: &[u8],
+        masked_transport_key: &[u8],
+        masking_key: &[u8],
+        password_sid: i64,
+        biometric_sid: i64,
+    ) -> Result<KeyCreationResult, Error> {
+        let mut secure_key_wrapper = SecureKeyWrapper::from_der(wrapped_key_data)
+            .map_err(|e| der_err!(e, "failed to parse SecureKeyWrapper"))?;
+        if secure_key_wrapper.version != SECURE_KEY_WRAPPER_VERSION {
+            return Err(km_err!(
+                InvalidArgument,
+                "invalid version in Secure Key Wrapper."
+            ));
+        }
 
         if masked_transport_key.len() != masking_key.len() {
             return Err(km_err!(
@@ -1750,6 +2077,7 @@ fn extract_remote_attest_params(params: &[KeyParam]) -> device::RemoteAttestPara
             KeyParam::CertificateNotAfter(date) => {
                 out.certificate_not_after_ms = Some(date.ms_since_epoch)
             }
+            KeyParam::UsageCountLimit(limit) => out.usage_count_limit = Some(*limit),
             // Transport the original policy. A seals/enforces its authentication
             // requirements; B separates the unlock constraint from HAT-bound
             // authorizations because it cannot validate A's authenticator token.

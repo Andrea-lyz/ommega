@@ -58,6 +58,7 @@ fn held_poll_does_not_block_result_upload_on_shared_client() {
         wakelock: false,
         bind_iface: "none".into(),
         tls: TlsPolicy::Verify,
+        wrap_key_decrypt_fallback: false,
     };
     set_uplink_config(&cfg);
     let (ready_tx, ready_rx) = mpsc::channel();
